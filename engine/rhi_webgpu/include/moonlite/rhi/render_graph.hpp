@@ -1,0 +1,65 @@
+#pragma once
+
+#include "moonlite/rhi/rhi_device.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace moonlite::rhi {
+
+using RgResourceId = uint32_t;
+
+struct RgTextureDesc {
+    std::string name;
+    uint32_t width{1280};
+    uint32_t height{720};
+    TextureFormat format{TextureFormat::RGBA8Unorm};
+    bool is_external_output{false};
+};
+
+struct RgPass {
+    std::string name;
+    std::vector<RgResourceId> reads;
+    std::vector<RgResourceId> writes;
+    std::function<void()> execute;
+    bool culled{false};
+};
+
+struct RgCompileResult {
+    std::vector<uint32_t> execution_order;
+    uint32_t total_passes{0};
+    uint32_t culled_passes{0};
+    uint32_t transient_textures_allocated{0}; // After lifetime aliasing
+    uint32_t logical_transient_textures{0};
+};
+
+// Declarative Render Graph:
+// - Pass read/write dependency tracking
+// - Automatic dead-pass culling (unreachable from backbuffer/external output)
+// - Transient texture pool aliasing across non-overlapping pass lifetimes
+class RenderGraph {
+public:
+    void reset() noexcept;
+
+    RgResourceId create_transient_texture(RgTextureDesc desc) noexcept;
+    RgResourceId import_backbuffer(std::string name, uint32_t width, uint32_t height) noexcept;
+
+    uint32_t add_pass(std::string name,
+                      std::vector<RgResourceId> reads,
+                      std::vector<RgResourceId> writes,
+                      std::function<void()> execute) noexcept;
+
+    RgCompileResult compile(RhiDevice& device) noexcept;
+    void execute(const RgCompileResult& compiled) noexcept;
+
+    const std::vector<RgPass>& passes() const noexcept { return passes_; }
+
+private:
+    std::vector<RgTextureDesc> resources_;
+    std::vector<RgPass> passes_;
+    std::vector<RhiTextureHandle> transient_pool_;
+};
+
+} // namespace moonlite::rhi

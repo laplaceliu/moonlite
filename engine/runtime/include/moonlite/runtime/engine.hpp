@@ -1,0 +1,100 @@
+#pragma once
+
+#include "moonlite/anim/animation.hpp"
+#include "moonlite/audio/audio_engine.hpp"
+#include "moonlite/core/error.hpp"
+#include "moonlite/core/job_system.hpp"
+#include "moonlite/core/main_loop.hpp"
+#include "moonlite/core/memory.hpp"
+#include "moonlite/core/task_graph.hpp"
+#include "moonlite/ecs/transform_system.hpp"
+#include "moonlite/ecs/world.hpp"
+#include "moonlite/physics/physics_world.hpp"
+#include "moonlite/platform/platform_host.hpp"
+#include "moonlite/render/forward_plus.hpp"
+#include "moonlite/rhi/render_graph.hpp"
+#include "moonlite/rhi/rhi_device.hpp"
+#include "moonlite/script/luau_vm.hpp"
+#include "moonlite/vfs/vfs.hpp"
+
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace moonlite {
+
+struct EngineVersion {
+    static constexpr uint16_t kMajor = 0;
+    static constexpr uint16_t kMinor = 1;
+    static constexpr uint16_t kPatch = 0;
+    static constexpr uint32_t kApiVersion = 1;
+    static constexpr uint32_t kMinBytecodeVersion = 3;
+    static constexpr uint32_t kMaxBytecodeVersion = 10;
+};
+
+struct EngineConfig {
+    MainLoopConfig loop_config{};
+    script::LuauSandboxConfig script_config{};
+    rhi::AdapterCapabilities adapter_caps{};
+    bool single_threaded{false};
+};
+
+// MoonLite Engine Runtime Facade.
+// Enforces deterministic initialization & destruction order (LuauVm closes BEFORE ECS/RHI/Audio).
+class MoonLiteEngine {
+public:
+    explicit MoonLiteEngine(platform::PlatformHost& host, EngineConfig cfg = {}) noexcept;
+    ~MoonLiteEngine() noexcept;
+
+    MoonLiteEngine(const MoonLiteEngine&) = delete;
+    MoonLiteEngine& operator=(const MoonLiteEngine&) = delete;
+
+    VoidResult initialize() noexcept;
+    VoidResult boot_gpak(GpakPackage pkg) noexcept;
+    FrameTiming tick(double dt_seconds) noexcept;
+
+    VoidResult hot_reload_script(std::string_view module_name, std::vector<std::byte> new_data) noexcept;
+    VoidResult simulate_device_lost() noexcept;
+
+    MemorySubsystem& memory() noexcept { return memory_; }
+    JobSystem& jobs() noexcept { return jobs_; }
+    TaskGraph& task_graph() noexcept { return task_graph_; }
+    Vfs& vfs() noexcept { return vfs_; }
+    EcsWorld& world() noexcept { return world_; }
+    TransformSystem& transforms() noexcept { return transforms_; }
+    rhi::RhiDevice& rhi() noexcept { return rhi_; }
+    rhi::RenderGraph& render_graph() noexcept { return render_graph_; }
+    render::ForwardPlusRenderer& renderer() noexcept { return renderer_; }
+    physics::PhysicsWorld& physics() noexcept { return physics_; }
+    audio::AudioEngine& audio() noexcept { return audio_; }
+    script::LuauVm& luau() noexcept { return *luau_; }
+
+    const render::CameraState& camera() const noexcept { return camera_; }
+    void set_camera(const render::CameraState& cam) noexcept { camera_ = cam; }
+
+private:
+    platform::PlatformHost& host_;
+    EngineConfig config_;
+
+    // Subsystem destruction order: reverse of declaration!
+    // LuauVm is declared LAST (or held via unique_ptr destroyed first in ~MoonLiteEngine).
+    MemorySubsystem memory_;
+    JobSystem jobs_;
+    TaskGraph task_graph_;
+    FixedStepLoop loop_;
+    Vfs vfs_;
+    EcsWorld world_;
+    TransformSystem transforms_;
+    rhi::RhiDevice rhi_;
+    rhi::RenderGraph render_graph_;
+    render::ForwardPlusRenderer renderer_;
+    physics::PhysicsWorld physics_;
+    audio::AudioEngine audio_;
+    std::unique_ptr<script::LuauVm> luau_;
+
+    std::string entry_module_{};
+    bool has_entry_module_{false};
+    render::CameraState camera_{};
+};
+
+} // namespace moonlite
