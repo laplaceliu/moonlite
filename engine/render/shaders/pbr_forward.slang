@@ -8,7 +8,7 @@ struct FrameGlobals {
     float4 cameraPosTime;  // xyz = camera world pos, w = time
     float4 lightDirInt;    // xyz = directional light dir (toward light), w = intensity
     float4 lightColor;     // rgb = directional light color, w = ibl strength
-    uint4 screenCluster;   // x = width, y = height, z = zFar*100, w = cascadeCount (0 disables shadows)
+    uint4 screenCluster;   // x = width, y = height, z = debugView (0..5), w = cascadeCount (0 disables shadows)
     float4 clipNearFar;    // x = zNear, y = zFar, z = useClusterLights, w = shadowBias
 };
 
@@ -20,6 +20,8 @@ struct MaterialParams {
 struct InstanceInput {
     float4x4 worldMatrix;
     float4 boundingSphere; // w = radius
+    float4 colorRoughness; // rgb = albedo, a = roughness (<=0 uses uMat)
+    float4 emissiveMetal;  // rgb = HDR emissive, a = metallic (<0 uses uMat)
 };
 
 struct PointLightData {
@@ -40,11 +42,13 @@ struct VertexInput {
 };
 
 struct VertexOutput {
-    float4 clipPos  : SV_Position;
-    float3 worldPos : TEXCOORD0;
-    float3 worldNrm : TEXCOORD1;
-    float3 viewPos  : TEXCOORD2;
-    float2 uv       : TEXCOORD3;
+    float4 clipPos        : SV_Position;
+    float3 worldPos       : TEXCOORD0;
+    float3 worldNrm       : TEXCOORD1;
+    float3 viewPos        : TEXCOORD2;
+    float2 uv             : TEXCOORD3;
+    float4 colorRoughness : TEXCOORD4;
+    float4 emissiveMetal  : TEXCOORD5;
 };
 
 // Aligned to WebGPU maxBindGroups = 4:
@@ -72,7 +76,8 @@ struct VertexOutput {
 VertexOutput vs_main(VertexInput input) {
     VertexOutput out;
     uint realIdx = visibleIndices[input.instanceId];
-    float4x4 model = instances[realIdx].worldMatrix;
+    InstanceInput inst = instances[realIdx];
+    float4x4 model = inst.worldMatrix;
     float4 wp = mul(model, float4(input.position, 1.0));
     float3 wn = mul((float3x3)model, input.normal);
     out.worldPos = wp.xyz;
@@ -80,6 +85,8 @@ VertexOutput vs_main(VertexInput input) {
     out.viewPos = mul(uFrame.viewMat, wp).xyz;
     out.clipPos = mul(uFrame.viewProj, wp);
     out.uv = input.uv;
+    out.colorRoughness = inst.colorRoughness;
+    out.emissiveMetal = inst.emissiveMetal;
     return out;
 }
 
@@ -168,20 +175,46 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
     float3 N = normalize(input.worldNrm);
     float3 V = normalize(uFrame.cameraPosTime.xyz - input.worldPos);
     float3 L = normalize(uFrame.lightDirInt.xyz);
+    uint dbg = uFrame.screenCluster.z;
 
     float3 texCol = albedoTex.Sample(matSampler, input.uv).rgb;
-    float3 albedo = uMat.baseColorFactor.rgb * lerp(float3(1.0, 1.0, 1.0), texCol, step(0.5, uMat.pbrParams.w));
-    float roughness = clamp(uMat.pbrParams.x, 0.04, 1.0);
-    float metallic = clamp(uMat.pbrParams.y, 0.0, 1.0);
+    float3 baseTint = (input.colorRoughness.a > 0.0) ? input.colorRoughness.rgb : uMat.baseColorFactor.rgb;
+    float3 albedo = baseTint * lerp(float3(1.0, 1.0, 1.0), texCol, step(0.5, uMat.pbrParams.w));
+    float roughness = clamp((input.colorRoughness.a > 0.0) ? input.colorRoughness.a : uMat.pbrParams.x, 0.04, 1.0);
+    float metallic = clamp((input.emissiveMetal.a >= 0.0) ? input.emissiveMetal.a : uMat.pbrParams.y, 0.0, 1.0);
+    float3 emissive = input.emissiveMetal.rgb;
     float ao = uMat.pbrParams.z;
-    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+
+    // Subtle sci-fi floor panel grid & metallic wear variation on horizontal floor tiles
+    if (N.y > 0.85 && abs(input.worldPos.y) < 0.25) {
+        float2 g = abs(frac(input.worldPos.xz * 0.5) - 0.5);
+        float seam = smoothstep(0.46, 0.495, max(g.x, g.y));
+        float wear = 0.06 * sin(input.worldPos.x * 1.7) * cos(input.worldPos.z * 1.3);
+        albedo = lerp(albedo, albedo * 0.45, seam * 0.7);
+        roughness = clamp(roughness + wear + seam * 0.22, 0.05, 0.95);
+    }
+
+    // Render Pass Visualizer modes
+    if (dbg == 1u) return float4(albedo + emissive * 0.3, 1.0);                  // Albedo
+    if (dbg == 2u) return float4(N * 0.5 + 0.5, 1.0);                            // Normal
+    if (dbg == 3u) return float4(roughness, roughness, roughness, 1.0);          // Roughness
+    if (dbg == 5u) {                                                              // Wireframe
+        float2 f = abs(frac(input.uv) - 0.5);
+        float2 df = max(fwidth(input.uv), float2(0.002, 0.002));
+        float edge = max(smoothstep(0.47 - df.x, 0.495, f.x), smoothstep(0.47 - df.y, 0.495, f.y));
+        float3 wireCol = lerp(float3(0.04, 0.07, 0.12), float3(0.15, 0.95, 1.0) + emissive * 0.4, edge);
+        return float4(wireCol, 1.0);
+    }
+
+    float3 evalAlbedo = (dbg == 4u) ? float3(0.75, 0.75, 0.75) : albedo;         // Lighting Only
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), evalAlbedo, metallic);
 
     float viewZ = max(0.01, -input.viewPos.z);
     float shadow = sample_csm_shadow_pcf(input.worldPos, viewZ);
 
     float3 direct = eval_pbr_light(
         N, V, L, uFrame.lightColor.rgb * uFrame.lightDirInt.w,
-        albedo, roughness, metallic, f0) * shadow;
+        evalAlbedo, roughness, metallic, f0) * shadow;
 
     // Clustered point lights evaluation
     if (uFrame.clipNearFar.z > 0.5) {
@@ -200,7 +233,7 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
             if (dist < pl.posRadius.w && dist > 0.001) {
                 float atten = pow(clamp(1.0 - dist / pl.posRadius.w, 0.0, 1.0), 2.0);
                 direct += eval_pbr_light(N, V, toL / dist, pl.colorInt.rgb * pl.colorInt.w * atten,
-                                         albedo, roughness, metallic, f0);
+                                         evalAlbedo, roughness, metallic, f0);
             }
         }
     }
@@ -213,9 +246,10 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
     float2 brdf = brdfLut.Sample(envSampler, float2(ndotv, roughness)).rg;
     float3 kS_ibl = fresnel_schlick(ndotv, f0);
     float3 kD_ibl = (1.0 - kS_ibl) * (1.0 - metallic);
-    float3 ibl = (kD_ibl * albedo * diffEnv + specEnv * (f0 * brdf.x + brdf.y)) * uFrame.lightColor.w * ao;
+    float3 ibl = (kD_ibl * evalAlbedo * diffEnv + specEnv * (f0 * brdf.x + brdf.y)) * uFrame.lightColor.w * ao;
 
     // Preserve boneMatrices reference so WGSL layout matches BindGroupLayout
     float skinRef = boneMatrices[0][0][0] * 0.0;
-    return float4(direct + ibl + float3(skinRef, skinRef, skinRef), 1.0);
+    float3 finalEmissive = (dbg == 4u) ? float3(0.0, 0.0, 0.0) : emissive;
+    return float4(direct + ibl + finalEmissive + float3(skinRef, skinRef, skinRef), 1.0);
 }

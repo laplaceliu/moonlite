@@ -7,6 +7,8 @@ struct PickUniforms {
 struct InstanceInput {
     float4x4 worldMatrix;
     float4 boundingSphere; // w = radius; entity_bits packed in uint via instanceEntityIds
+    float4 colorRoughness;
+    float4 emissiveMetal;
 };
 
 struct PickVarying {

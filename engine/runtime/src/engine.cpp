@@ -245,14 +245,16 @@ VoidResult MoonLiteEngine::boot_gpak(GpakPackage pkg) noexcept {
 FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
     memory_.frame().reset();
     luau_->reset_frame_alloc_stats();
+    rhi_.reset_frame_counters();
     task_graph_.tick();
 
     const auto vp = host_.viewport();
     const uint32_t width = vp.width > 0 ? vp.width : 1280;
     const uint32_t height = vp.height > 0 ? vp.height : 720;
+    const double scaled_dt = dt_seconds * static_cast<double>(time_scale_);
 
     return loop_.step(
-        dt_seconds,
+        scaled_dt,
         [&](double fixed_dt) {
             // Synchronization point: PreUpdate
             if (phase_cb_) phase_cb_(SystemPhase::PreUpdate, fixed_dt);
@@ -280,7 +282,7 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
             world_.flush_commands();
 
             transforms_.update(world_);
-            renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, {}, width, height);
+            renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, frame_lights_, width, height);
             if (config_.render_to_surface) {
                 (void)rhi_.present_surface();
             }

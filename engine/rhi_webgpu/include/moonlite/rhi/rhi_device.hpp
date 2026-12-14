@@ -217,6 +217,7 @@ struct PipelineDesc {
     bool depth_only{false};
     bool alpha_blend{false};
     bool cull_front{false};
+    bool additive_blend{false};
 };
 
 struct DrawIndexedIndirectCommand {
@@ -259,6 +260,8 @@ struct RhiStats {
     uint32_t rebuild_count{0};
     uint64_t draw_calls_this_frame{0};
     uint64_t compute_dispatches_this_frame{0};
+    double compute_pass_ms{0.0};
+    double render_pass_ms{0.0};
     bool webgpu_active{false};
 };
 
@@ -330,6 +333,8 @@ public:
     void reset_frame_counters() noexcept {
         stats_.draw_calls_this_frame = 0;
         stats_.compute_dispatches_this_frame = 0;
+        stats_.compute_pass_ms = 0.0;
+        stats_.render_pass_ms = 0.0;
     }
 
     // script::ResourceHandleTarget

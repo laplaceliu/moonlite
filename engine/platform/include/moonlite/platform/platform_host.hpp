@@ -33,11 +33,23 @@ struct NativeSurfaceDesc {
 };
 
 struct InputSnapshot {
+    static constexpr uint32_t kBtnFire = 1u << 0;
+    static constexpr uint32_t kBtnShockwave = 1u << 1;
+    static constexpr uint32_t kBtnDash = 1u << 2;
+    static constexpr uint32_t kBtnFlare = 1u << 3;
+    static constexpr uint32_t kBtnWeaponSwitch = 1u << 4;
+    static constexpr uint32_t kBtnToggleHud = 1u << 5;
+    static constexpr uint32_t kBtnBerserk = 1u << 6;
+
     float move_x{0.0f};
     float move_y{0.0f};
     float look_dx{0.0f};
     float look_dy{0.0f};
     uint32_t buttons_mask{0};
+    float mouse_x{0.5f};       // Normalized [0, 1] viewport X
+    float mouse_y{0.5f};       // Normalized [0, 1] viewport Y
+    uint32_t pressed_mask{0};  // Edge-triggered presses this frame
+    int32_t viz_mode_key{-1};  // 0..5 when 1..6 pressed, else -1
 };
 
 // Host bridge interface (Web postMessage Runner or Native SDL3/Dawn/wgpu host).
@@ -120,7 +132,7 @@ public:
     NativeSurfaceDesc native_surface() const noexcept override {
         return NativeSurfaceDesc{NativeSurfaceDesc::Kind::EmscriptenCanvas, nullptr, nullptr, 0, "#canvas"};
     }
-    bool poll_events() noexcept override { return !quit_requested_; }
+    bool poll_events() noexcept override;
     void on_graphics_reset(uint32_t new_generation) noexcept override;
     VoidResult write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept override;
     Result<std::vector<std::byte>> read_cloud_save(std::string_view key) noexcept override;
@@ -135,6 +147,8 @@ private:
 
     ViewportConfig cfg_;
     bool quit_requested_{false};
+    bool web_input_hooked_{false};
+    uint32_t prev_buttons_{0};
     InputSnapshot input_{};
     std::vector<std::pair<std::string, std::vector<std::byte>>> local_cache_;
 };
@@ -158,6 +172,7 @@ public:
     void on_graphics_reset(uint32_t new_generation) noexcept override { last_reset_gen_ = new_generation; }
     VoidResult write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept override;
     Result<std::vector<std::byte>> read_cloud_save(std::string_view key) noexcept override;
+    InputSnapshot input_state() const noexcept override { return input_; }
 
     uint32_t last_reset_generation() const noexcept { return last_reset_gen_; }
 
@@ -168,6 +183,8 @@ private:
     bool sdl_init_{false};
     bool quit_requested_{false};
     uint32_t last_reset_gen_{0};
+    uint32_t prev_buttons_{0};
+    InputSnapshot input_{};
     std::vector<std::pair<std::string, std::vector<std::byte>>> cloud_saves_;
 };
 #endif

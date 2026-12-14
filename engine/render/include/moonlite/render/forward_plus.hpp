@@ -3,16 +3,56 @@
 #include "moonlite/core/math.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/render/gpu_compute_systems.hpp"
 #include "moonlite/render/ktx2_asset.hpp"
 #include "moonlite/render/mesh_asset.hpp"
 #include "moonlite/rhi/render_graph.hpp"
 #include "moonlite/rhi/rhi_device.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
 namespace moonlite::render {
+
+enum class RenderDebugView : uint8_t {
+    Final = 0,
+    Albedo = 1,
+    Normal = 2,
+    Roughness = 3,
+    LightingOnly = 4,
+    Wireframe = 5,
+};
+
+inline const char* debug_view_name(RenderDebugView v) noexcept {
+    switch (v) {
+        case RenderDebugView::Final: return "FINAL";
+        case RenderDebugView::Albedo: return "ALBEDO";
+        case RenderDebugView::Normal: return "NORMAL";
+        case RenderDebugView::Roughness: return "ROUGHNESS";
+        case RenderDebugView::LightingOnly: return "LIGHTING";
+        case RenderDebugView::Wireframe: return "WIREFRAME";
+    }
+    return "FINAL";
+}
+
+struct SceneFxState {
+    Vec3 dir_light_dir{0.577f, 0.577f, 0.577f};
+    Vec3 dir_light_color{1.0f, 0.96f, 0.90f};
+    float dir_light_intensity{3.0f};
+    float ibl_strength{0.75f};
+    float ssr_strength{0.0f};
+    float bloom_intensity{0.45f};
+    float exposure{1.15f};
+    float chromatic_aberration{0.0f};
+    float shockwave_uv[2]{0.5f, 0.5f};
+    float shockwave_radius{0.0f};
+    float shockwave_strength{0.0f};
+    float time_sec{0.0f};
+    float clear_rgba[4]{0.04f, 0.06f, 0.10f, 1.0f};
+    RenderDebugView debug_view{RenderDebugView::Final};
+};
 
 struct PointLight {
     Vec3 position{0.0f, 3.0f, 0.0f};
@@ -65,15 +105,31 @@ struct RenderFrameStats {
 // Full Slang -> WGSL pipeline:
 //   Depth Pre-Pass -> Hi-Z Downsample -> Multi-Workgroup-Safe GPU Frustum/Occlusion Cull ->
 //   Cluster Light Culling -> 4-Cascade CSM Shadow Atlas -> PBR + Prefiltered IBL + BRDF LUT ->
-//   GTAO + Bloom + ACES Post-FX -> MSDF 2D UI Overlay + Object-ID GPU Picking.
+//   GPU Compute Particles / Swarm / Bullet-Hell -> SSR + GTAO + Bloom + Distortion + ACES ->
+//   MSDF 2D UI Overlay + Object-ID GPU Picking.
 class ForwardPlusRenderer {
 public:
+    using HdrOverlayCallback = std::function<void(rhi::RhiDevice&,
+                                                  rhi::RhiTextureHandle hdr_color,
+                                                  rhi::RhiTextureHandle depth_tex,
+                                                  const Mat4& view_proj,
+                                                  const Vec3& cam_right,
+                                                  const Vec3& cam_up)>;
+
     VoidResult initialize(rhi::RhiDevice& device, bool render_to_surface = false) noexcept;
 
     uint32_t register_mesh(rhi::RhiDevice& device, const MeshAsset& mesh) noexcept;
     uint32_t register_ktx2_texture(rhi::RhiDevice& device, const Ktx2Texture& ktx) noexcept;
     void set_material(uint32_t material_id, const MaterialDesc& mat) noexcept;
     void set_bone_matrices(std::span<const Mat4> bones) noexcept;
+    void set_scene_fx(const SceneFxState& fx) noexcept { scene_fx_ = fx; }
+    const SceneFxState& scene_fx() const noexcept { return scene_fx_; }
+    void set_hdr_overlay_callback(HdrOverlayCallback cb) noexcept { hdr_overlay_cb_ = std::move(cb); }
+
+    GpuParticleSystem& particles() noexcept { return particles_; }
+    GpuSwarmSystem& swarm() noexcept { return swarm_; }
+    GpuBulletSystem& bullets() noexcept { return bullets_; }
+
     void queue_ui_rect(float x, float y, float w, float h, float r, float g, float b, float a) noexcept;
     void queue_ui_text(float x, float y, float scale, std::string_view text, float r, float g, float b, float a) noexcept;
 
@@ -237,6 +293,8 @@ private:
     struct GpuInstanceInput {
         Mat4 world_matrix{Mat4::identity()};
         float bounding_sphere[4]{0.0f, 0.0f, 0.0f, 1.0f};
+        float color_roughness[4]{0.0f, 0.0f, 0.0f, -1.0f}; // a <= 0 => fallback to uMat
+        float emissive_metal[4]{0.0f, 0.0f, 0.0f, -1.0f};  // a < 0  => fallback to uMat
     };
     struct GpuPointLight {
         float pos_radius[4]{0.0f, 0.0f, 0.0f, 1.0f};
@@ -259,6 +317,12 @@ private:
     std::vector<uint32_t> scratch_ui_indices_;
     std::vector<rhi::DrawIndexedIndirectCommand> indirect_cmds_;
     std::vector<CustomBucket> scratch_custom_buckets_;
+
+    GpuParticleSystem particles_;
+    GpuSwarmSystem swarm_;
+    GpuBulletSystem bullets_;
+    SceneFxState scene_fx_{};
+    HdrOverlayCallback hdr_overlay_cb_{};
 
     uint32_t last_primary_mesh_id_{0};
     uint32_t last_inst_count_{0};

@@ -16,6 +16,7 @@
 - `engine/platform` & `engine/runtime` — `PlatformHost` bridge (`HeadlessPlatformHost`, `WebPlatformHost` `postMessage`, `SdlPlatformHost` via SDL3) and `MoonLiteEngine` runtime facade with fixed phase sync points (`PreUpdate`, `PostUpdate`, `PostPhysics`, `PreRender`).
 - `tools/forge` — CLI tool (`dluau`, `compile`, `pack`, `publish` with FastCDC + SRI manifest, `import-gltf` via `cgltf` + `meshoptimizer` + `stb_image`, RFC 6455 WebSocket `watch`, plus `SceneDocument`, `PlayModeSession` rollback, and `UndoHistory`).
 - `samples/vertical_slice` — E1 3D vertical slice demo supporting `--sdl`, `--frames N`, and `--hot-reload <port>`.
+- `samples/core_breach` — **《核心过载 / Core Breach》** 4-zone Top-Down Twin-Stick WebGPU Showcase (GPU Compute Particles up to 65k, GPU Boids/Flow-Field Swarm up to 2,048, GPU Bullet-Hell + coarse collision, Clustered Dynamic Point Lights, SSR wet-floor reflections, Chromatic Aberration & Shockwave distortion, 6-mode Render Pass Visualizer `1`-`6`, Berserk stress toggle `B`, collapsible Engine Inspector HUD `Tab`/`F1`, plus HTML5 WebGPU `index.html`).
 
 ## Building & Testing
 
@@ -25,21 +26,23 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/samples/moonlite_vertical_slice --frames 5
-xvfb-run -a ./build/samples/moonlite_vertical_slice --sdl --frames 5
+./build/samples/moonlite_core_breach --autoplay --frames 360
+xvfb-run -a ./build/samples/moonlite_core_breach --sdl --autoplay --frames 10
 ```
 
 ### WASM Production Builds (`emsdk` + `emdawnwebgpu` + `Jolt` SIMD + LTO + `wasm-opt`)
 ```bash
 source /home/antigravity/sdk/emsdk/emsdk_env.sh
-# Single-threaded LTO + wasm-opt + Luau standalone size probe
+# Single-threaded LTO + wasm-opt + Core Breach + Luau standalone size probe
 emcmake cmake -S . -B build-wasm -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DMOONLITE_ENABLE_LUAU_COMPILER=OFF \
   -DMOONLITE_SINGLE_THREADED=ON \
   -DMOONLITE_ENABLE_LTO=ON \
   -DMOONLITE_BUILD_TOOLS=OFF
-cmake --build build-wasm --target moonlite_vertical_slice moonlite_luau_size_probe -j
+cmake --build build-wasm --target moonlite_vertical_slice moonlite_core_breach moonlite_luau_size_probe -j
 node build-wasm/samples/moonlite_vertical_slice.js
+node build-wasm/samples/moonlite_core_breach.js
 node build-wasm/tests/moonlite_luau_size_probe.js
 
 # Multi-threaded WASM (-pthread -sPTHREAD_POOL_SIZE=4)

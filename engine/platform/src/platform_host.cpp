@@ -46,6 +46,88 @@ void WebPlatformHost::post_host_event(std::string_view type, std::string_view js
 #endif
 }
 
+#if defined(__EMSCRIPTEN__)
+EM_JS(void, ml_web_hook_input, (), {
+    if (typeof window === 'undefined' || window.__mlInput) return;
+    const st = { mx: 0.5, my: 0.5, keys: {}, btns: 0, viz: -1 };
+    window.__mlInput = st;
+    window.addEventListener('keydown', (e) => {
+        st.keys[e.code] = true;
+        if (e.code >= 'Digit1' && e.code <= 'Digit6') st.viz = parseInt(e.code.charAt(5), 10) - 1;
+        if (e.code === 'Space' || e.code === 'Tab') e.preventDefault();
+    });
+    window.addEventListener('keyup', (e) => { st.keys[e.code] = false; });
+    window.addEventListener('mousemove', (e) => {
+        const c = document.querySelector('#canvas');
+        if (c) {
+            const r = c.getBoundingClientRect();
+            st.mx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+            st.my = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+        }
+    });
+    window.addEventListener('mousedown', (e) => {
+        if (e.button === 0) st.btns |= 1;
+        if (e.button === 2) st.btns |= 2;
+    });
+    window.addEventListener('mouseup', (e) => {
+        if (e.button === 0) st.btns &= ~1;
+        if (e.button === 2) st.btns &= ~2;
+    });
+    window.addEventListener('contextmenu', (e) => e.preventDefault());
+});
+
+EM_JS(int, ml_web_has_input, (), {
+    return (typeof window !== 'undefined' && window.__mlInput) ? 1 : 0;
+});
+EM_JS(double, ml_web_mouse_x, (), { return window.__mlInput.mx; });
+EM_JS(double, ml_web_mouse_y, (), { return window.__mlInput.my; });
+EM_JS(int, ml_web_move_x, (), {
+    const k = window.__mlInput.keys;
+    return (k['KeyD'] || k['ArrowRight'] ? 1 : 0) - (k['KeyA'] || k['ArrowLeft'] ? 1 : 0);
+});
+EM_JS(int, ml_web_move_y, (), {
+    const k = window.__mlInput.keys;
+    return (k['KeyW'] || k['ArrowUp'] ? 1 : 0) - (k['KeyS'] || k['ArrowDown'] ? 1 : 0);
+});
+EM_JS(int, ml_web_buttons, (), {
+    const s = window.__mlInput;
+    const k = s.keys;
+    let b = s.btns;
+    if (k['Space']) b |= (1 << 2);
+    if (k['KeyF'] || k['KeyQ']) b |= (1 << 3);
+    if (k['KeyE']) b |= (1 << 4);
+    if (k['Tab'] || k['F1']) b |= (1 << 5);
+    if (k['KeyB']) b |= (1 << 6);
+    return b;
+});
+EM_JS(int, ml_web_viz_key, (), {
+    const v = window.__mlInput.viz;
+    window.__mlInput.viz = -1;
+    return v;
+});
+#endif
+
+bool WebPlatformHost::poll_events() noexcept {
+#if defined(__EMSCRIPTEN__)
+    if (!web_input_hooked_) {
+        web_input_hooked_ = true;
+        ml_web_hook_input();
+    }
+    if (ml_web_has_input()) {
+        input_.move_x = static_cast<float>(ml_web_move_x());
+        input_.move_y = static_cast<float>(ml_web_move_y());
+        input_.mouse_x = static_cast<float>(ml_web_mouse_x());
+        input_.mouse_y = static_cast<float>(ml_web_mouse_y());
+        const uint32_t btns = static_cast<uint32_t>(ml_web_buttons());
+        input_.pressed_mask = btns & ~prev_buttons_;
+        input_.buttons_mask = btns;
+        input_.viz_mode_key = ml_web_viz_key();
+        prev_buttons_ = btns;
+    }
+#endif
+    return !quit_requested_;
+}
+
 void WebPlatformHost::on_graphics_reset(uint32_t new_generation) noexcept {
     post_host_event("onGraphicsReset", "{\"generation\":" + std::to_string(new_generation) + "}");
 }

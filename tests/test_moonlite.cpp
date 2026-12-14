@@ -520,6 +520,42 @@ void test_real_webgpu_slang_forward_plus() {
     std::memcpy(&multi_cmd, multi_ind->data(), sizeof(multi_cmd));
     ML_CHECK(multi_cmd.instance_count == 85);
 
+    // GPU Compute Particles, Swarm (512 Boids), Bullet-Hell + GPU-side coarse collision readback, SSR & Visualizer
+    renderer.particles().emit_burst({0.0f, 1.0f, 0.0f}, 512, {2.5f, 0.9f, 0.2f}, 2.0f, 8.0f);
+    renderer.swarm().spawn_wave(rhi, 512, {0.0f, 0.35f, -4.0f}, 10.0f, 6.0f, 30.0f, {2.5f, 0.2f, 0.2f});
+    // Emit a bullet directly aimed at player (0,0.5,0) to verify GPU atomic collision detection
+    renderer.bullets().emit_bullet({0.0f, 0.5f, 0.0f}, {0.0f, 0.0f, 0.0f}, {2.0f, 0.2f, 2.0f}, 0.0f, 0.5f, 2.0f);
+    renderer.bullets().emit_spiral_ring({0.0f, 0.5f, -5.0f}, 24, 0.0f, 8.0f, {0.3f, 2.2f, 3.0f}, true);
+
+    uint32_t gpu_bullet_hits = 0;
+    renderer.set_hdr_overlay_callback([&](rhi::RhiDevice& dev, rhi::RhiTextureHandle hdr, rhi::RhiTextureHandle depth,
+                                          const Mat4& vp, const Vec3& right, const Vec3& up) {
+        renderer.swarm().step_and_render(dev, hdr, depth, vp, cam.position, {0, 0.5f, 0}, {0.4f, 0.8f, 0.3f},
+                                         -20.0f, 20.0f, -20.0f, 20.0f, {}, 0.0f, 5.0f, 0u, 0.016f);
+        renderer.particles().step_and_render(dev, hdr, depth, vp, right, up, 0.016f);
+        gpu_bullet_hits = renderer.bullets().step_and_render(dev, hdr, depth, vp, right, up,
+                                                             {0.0f, 0.5f, 0.0f}, 0.6f, false, {},
+                                                             30.0f, 30.0f, 0.016f, true);
+    });
+    render::SceneFxState fx{};
+    fx.ssr_strength = 0.85f;
+    fx.chromatic_aberration = 0.35f;
+    fx.shockwave_radius = 0.3f;
+    fx.shockwave_strength = 0.8f;
+    fx.debug_view = render::RenderDebugView::Final;
+    renderer.set_scene_fx(fx);
+    renderer.build_and_render(rhi, rg, world, transforms, cam, lights, 64, 64);
+    ML_CHECK(gpu_bullet_hits >= 1u);
+    ML_CHECK(renderer.swarm().alive_count() == 512u);
+
+    // Switch Render Pass Visualizer to Wireframe & Normal modes
+    fx.debug_view = render::RenderDebugView::Wireframe;
+    renderer.set_scene_fx(fx);
+    renderer.build_and_render(rhi, rg, world, transforms, cam, lights, 64, 64);
+    fx.debug_view = render::RenderDebugView::Final;
+    renderer.set_scene_fx(fx);
+    renderer.set_hdr_overlay_callback({});
+
     // Real WebGPU device.lost recovery test: rebuilds adapter, device, buffers, and pipelines, then re-renders!
     ML_CHECK(rhi.handle_device_lost().has_value());
     ML_CHECK(rhi.stats().device_generation == 2);

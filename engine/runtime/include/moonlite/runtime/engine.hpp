@@ -85,6 +85,11 @@ public:
     const render::CameraState& camera() const noexcept { return camera_; }
     void set_camera(const render::CameraState& cam) noexcept { camera_ = cam; }
 
+    void submit_point_light(const render::PointLight& light) noexcept { frame_lights_.push_back(light); }
+    void clear_point_lights() noexcept { frame_lights_.clear(); }
+    void set_time_scale(float scale) noexcept { time_scale_ = scale > 0.0f ? scale : 0.0f; }
+    float time_scale() const noexcept { return time_scale_; }
+
 private:
     struct ScriptBridge;
 
@@ -112,6 +117,8 @@ private:
     std::string entry_module_{};
     bool has_entry_module_{false};
     render::CameraState camera_{};
+    std::vector<render::PointLight> frame_lights_;
+    float time_scale_{1.0f};
 };
 
 } // namespace moonlite

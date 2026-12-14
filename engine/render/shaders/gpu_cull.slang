@@ -16,6 +16,8 @@ struct CullUniforms {
 struct InstanceInput {
     float4x4 worldMatrix;
     float4 boundingSphere; // xyz = center offset, w = radius
+    float4 colorRoughness; // rgb = baseColor, a = roughness
+    float4 emissiveMetal;  // rgb = HDR emissive, a = metallic
 };
 
 struct DrawIndexedIndirectArgs {

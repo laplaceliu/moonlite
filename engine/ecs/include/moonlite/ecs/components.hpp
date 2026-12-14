@@ -90,4 +90,11 @@ struct RigidBodyComponent {
     uint8_t _pad[3]{};
 };
 
+struct RenderMaterial {
+    Vec3 base_color{0.8f, 0.85f, 0.92f};
+    float roughness{0.42f};
+    Vec3 emissive{0.0f, 0.0f, 0.0f};
+    float metallic{0.25f};
+};
+
 } // namespace moonlite

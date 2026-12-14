@@ -70,13 +70,18 @@ struct alignas(16) GpuPostFxUniforms {
     uint32_t width{1280};
     uint32_t height{720};
     float gtao_strength{0.65f};
-    float bloom_intensity{0.35f};
+    float bloom_intensity{0.45f};
     float exposure{1.15f};
     float z_near{0.1f};
     float z_far{500.0f};
-    float pad0{0.0f};
+    float ssr_strength{0.0f};
+    float chromatic_aberration{0.0f};
+    float shockwave_strength{0.0f};
+    float shockwave_radius{0.0f};
+    uint32_t debug_view{0};
+    float shockwave_center_time[4]{0.5f, 0.5f, 0.0f, 0.0f};
 };
-static_assert(sizeof(GpuPostFxUniforms) == 32);
+static_assert(sizeof(GpuPostFxUniforms) == 64);
 
 struct alignas(16) GpuUiUniforms {
     float screen_w{1280.0f};
@@ -563,6 +568,10 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
     ui_overlay_pipe_ = *r_ui;
     pick_pipe_ = *r_pick;
 
+    if (auto r = particles_.initialize(device); !r) return r;
+    if (auto r = swarm_.initialize(device, cube_vb_, cube_ib_, 36); !r) return r;
+    if (auto r = bullets_.initialize(device); !r) return r;
+
     last_device_gen_ = device.stats().device_generation;
     pending_bones_.assign(kMaxBones, Mat4::identity());
     bones_dirty_ = false;
@@ -813,7 +822,23 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         if (idx == 0) primary_mesh_id = mid;
         const float r = meshes_[mid].bound_radius * std::max({t.scale.x, t.scale.y, t.scale.z, 1.0f});
 
-        scratch_instances_.push_back(GpuInstanceInput{wm, {0.0f, 0.0f, 0.0f, r}});
+        GpuInstanceInput inst_in;
+        inst_in.world_matrix = wm;
+        inst_in.bounding_sphere[0] = 0.0f;
+        inst_in.bounding_sphere[1] = 0.0f;
+        inst_in.bounding_sphere[2] = 0.0f;
+        inst_in.bounding_sphere[3] = r;
+        if (const auto* rm = world.try_get<RenderMaterial>(id)) {
+            inst_in.color_roughness[0] = rm->base_color.x;
+            inst_in.color_roughness[1] = rm->base_color.y;
+            inst_in.color_roughness[2] = rm->base_color.z;
+            inst_in.color_roughness[3] = std::max(0.04f, rm->roughness);
+            inst_in.emissive_metal[0] = rm->emissive.x;
+            inst_in.emissive_metal[1] = rm->emissive.y;
+            inst_in.emissive_metal[2] = rm->emissive.z;
+            inst_in.emissive_metal[3] = rm->metallic;
+        }
+        scratch_instances_.push_back(inst_in);
         scratch_entity_ids_.push_back(static_cast<uint32_t>(id.to_bits()));
         scratch_mesh_ids_.push_back(mid);
         scratch_mat_ids_.push_back(mr.material_id);
@@ -871,7 +896,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     (void)device.write_buffer(depth_pass_ubo_, 0, std::as_bytes(std::span{&dpu, 1}));
 
     // Build 4 CSM light-space orthographic projections
-    const Vec3 light_dir = Vec3{0.577f, 0.577f, 0.577f}.normalized();
+    const Vec3 light_dir = scene_fx_.dir_light_dir.normalized();
     const float cascade_radii[4]{12.0f, 30.0f, 75.0f, 180.0f};
     GpuFrameGlobals fg{};
     fg.view_proj = view_proj;
@@ -913,9 +938,18 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     fg.camera_pos_time[0] = camera.position.x;
     fg.camera_pos_time[1] = camera.position.y;
     fg.camera_pos_time[2] = camera.position.z;
+    fg.camera_pos_time[3] = scene_fx_.time_sec;
+    fg.light_dir_int[0] = light_dir.x;
+    fg.light_dir_int[1] = light_dir.y;
+    fg.light_dir_int[2] = light_dir.z;
+    fg.light_dir_int[3] = scene_fx_.dir_light_intensity;
+    fg.light_color[0] = scene_fx_.dir_light_color.x;
+    fg.light_color[1] = scene_fx_.dir_light_color.y;
+    fg.light_color[2] = scene_fx_.dir_light_color.z;
+    fg.light_color[3] = scene_fx_.ibl_strength;
     fg.screen_cluster[0] = scene_w;
     fg.screen_cluster[1] = scene_h;
-    fg.screen_cluster[2] = static_cast<uint32_t>(camera.z_far * 100.0f);
+    fg.screen_cluster[2] = static_cast<uint32_t>(scene_fx_.debug_view);
     fg.screen_cluster[3] = cascades;
     fg.clip_near_far[0] = camera.z_near;
     fg.clip_near_far[1] = camera.z_far;
@@ -945,10 +979,18 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     pfu.width = scene_w;
     pfu.height = scene_h;
     pfu.gtao_strength = last_stats_.gtao_enabled ? 0.65f : 0.0f;
-    pfu.bloom_intensity = last_stats_.bloom_enabled ? 0.35f : 0.0f;
-    pfu.exposure = 1.15f;
+    pfu.bloom_intensity = last_stats_.bloom_enabled ? scene_fx_.bloom_intensity : 0.0f;
+    pfu.exposure = scene_fx_.exposure;
     pfu.z_near = camera.z_near;
     pfu.z_far = camera.z_far;
+    pfu.ssr_strength = scene_fx_.ssr_strength;
+    pfu.chromatic_aberration = scene_fx_.chromatic_aberration;
+    pfu.shockwave_strength = scene_fx_.shockwave_strength;
+    pfu.shockwave_radius = scene_fx_.shockwave_radius;
+    pfu.debug_view = static_cast<uint32_t>(scene_fx_.debug_view);
+    pfu.shockwave_center_time[0] = scene_fx_.shockwave_uv[0];
+    pfu.shockwave_center_time[1] = scene_fx_.shockwave_uv[1];
+    pfu.shockwave_center_time[2] = scene_fx_.time_sec;
     (void)device.write_buffer(post_fx_ubo_, 0, std::as_bytes(std::span{&pfu, 1}));
 
     // Build 2D/MSDF UI vertex/index buffers if any UI quads queued
@@ -978,6 +1020,13 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     }
     last_stats_.ui_quads_drawn = ui_quad_count;
     queued_ui_quads_.clear();
+
+    // Camera basis for HDR billboard overlays (GPU particles & bullets)
+    const Vec3 cam_fwd = (camera.target - camera.position).normalized();
+    Vec3 cam_right = Vec3::cross(cam_fwd, Vec3{0.0f, 1.0f, 0.0f});
+    if (cam_right.length_sq() < 1e-6f) cam_right = {1.0f, 0.0f, 0.0f};
+    cam_right = cam_right.normalized();
+    const Vec3 cam_up = Vec3::cross(cam_right, cam_fwd).normalized();
 
     // Build & execute declarative RenderGraph
     graph.reset();
@@ -1053,6 +1102,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         rpd.color_target = hdr_color_;
         rpd.depth_target = depth_tex_;
         rpd.clear_color = true;
+        std::memcpy(rpd.clear_rgba, scene_fx_.clear_rgba, sizeof(rpd.clear_rgba));
         rpd.clear_depth = false; // DepthPrePass already cleared & populated depth_tex_
         (void)device.submit_render_pass(rpd);
 
@@ -1075,6 +1125,11 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
             brpd.clear_color = false;
             brpd.clear_depth = false;
             (void)device.submit_render_pass(brpd);
+        }
+
+        // GPU Compute Swarm, Particles, and Bullet-Hell HDR overlay (reflected by SSR & bloomed by PostFX!)
+        if (hdr_overlay_cb_) {
+            hdr_overlay_cb_(device, hdr_color_, depth_tex_, view_proj, cam_right, cam_up);
         }
     });
 

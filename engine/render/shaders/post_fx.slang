@@ -8,7 +8,12 @@ struct PostFxUniforms {
     float exposure;
     float zNear;
     float zFar;
-    float _pad0;
+    float ssrStrength;
+    float chromaticAberration;
+    float shockwaveStrength;
+    float shockwaveRadius;
+    uint debugView; // 0=Final, 1=Albedo, 2=Normal, 3=Roughness, 4=LightingOnly, 5=Wireframe
+    float4 shockwaveCenterTime; // xy = screen UV center, z = time, w = pad
 };
 
 struct VsOut {
@@ -45,43 +50,90 @@ float3 aces_tonemap(float3 x) {
 
 [shader("fragment")]
 float4 fs_main(VsOut input) : SV_Target0 {
+    float2 uv = input.uv;
     float2 texel = float2(1.0 / max(1.0, float(uPost.width)), 1.0 / max(1.0, float(uPost.height)));
-    float3 hdr = hdrColorTex.Sample(linearSampler, input.uv).rgb;
 
-    // Lightweight 8-tap screen-space GTAO horizon occlusion
+    // Debug visualizer modes (Albedo / Normal / Roughness / Wireframe) bypass distortion & tonemap
+    if (uPost.debugView == 1u || uPost.debugView == 2u || uPost.debugView == 3u || uPost.debugView == 5u) {
+        float3 rawCol = hdrColorTex.Sample(linearSampler, uv).rgb;
+        return float4(clamp(rawCol, 0.0, 1.0), 1.0);
+    }
+
+    // 1. Shockwave radial ring screen distortion (Right-click shockwave & Boss core explosion)
+    if (uPost.shockwaveStrength > 0.001 && uPost.shockwaveRadius > 0.001) {
+        float2 d = uv - uPost.shockwaveCenterTime.xy;
+        float dist = length(d);
+        float ring = exp(-pow((dist - uPost.shockwaveRadius) / 0.06, 2.0));
+        float2 dir = (dist > 0.001) ? (d / dist) : float2(0.0, 0.0);
+        uv = clamp(uv + dir * ring * uPost.shockwaveStrength * 0.045, 0.001, 0.999);
+    }
+
+    // 2. Chromatic Aberration (on player hit / boss phase shock)
+    float3 hdr;
+    if (uPost.chromaticAberration > 0.001) {
+        float2 offset = (uv - float2(0.5, 0.5)) * uPost.chromaticAberration * 0.03;
+        hdr.r = hdrColorTex.Sample(linearSampler, clamp(uv + offset, 0.0, 1.0)).r;
+        hdr.g = hdrColorTex.Sample(linearSampler, uv).g;
+        hdr.b = hdrColorTex.Sample(linearSampler, clamp(uv - offset, 0.0, 1.0)).b;
+    } else {
+        hdr = hdrColorTex.Sample(linearSampler, uv).rgb;
+    }
+
+    int2 px = int2(int(clamp(uv.x * float(uPost.width), 0.0, float(uPost.width - 1u))),
+                   int(clamp(uv.y * float(uPost.height), 0.0, float(uPost.height - 1u))));
+    float centerDepth = depthTex.Load(int3(px, 0));
+    float centerZ = linearize_depth(centerDepth);
+
+    // 3. Lightweight screen-space GTAO
     float ao = 1.0;
     if (uPost.gtaoStrength > 0.001) {
-        int2 px = int2(int(clamp(input.uv.x * float(uPost.width), 0.0, float(uPost.width - 1u))),
-                       int(clamp(input.uv.y * float(uPost.height), 0.0, float(uPost.height - 1u))));
-        float centerZ = linearize_depth(depthTex.Load(int3(px, 0)));
         float occ = 0.0;
         const float2 dirs[4] = { float2(2.0, 0.0), float2(-2.0, 0.0), float2(0.0, 2.0), float2(0.0, -2.0) };
         for (int i = 0; i < 4; ++i) {
             int2 sp = clamp(px + int2(dirs[i]), int2(0, 0), int2(int(uPost.width) - 1, int(uPost.height) - 1));
             float sz = linearize_depth(depthTex.Load(int3(sp, 0)));
             float diff = centerZ - sz;
-            if (diff > 0.03 && diff < 1.5) {
-                occ += 0.25;
-            }
+            if (diff > 0.03 && diff < 1.5) occ += 0.25;
         }
         ao = clamp(1.0 - occ * uPost.gtaoStrength, 0.35, 1.0);
     }
 
-    // Dual-tap wide bloom bright-threshold extraction
-    float3 bloom = float3(0.0, 0.0, 0.0);
-    if (uPost.bloomIntensity > 0.001) {
-        const float2 offsets[4] = {
-            float2(-2.5, -2.5), float2(2.5, -2.5), float2(-2.5, 2.5), float2(2.5, 2.5)
-        };
-        for (int i = 0; i < 4; ++i) {
-            float3 s = hdrColorTex.Sample(linearSampler, clamp(input.uv + offsets[i] * texel, 0.0, 1.0)).rgb;
+    // 4. Screen-Space Reflections (SSR) for glossy metallic / flooded data-center floors
+    float3 ssr = float3(0.0, 0.0, 0.0);
+    if (uPost.ssrStrength > 0.001 && centerDepth < 0.999) {
+        float3 reflAccum = float3(0.0, 0.0, 0.0);
+        float wSum = 0.001;
+        // Raymarch upward in screen space to catch glowing neon bullets, explosions, and cores
+        for (int stepIdx = 1; stepIdx <= 6; ++stepIdx) {
+            float t = float(stepIdx) / 6.0;
+            float2 ruv = uv - float2(0.0, t * 0.14);
+            if (ruv.y < 0.01) break;
+            float3 s = hdrColorTex.Sample(linearSampler, ruv).rgb;
             float lum = dot(s, float3(0.2126, 0.7152, 0.0722));
-            bloom += max(s - float3(0.85, 0.85, 0.85), float3(0.0, 0.0, 0.0)) * step(0.85, lum);
+            float bright = smoothstep(0.65, 2.2, lum);
+            float w = (1.0 - t * 0.65) * bright;
+            reflAccum += s * w;
+            wSum += w;
         }
-        bloom *= 0.25 * uPost.bloomIntensity;
+        ssr = (reflAccum / max(1.0, wSum)) * uPost.ssrStrength * 0.55;
     }
 
-    float3 combined = hdr * ao + bloom;
+    // 5. Dual-ring HDR Neon Bloom
+    float3 bloom = float3(0.0, 0.0, 0.0);
+    if (uPost.bloomIntensity > 0.001) {
+        const float2 offsets[8] = {
+            float2(-2.0, -2.0), float2(2.0, -2.0), float2(-2.0, 2.0), float2(2.0, 2.0),
+            float2(-5.0,  0.0), float2(5.0,  0.0), float2( 0.0, -5.0), float2(0.0, 5.0)
+        };
+        for (int i = 0; i < 8; ++i) {
+            float3 s = hdrColorTex.Sample(linearSampler, clamp(uv + offsets[i] * texel, 0.0, 1.0)).rgb;
+            float lum = dot(s, float3(0.2126, 0.7152, 0.0722));
+            bloom += max(s - float3(0.75, 0.75, 0.75), float3(0.0, 0.0, 0.0)) * step(0.75, lum);
+        }
+        bloom *= (1.0 / 8.0) * uPost.bloomIntensity;
+    }
+
+    float3 combined = hdr * ao + ssr + bloom;
     float3 ldr = aces_tonemap(combined * uPost.exposure);
     float3 srgb = pow(ldr, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
     return float4(srgb, 1.0);

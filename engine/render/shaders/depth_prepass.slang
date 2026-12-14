@@ -7,6 +7,8 @@ struct DepthPassUniforms {
 struct InstanceInput {
     float4x4 worldMatrix;
     float4 boundingSphere;
+    float4 colorRoughness;
+    float4 emissiveMetal;
 };
 
 struct VertexInput {

@@ -13,3 +13,15 @@ endif()
 
 moonlite_configure_target(moonlite_vertical_slice)
 moonlite_optimize_wasm(moonlite_vertical_slice)
+
+add_executable(moonlite_core_breach
+    core_breach/core_breach_game.cpp
+    core_breach/main.cpp
+)
+
+target_link_libraries(moonlite_core_breach PRIVATE
+    moonlite_runtime
+)
+
+moonlite_configure_target(moonlite_core_breach)
+moonlite_optimize_wasm(moonlite_core_breach)

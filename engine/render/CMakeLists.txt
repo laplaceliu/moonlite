@@ -21,6 +21,12 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/post_fx.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_overlay.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/object_id_pick.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gpu_particles_sim.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gpu_particles_render.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gpu_swarm_sim.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gpu_swarm_render.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gpu_bullets_sim.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gpu_bullets_render.slang"
     COMMENT "Compiling MoonLite Slang shaders to WGSL"
     VERBATIM
 )
@@ -30,6 +36,7 @@ add_custom_target(moonlite_shaders DEPENDS "${MOONLITE_GENERATED_SHADER_HEADER}"
 add_library(moonlite_render STATIC
     src/mesh_asset.cpp
     src/ktx2_asset.cpp
+    src/gpu_compute_systems.cpp
     src/forward_plus.cpp
 )
 

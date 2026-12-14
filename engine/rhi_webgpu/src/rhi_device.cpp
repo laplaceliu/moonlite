@@ -750,15 +750,15 @@ void RhiDevice::create_backend_pipeline(uint32_t idx, bool wait_ready) noexcept 
         WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
         blend.color.operation = WGPUBlendOperation_Add;
         blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-        blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        blend.color.dstFactor = desc.additive_blend ? WGPUBlendFactor_One : WGPUBlendFactor_OneMinusSrcAlpha;
         blend.alpha.operation = WGPUBlendOperation_Add;
         blend.alpha.srcFactor = WGPUBlendFactor_One;
-        blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+        blend.alpha.dstFactor = desc.additive_blend ? WGPUBlendFactor_One : WGPUBlendFactor_OneMinusSrcAlpha;
 
         WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
         target.format = to_wgpu_format(desc.color_format);
         target.writeMask = WGPUColorWriteMask_All;
-        if (desc.alpha_blend) {
+        if (desc.alpha_blend || desc.additive_blend) {
             target.blend = &blend;
         }
 
@@ -950,7 +950,8 @@ Result<RhiPipelineHandle> RhiDevice::create_pipeline_async(PipelineDesc desc, bo
                           (static_cast<uint64_t>(desc.color_format) << 8) ^
                           (desc.has_depth ? 0x10000ULL : 0ULL) ^
                           (desc.depth_only ? 0x20000ULL : 0ULL) ^
-                          (desc.alpha_blend ? 0x40000ULL : 0ULL);
+                          (desc.alpha_blend ? 0x40000ULL : 0ULL) ^
+                          (desc.additive_blend ? 0x80000ULL : 0ULL);
     }
     for (uint32_t i = 1; i < pipelines_.size(); ++i) {
         if (pipelines_[i].desc.state_hash == desc.state_hash &&
@@ -1083,6 +1084,7 @@ VoidResult RhiDevice::submit_compute_pass(RhiPipelineHandle compute_pipe,
     if (!is_pipeline_ready(compute_pipe)) {
         return make_error(ErrorCode::InvalidArgument, "compute pipeline not ready");
     }
+    const auto t0 = std::chrono::steady_clock::now();
     ++stats_.compute_dispatches_this_frame;
 #if MOONLITE_HAS_WEBGPU
     if (gpu_->device && gpu_->queue &&
@@ -1105,6 +1107,8 @@ VoidResult RhiDevice::submit_compute_pass(RhiPipelineHandle compute_pipe,
         wgpuCommandBufferRelease(cmd);
     }
 #endif
+    stats_.compute_pass_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
     return {};
 }
 
@@ -1112,6 +1116,7 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
     if (!is_pipeline_ready(desc.pipeline)) {
         return make_error(ErrorCode::InvalidArgument, "render pipeline not ready");
     }
+    const auto t0 = std::chrono::steady_clock::now();
     ++stats_.draw_calls_this_frame;
 #if MOONLITE_HAS_WEBGPU
     if (!gpu_->device || !gpu_->queue ||
@@ -1127,18 +1132,20 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
                 color_view = gpu_->texture_views[desc.color_target.id];
             }
         } else if (gpu_->surface && gpu_->surface_configured) {
-            WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
-            wgpuSurfaceGetCurrentTexture(gpu_->surface, &st);
-            if (st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
-                st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
-                if (gpu_->current_surface_texture) {
-                    wgpuTextureRelease(gpu_->current_surface_texture);
-                }
-                gpu_->current_surface_texture = st.texture;
-                color_view = wgpuTextureCreateView(st.texture, nullptr);
+            if (gpu_->current_surface_texture) {
+                color_view = wgpuTextureCreateView(gpu_->current_surface_texture, nullptr);
                 owns_color_view = true;
-            } else if (st.texture) {
-                wgpuTextureRelease(st.texture);
+            } else {
+                WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+                wgpuSurfaceGetCurrentTexture(gpu_->surface, &st);
+                if (st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+                    st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+                    gpu_->current_surface_texture = st.texture;
+                    color_view = wgpuTextureCreateView(st.texture, nullptr);
+                    owns_color_view = true;
+                } else if (st.texture) {
+                    wgpuTextureRelease(st.texture);
+                }
             }
         }
         if (!color_view) return {};
@@ -1203,7 +1210,7 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
             wgpuRenderPassEncoderDrawIndexed(rp, desc.index_count, desc.instance_count, 0, 0, desc.first_instance);
         }
     } else if (desc.index_count > 0 && !desc.vertex_buffer && !desc.index_buffer) {
-        // Fullscreen triangle / vertexless pass (e.g. PostFX / UI)
+        // Fullscreen triangle / vertexless instanced billboard pass (e.g. PostFX / GPU Particles / GPU Bullets)
         wgpuRenderPassEncoderDraw(rp, desc.index_count, desc.instance_count, 0, desc.first_instance);
     }
     wgpuRenderPassEncoderEnd(rp);
@@ -1216,6 +1223,8 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
 
     if (owns_color_view) wgpuTextureViewRelease(color_view);
 #endif
+    stats_.render_pass_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
     return {};
 }
 

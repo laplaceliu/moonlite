@@ -65,10 +65,19 @@ NativeSurfaceDesc SdlPlatformHost::native_surface() const noexcept {
 
 bool SdlPlatformHost::poll_events() noexcept {
     if (!sdl_init_) return false;
+    input_.viz_mode_key = -1;
+    input_.look_dx = 0.0f;
+    input_.look_dy = 0.0f;
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_EVENT_QUIT) {
             quit_requested_ = true;
+        } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+            const SDL_Scancode sc = ev.key.scancode;
+            if (sc == SDL_SCANCODE_ESCAPE) quit_requested_ = true;
+            else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_6) {
+                input_.viz_mode_key = static_cast<int32_t>(sc - SDL_SCANCODE_1);
+            }
         } else if (ev.type == SDL_EVENT_WINDOW_RESIZED && window_) {
             int w = 0, h = 0;
             SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(window_), &w, &h);
@@ -78,6 +87,36 @@ bool SdlPlatformHost::poll_events() noexcept {
             }
         }
     }
+
+    int num_keys = 0;
+    const bool* keys = SDL_GetKeyboardState(&num_keys);
+    auto key_down = [&](SDL_Scancode sc) -> bool {
+        return keys && static_cast<int>(sc) < num_keys && keys[sc];
+    };
+    input_.move_x = (key_down(SDL_SCANCODE_D) || key_down(SDL_SCANCODE_RIGHT) ? 1.0f : 0.0f) -
+                    (key_down(SDL_SCANCODE_A) || key_down(SDL_SCANCODE_LEFT) ? 1.0f : 0.0f);
+    input_.move_y = (key_down(SDL_SCANCODE_W) || key_down(SDL_SCANCODE_UP) ? 1.0f : 0.0f) -
+                    (key_down(SDL_SCANCODE_S) || key_down(SDL_SCANCODE_DOWN) ? 1.0f : 0.0f);
+
+    float mx = 0.0f, my = 0.0f;
+    const SDL_MouseButtonFlags mb = SDL_GetMouseState(&mx, &my);
+    if (cfg_.width > 0 && cfg_.height > 0) {
+        input_.mouse_x = mx / static_cast<float>(cfg_.width);
+        input_.mouse_y = my / static_cast<float>(cfg_.height);
+    }
+
+    uint32_t btns = 0;
+    if (mb & SDL_BUTTON_LMASK) btns |= InputSnapshot::kBtnFire;
+    if (mb & SDL_BUTTON_RMASK) btns |= InputSnapshot::kBtnShockwave;
+    if (key_down(SDL_SCANCODE_SPACE)) btns |= InputSnapshot::kBtnDash;
+    if (key_down(SDL_SCANCODE_F) || key_down(SDL_SCANCODE_Q)) btns |= InputSnapshot::kBtnFlare;
+    if (key_down(SDL_SCANCODE_E)) btns |= InputSnapshot::kBtnWeaponSwitch;
+    if (key_down(SDL_SCANCODE_TAB) || key_down(SDL_SCANCODE_F1)) btns |= InputSnapshot::kBtnToggleHud;
+    if (key_down(SDL_SCANCODE_B)) btns |= InputSnapshot::kBtnBerserk;
+
+    input_.pressed_mask = btns & ~prev_buttons_;
+    input_.buttons_mask = btns;
+    prev_buttons_ = btns;
     return !quit_requested_;
 }
 
