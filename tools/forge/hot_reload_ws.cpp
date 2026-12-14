@@ -15,6 +15,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <random>
 
 namespace moonlite::forge {
 
@@ -117,7 +118,14 @@ std::vector<uint8_t> build_ws_frame(std::span<const std::byte> payload, bool mas
         for (int i = 7; i >= 0; --i) frame.push_back(static_cast<uint8_t>((sz >> (i * 8)) & 0xFF));
     }
     if (mask_client) {
-        const uint8_t mkey[4]{0x12, 0x34, 0x56, 0x78};
+        thread_local std::mt19937 rng{std::random_device{}()};
+        const uint32_t r = rng();
+        const uint8_t mkey[4]{
+            static_cast<uint8_t>(r & 0xFF),
+            static_cast<uint8_t>((r >> 8) & 0xFF),
+            static_cast<uint8_t>((r >> 16) & 0xFF),
+            static_cast<uint8_t>((r >> 24) & 0xFF),
+        };
         frame.insert(frame.end(), mkey, mkey + 4);
         for (size_t i = 0; i < payload.size(); ++i) {
             frame.push_back(static_cast<uint8_t>(payload[i]) ^ mkey[i & 3]);

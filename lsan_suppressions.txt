@@ -1,0 +1,6 @@
+# LeakSanitizer suppressions for MoonLite CI/CD
+# Mesa llvmpipe (libvulkan_lvp.so) / LLVM ICD driver objects get dlclosed at Vulkan instance teardown,
+# leaving driver-internal allocations symbolized as <unknown module>.
+leak:<unknown module>
+leak:libvulkan_lvp
+leak:libLLVM

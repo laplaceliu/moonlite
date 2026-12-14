@@ -2,11 +2,14 @@
 
 #include "moonlite/core/error.hpp"
 #include "moonlite/core/hash.hpp"
+#include "moonlite/core/task_graph.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace moonlite {
@@ -20,6 +23,7 @@ enum class ChunkPriority : uint8_t {
 
 enum class ChunkCompression : uint8_t {
     None = 0,
+    Zstd = 1,
 };
 
 enum class CapabilityFlag : uint64_t {
@@ -62,6 +66,7 @@ struct GpakInputChunk {
 struct GpakBuildInput {
     BootManifest manifest;
     std::vector<GpakInputChunk> chunks;
+    bool enable_zstd{true};
 };
 
 class GpakPackage {
@@ -78,15 +83,46 @@ public:
 
     const GpakChunkEntry* find_entry(std::string_view path) const noexcept;
     Result<std::span<const std::byte>> read_chunk(std::string_view path, bool verify_hash = true) const noexcept;
+    Result<std::vector<std::byte>> read_chunk_decoded(std::string_view path, bool verify_hash = true) const noexcept;
     VoidResult verify_all() const noexcept;
 
     bool is_engine_compatible(uint16_t runtime_major, uint16_t runtime_minor,
                               uint32_t min_bytecode_ver, uint32_t max_bytecode_ver) const noexcept;
 
+    static Result<std::vector<std::byte>> decode_chunk_bytes(const GpakChunkEntry& entry,
+                                                             std::span<const std::byte> raw_slice,
+                                                             bool verify_hash = true) noexcept;
+
 private:
     BootManifest manifest_;
     std::vector<GpakChunkEntry> entries_;
     std::vector<std::byte> blob_;
+};
+
+// Streaming Range / Essential-First reader for .gpak packages (engine_design.md §6)
+// Parses only header + chunk index first, then fetches Essential or Streaming chunks by byte range.
+class GpakStreamSession {
+public:
+    using RangeFetchFn = std::function<Result<std::vector<std::byte>>(uint64_t offset, uint64_t size)>;
+
+    static Result<GpakStreamSession> open_file(std::string_view file_path) noexcept;
+    static Result<GpakStreamSession> open_range(uint64_t total_size, RangeFetchFn fetcher) noexcept;
+
+    VoidResult fetch_essential() noexcept;
+    TaskId request_chunk_async(TaskGraph& tg, std::string_view path) noexcept;
+    bool is_chunk_cached(std::string_view path) const noexcept;
+    Result<std::vector<std::byte>> read_chunk_decoded(std::string_view path) noexcept;
+
+    const BootManifest& manifest() const noexcept { return manifest_; }
+    const std::vector<GpakChunkEntry>& entries() const noexcept { return entries_; }
+    uint64_t bytes_streamed() const noexcept { return bytes_streamed_; }
+
+private:
+    BootManifest manifest_{};
+    std::vector<GpakChunkEntry> entries_;
+    RangeFetchFn fetcher_;
+    std::unordered_map<std::string, std::vector<std::byte>> fetched_chunks_;
+    uint64_t bytes_streamed_{0};
 };
 
 } // namespace moonlite

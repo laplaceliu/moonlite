@@ -1,5 +1,6 @@
 #include "asset_importer.hpp"
 #include "hot_reload_ws.hpp"
+#include "scene_editor.hpp"
 #include "moonlite/core/hash.hpp"
 #include "moonlite/script/luau_vm.hpp"
 #include "moonlite/vfs/gpak.hpp"
@@ -52,6 +53,7 @@ void print_usage() {
         "  forge compile <in.luau> <out.luauc>\n"
         "  forge import-gltf <in.gltf|glb> <out_dir>\n"
         "  forge pack <input_dir> <out.gpak> [entry_module]\n"
+        "  forge publish <project_dir> <out_dir> [entry_module]\n"
         "  forge inspect <file.gpak>\n"
         "  forge watch <project_dir> [port]\n");
 }
@@ -201,6 +203,21 @@ int main(int argc, char** argv) {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
+        return 0;
+    }
+
+    if (cmd == "publish" && argc >= 4) {
+        const std::string entry = (argc >= 5) ? argv[4] : "main";
+        auto pub = moonlite::forge::publish_gpak_bundle(argv[2], argv[3], entry);
+        if (!pub) {
+            std::fprintf(stderr, "Publish failed: %.*s\n",
+                         static_cast<int>(pub.error().message.size()), pub.error().message.data());
+            return 1;
+        }
+        std::printf("Published %s -> %s (gpak_chunks=%u, fastcdc_chunks=%u, bytes=%llu, blake3=%s)\n",
+                    argv[2], pub->gpak_path.c_str(), pub->gpak_chunks, pub->fastcdc_chunks,
+                    static_cast<unsigned long long>(pub->total_bytes),
+                    moonlite::hash_to_hex(pub->gpak_blake3).c_str());
         return 0;
     }
 

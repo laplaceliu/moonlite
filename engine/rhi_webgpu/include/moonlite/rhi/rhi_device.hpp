@@ -44,6 +44,15 @@ struct AdapterCapabilities {
         if (supports_etc2) return CompressedFormat::ETC2;
         return CompressedFormat::RGBA8;
     }
+
+    float resolution_scale() const noexcept {
+        switch (recommended_tier) {
+        case QualityTier::High: return 1.0f;
+        case QualityTier::Medium: return 0.85f;
+        case QualityTier::Low: return 0.70f;
+        }
+        return 1.0f;
+    }
 };
 
 enum class TextureFormat : uint8_t {
@@ -52,6 +61,10 @@ enum class TextureFormat : uint8_t {
     BGRA8Unorm,
     Depth32Float,
     R32Uint,
+    R32Float,
+    BC7RGBAUnorm,
+    ETC2RGBA8Unorm,
+    ASTC4x4Unorm,
 };
 
 enum class BufferUsage : uint32_t {
@@ -70,6 +83,10 @@ enum class BindingKind : uint8_t {
     ReadOnlyStorageBuffer = 2,
     Sampler = 3,
     Texture2D = 4,
+    ComparisonSampler = 5,
+    Texture2DDepth = 6,
+    Texture2DUint = 7,
+    Texture2DUnfilterableFloat = 8,
 };
 
 enum class ShaderVisibility : uint32_t {
@@ -112,7 +129,8 @@ struct BufferDesc {
     std::string label;
     uint64_t size{0};
     uint32_t usage{0};
-    std::vector<std::byte> initial_data; // CPU-side copy retained for device.lost rebuild
+    std::vector<std::byte> initial_data; // CPU-side copy retained for device.lost rebuild when retain_cpu_copy=true
+    bool retain_cpu_copy{true};
 };
 
 struct TextureDesc {
@@ -126,6 +144,13 @@ struct TextureDesc {
     bool storage_binding{false};
     bool copy_src{false};
     bool copy_dst{false};
+};
+
+struct SamplerDesc {
+    std::string label{"LinearSampler"};
+    bool comparison{false};
+    bool clamp_to_edge{false};
+    bool linear{true};
 };
 
 struct RhiBufferHandle {
@@ -189,6 +214,9 @@ struct PipelineDesc {
     TextureFormat depth_format{TextureFormat::Depth32Float};
     bool depth_write{true};
     bool cull_back{false};
+    bool depth_only{false};
+    bool alpha_blend{false};
+    bool cull_front{false};
 };
 
 struct DrawIndexedIndirectCommand {
@@ -209,17 +237,24 @@ struct RenderPassSubmitDesc {
     uint64_t indirect_offset{0};
     uint32_t index_count{0};
     uint32_t instance_count{1};
-    RhiTextureHandle color_target{}; // empty => active WGPUSurface swapchain texture
+    uint32_t first_instance{0};
+    RhiTextureHandle color_target{}; // empty => active WGPUSurface swapchain texture (unless depth_only)
     RhiTextureHandle depth_target{};
+    bool depth_only{false};
     bool clear_color{true};
     float clear_rgba[4]{0.05f, 0.07f, 0.11f, 1.0f};
     bool clear_depth{true};
+    uint32_t viewport_x{0};
+    uint32_t viewport_y{0};
+    uint32_t viewport_width{0};  // 0 => full target
+    uint32_t viewport_height{0}; // 0 => full target
 };
 
 struct RhiStats {
     uint32_t live_buffers{0};
     uint32_t live_textures{0};
     uint32_t live_pipelines{0};
+    uint32_t pending_async_pipelines{0};
     uint32_t device_generation{1};
     uint32_t rebuild_count{0};
     uint64_t draw_calls_this_frame{0};
@@ -249,17 +284,25 @@ public:
 
     RhiBufferHandle create_buffer(BufferDesc desc) noexcept;
     RhiTextureHandle create_texture(TextureDesc desc) noexcept;
-    RhiSamplerHandle create_sampler(std::string label = "LinearSampler") noexcept;
+    RhiSamplerHandle create_sampler(SamplerDesc desc) noexcept;
+    RhiSamplerHandle create_sampler(std::string label = "LinearSampler") noexcept {
+        return create_sampler(SamplerDesc{std::move(label), false, false, true});
+    }
     RhiBindGroupLayoutHandle create_bind_group_layout(BindGroupLayoutDesc desc) noexcept;
     RhiBindGroupHandle create_bind_group(BindGroupDesc desc) noexcept;
-    Result<RhiPipelineHandle> create_pipeline_async(PipelineDesc desc) noexcept;
+    Result<RhiPipelineHandle> create_pipeline_async(PipelineDesc desc, bool wait_ready = true) noexcept;
+    void poll_async_pipelines() noexcept;
 
     void destroy_buffer(RhiBufferHandle h) noexcept;
     void destroy_texture(RhiTextureHandle h) noexcept;
+    void destroy_bind_group(RhiBindGroupHandle h) noexcept;
 
     VoidResult write_buffer(RhiBufferHandle h, uint64_t offset, std::span<const std::byte> data) noexcept;
     VoidResult write_texture_rgba8(RhiTextureHandle h, uint32_t width, uint32_t height,
                                    std::span<const uint8_t> rgba) noexcept;
+    VoidResult write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_level,
+                                       uint32_t width, uint32_t height,
+                                       std::span<const uint8_t> rgba) noexcept;
 
     VoidResult submit_compute_pass(RhiPipelineHandle compute_pipe,
                                    std::span<const RhiBindGroupHandle> bind_groups,
@@ -267,9 +310,10 @@ public:
     VoidResult submit_render_pass(const RenderPassSubmitDesc& desc) noexcept;
     VoidResult present_surface() noexcept;
 
-    // GPU readback (for compute verification & headless pixel assertions)
+    // GPU readback (for compute verification & headless pixel/picking assertions)
     Result<std::vector<uint8_t>> readback_buffer(RhiBufferHandle h, uint64_t offset, uint64_t size) noexcept;
     Result<std::vector<uint8_t>> readback_texture_rgba8(RhiTextureHandle h) noexcept;
+    Result<std::vector<uint8_t>> readback_texture_bytes(RhiTextureHandle h, uint32_t bytes_per_pixel) noexcept;
 
     // Simulate / handle WebGPU device.lost: rebuilds all live buffers, textures, bind groups,
     // and pipelines from retained CPU descriptors and fires onGraphicsReset.
@@ -310,7 +354,7 @@ private:
         uint32_t script_refs{0};
     };
     struct SamplerSlot {
-        std::string label;
+        SamplerDesc desc;
         bool alive{false};
         uint32_t device_gen{0};
     };
@@ -335,7 +379,7 @@ private:
     void create_backend_sampler(uint32_t slot_idx) noexcept;
     void create_backend_bgl(uint32_t slot_idx) noexcept;
     void create_backend_bg(uint32_t slot_idx) noexcept;
-    void create_backend_pipeline(uint32_t slot_idx) noexcept;
+    void create_backend_pipeline(uint32_t slot_idx, bool wait_ready = true) noexcept;
 
     AdapterCapabilities caps_;
     std::vector<BufferSlot> buffers_{BufferSlot{}};
@@ -344,9 +388,27 @@ private:
     std::vector<BindGroupLayoutSlot> bgls_{BindGroupLayoutSlot{}};
     std::vector<BindGroupSlot> bgs_{BindGroupSlot{}};
     std::vector<PipelineSlot> pipelines_{PipelineSlot{}};
+    std::vector<uint32_t> free_buffers_;
+    std::vector<uint32_t> free_textures_;
+    std::vector<uint32_t> free_bgs_;
     GraphicsResetCallback on_reset_;
     RhiStats stats_{};
     std::unique_ptr<WebGpuBackend> gpu_;
+};
+
+// Time-sliced GPU upload queue enforcing a per-frame upload time budget (engine_design.md §4.4)
+class RhiUploadQueue {
+public:
+    struct UploadTask {
+        std::function<void(RhiDevice&)> work;
+    };
+
+    void enqueue(std::function<void(RhiDevice&)> work) noexcept;
+    uint32_t flush_budget(RhiDevice& device, double budget_ms = 2.0) noexcept;
+    size_t pending_count() const noexcept { return pending_.size(); }
+
+private:
+    std::vector<UploadTask> pending_;
 };
 
 } // namespace moonlite::rhi

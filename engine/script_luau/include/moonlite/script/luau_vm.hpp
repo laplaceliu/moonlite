@@ -1,7 +1,9 @@
 #pragma once
 
 #include "moonlite/core/error.hpp"
+#include "moonlite/core/hash.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/script/buffer_protocol.hpp"
 #include "moonlite/script/resource_handle.hpp"
 #include "moonlite/vfs/vfs.hpp"
 
@@ -19,12 +21,118 @@ struct lua_State;
 
 namespace moonlite::script {
 
+struct IScriptEngineBridge {
+    virtual ~IScriptEngineBridge() = default;
+
+    virtual uint32_t bridge_raycast_batch(std::span<const RaycastReqPacket> reqs,
+                                          std::span<RaycastHitPacket> hits) noexcept {
+        (void)reqs;
+        (void)hits;
+        return 0;
+    }
+    virtual uint32_t bridge_overlap_sphere(float x, float y, float z, float radius,
+                                           std::span<uint32_t> out_ids) noexcept {
+        (void)x;
+        (void)y;
+        (void)z;
+        (void)radius;
+        (void)out_ids;
+        return 0;
+    }
+    virtual uint32_t bridge_create_mesh(std::string_view vfs_path) noexcept {
+        (void)vfs_path;
+        return 0;
+    }
+    virtual uint32_t bridge_create_audio_emitter(float x, float y, float z, float freq_hz) noexcept {
+        (void)x;
+        (void)y;
+        (void)z;
+        (void)freq_hz;
+        return 0;
+    }
+    virtual void bridge_set_camera(float px, float py, float pz, float tx, float ty, float tz) noexcept {
+        (void)px;
+        (void)py;
+        (void)pz;
+        (void)tx;
+        (void)ty;
+        (void)tz;
+    }
+    virtual void bridge_set_listener(float px, float py, float pz, float fx, float fy, float fz) noexcept {
+        (void)px;
+        (void)py;
+        (void)pz;
+        (void)fx;
+        (void)fy;
+        (void)fz;
+    }
+    virtual bool bridge_read_input(InputPacket& out) noexcept {
+        (void)out;
+        return false;
+    }
+    virtual void bridge_draw_ui_rect(float x, float y, float w, float h,
+                                     float r, float g, float b, float a) noexcept {
+        (void)x;
+        (void)y;
+        (void)w;
+        (void)h;
+        (void)r;
+        (void)g;
+        (void)b;
+        (void)a;
+    }
+    virtual void bridge_draw_ui_text(float x, float y, float scale, std::string_view text,
+                                     float r, float g, float b, float a) noexcept {
+        (void)x;
+        (void)y;
+        (void)scale;
+        (void)text;
+        (void)r;
+        (void)g;
+        (void)b;
+        (void)a;
+    }
+    virtual void bridge_play_animation(EntityId entity, std::string_view clip_name, float time_sec) noexcept {
+        (void)entity;
+        (void)clip_name;
+        (void)time_sec;
+    }
+    virtual bool bridge_cloud_write(std::string_view key, std::span<const std::byte> data) noexcept {
+        (void)key;
+        (void)data;
+        return false;
+    }
+    virtual bool bridge_cloud_read(std::string_view key, std::vector<std::byte>& out) noexcept {
+        (void)key;
+        (void)out;
+        return false;
+    }
+    virtual bool bridge_leaderboard_submit(std::string_view board, int64_t score) noexcept {
+        (void)board;
+        (void)score;
+        return false;
+    }
+    virtual bool bridge_iap_purchase(std::string_view sku) noexcept {
+        (void)sku;
+        return false;
+    }
+    virtual bool bridge_net_send(std::string_view channel, std::span<const std::byte> data) noexcept {
+        (void)channel;
+        (void)data;
+        return false;
+    }
+};
+
 struct LuauSandboxConfig {
     size_t global_memory_limit_bytes{256ULL * 1024ULL * 1024ULL}; // 256 MB hard limit
     double default_cpu_deadline_ms{4.0};
     uint32_t interrupt_sample_interval{1024};
     bool allow_loadstring{false};
     bool strict_vfs_require{true};
+    bool require_signed_bytecode{false};
+    Hash256 bytecode_hmac_key{};
+    size_t max_string_rep_bytes{4ULL * 1024ULL * 1024ULL};
+    int max_table_sort_len{262144};
 };
 
 struct LuauAllocStats {
@@ -103,15 +211,23 @@ public:
     // Push resource handle userdata onto Lua stack (for tests/subsystems)
     int push_resource_handle(lua_State* thread, ResourceHandleTarget* pool, uint32_t resource_id, UserdataTag tag) noexcept;
 
-    // Register custom resource pool for handle API
+    // Register custom resource pool & engine bridge for handle/subsystem APIs
     void set_mesh_pool(ResourceHandleTarget* pool) noexcept { mesh_pool_ = pool; }
     void set_audio_pool(ResourceHandleTarget* pool) noexcept { audio_pool_ = pool; }
+    void set_engine_bridge(IScriptEngineBridge* bridge) noexcept { bridge_ = bridge; }
+    IScriptEngineBridge* engine_bridge() const noexcept { return bridge_; }
+
+    // Cryptographic signed bytecode helpers (BLAKE3-256 keyed MAC envelope "MLSG")
+    static std::vector<std::byte> sign_bytecode(const Hash256& key, std::span<const std::byte> bytecode) noexcept;
+    static Result<std::span<const std::byte>> verify_signed_bytecode(const Hash256& key,
+                                                                     std::span<const std::byte> packet) noexcept;
 
     EcsWorld& world() noexcept { return world_; }
     Vfs& vfs() noexcept { return vfs_; }
     lua_State* raw_state() noexcept { return L_; }
+    const LuauSandboxConfig& config() const noexcept { return config_; }
 
-    // Generate --!strict .d.luau declaration file for luau-lsp
+    // Generate --!strict .d.luau declaration file for luau-lsp from API registry
     static std::string generate_d_luau() noexcept;
 
     // Public for static interrupt/alloc callbacks
@@ -124,6 +240,7 @@ private:
     void begin_budget(uint8_t memcat, double deadline_ms) noexcept;
     void end_budget() noexcept;
     VoidResult run_protected_thread(lua_State* thread, int nargs, uint8_t memcat, double deadline_ms) noexcept;
+    void refresh_capability_objects() noexcept;
 
     EcsWorld& world_;
     Vfs& vfs_;
@@ -134,6 +251,27 @@ private:
     std::unordered_map<std::string, bool> capabilities_;
     ResourceHandleTarget* mesh_pool_{nullptr};
     ResourceHandleTarget* audio_pool_{nullptr};
+    IScriptEngineBridge* bridge_{nullptr};
+};
+
+// Isolated UGC / Mod VM pool: each mod runs in its own lua_State without platform capabilities
+class ModVmPool {
+public:
+    explicit ModVmPool(EcsWorld& world, Vfs& vfs, LuauSandboxConfig base_config = {}) noexcept
+        : world_(world), vfs_(vfs), base_config_(base_config) {}
+
+    Result<LuauVm*> get_or_create_mod(std::string_view mod_id,
+                                      size_t memory_cap_bytes = 16ULL * 1024ULL * 1024ULL,
+                                      IScriptEngineBridge* bridge = nullptr) noexcept;
+    LuauVm* find_mod(std::string_view mod_id) noexcept;
+    void unload_mod(std::string_view mod_id) noexcept;
+    size_t active_mod_count() const noexcept { return mods_.size(); }
+
+private:
+    EcsWorld& world_;
+    Vfs& vfs_;
+    LuauSandboxConfig base_config_;
+    std::unordered_map<std::string, std::unique_ptr<LuauVm>> mods_;
 };
 
 } // namespace moonlite::script

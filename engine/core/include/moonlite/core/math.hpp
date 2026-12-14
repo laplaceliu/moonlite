@@ -179,6 +179,19 @@ struct alignas(16) Mat4 {
         return out;
     }
 
+    static Mat4 ortho_zo(float left, float right, float bottom, float top, float z_near, float z_far) noexcept {
+        Mat4 out{};
+        for (float& v : out.m) v = 0.0f;
+        out.m[0] = 2.0f / (right - left);
+        out.m[5] = 2.0f / (top - bottom);
+        out.m[10] = 1.0f / (z_near - z_far);
+        out.m[12] = -(right + left) / (right - left);
+        out.m[13] = -(top + bottom) / (top - bottom);
+        out.m[14] = z_near / (z_near - z_far);
+        out.m[15] = 1.0f;
+        return out;
+    }
+
     static Mat4 look_at(const Vec3& eye, const Vec3& target, const Vec3& up) noexcept {
         const Vec3 f = (target - eye).normalized();
         const Vec3 r = Vec3::cross(f, up).normalized();

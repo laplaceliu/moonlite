@@ -17,11 +17,19 @@
 #include "moonlite/script/luau_vm.hpp"
 #include "moonlite/vfs/vfs.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 
 namespace moonlite {
+
+enum class SystemPhase : uint8_t {
+    PreUpdate = 0,
+    PostUpdate = 1,
+    PostPhysics = 2,
+    PreRender = 3,
+};
 
 struct EngineVersion {
     static constexpr uint16_t kMajor = 0;
@@ -45,6 +53,8 @@ struct EngineConfig {
 // Enforces deterministic initialization & destruction order (LuauVm closes BEFORE ECS/RHI/Audio).
 class MoonLiteEngine {
 public:
+    using PhaseCallback = std::function<void(SystemPhase, double)>;
+
     explicit MoonLiteEngine(platform::PlatformHost& host, EngineConfig cfg = {}) noexcept;
     ~MoonLiteEngine() noexcept;
 
@@ -57,6 +67,7 @@ public:
 
     VoidResult hot_reload_script(std::string_view module_name, std::vector<std::byte> new_data) noexcept;
     VoidResult simulate_device_lost() noexcept;
+    void set_phase_callback(PhaseCallback cb) noexcept { phase_cb_ = std::move(cb); }
 
     MemorySubsystem& memory() noexcept { return memory_; }
     JobSystem& jobs() noexcept { return jobs_; }
@@ -75,6 +86,8 @@ public:
     void set_camera(const render::CameraState& cam) noexcept { camera_ = cam; }
 
 private:
+    struct ScriptBridge;
+
     platform::PlatformHost& host_;
     EngineConfig config_;
 
@@ -92,8 +105,10 @@ private:
     render::ForwardPlusRenderer renderer_;
     physics::PhysicsWorld physics_;
     audio::AudioEngine audio_;
+    std::unique_ptr<ScriptBridge> script_bridge_;
     std::unique_ptr<script::LuauVm> luau_;
 
+    PhaseCallback phase_cb_{};
     std::string entry_module_{};
     bool has_entry_module_{false};
     render::CameraState camera_{};

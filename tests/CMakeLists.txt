@@ -21,3 +21,10 @@ if(EMSCRIPTEN AND MOONLITE_ENABLE_LUAU_COMPILER)
 endif()
 
 add_test(NAME moonlite_unit_tests COMMAND moonlite_tests)
+
+if(EMSCRIPTEN)
+    add_executable(moonlite_luau_size_probe luau_size_probe.cpp)
+    target_link_libraries(moonlite_luau_size_probe PRIVATE moonlite_script_luau)
+    moonlite_configure_target(moonlite_luau_size_probe)
+    moonlite_optimize_wasm(moonlite_luau_size_probe)
+endif()

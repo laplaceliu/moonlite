@@ -8,6 +8,9 @@
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
 #include <meshoptimizer.h>
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_FAILURE_STRINGS
+#include <stb_image.h>
 
 #include <algorithm>
 #include <cmath>
@@ -243,12 +246,51 @@ Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::st
         summary.output_files.push_back(out_path.string());
     }
 
-    // 3. Export textures (.ktx2) from materials / images (synthesizes baseColor RGBA8 tex if embedded or material color)
-    if (data->images_count > 0 || data->materials_count > 0) {
-        const uint32_t count = std::max<uint32_t>(1, static_cast<uint32_t>(data->materials_count));
+    // 3. Export textures (.ktx2) from glTF images (stb_image PNG/JPEG/TGA) or material baseColor fallback
+    const std::filesystem::path gltf_parent = std::filesystem::path(path_str).parent_path();
+    if (data->images_count > 0) {
+        for (cgltf_size ii = 0; ii < data->images_count; ++ii) {
+            const cgltf_image& img = data->images[ii];
+            int w = 0, h = 0, comp = 0;
+            stbi_uc* decoded = nullptr;
+            if (img.buffer_view && img.buffer_view->buffer && img.buffer_view->buffer->data) {
+                const auto* src = static_cast<const stbi_uc*>(img.buffer_view->buffer->data) + img.buffer_view->offset;
+                decoded = stbi_load_from_memory(src, static_cast<int>(img.buffer_view->size), &w, &h, &comp, 4);
+            } else if (img.uri) {
+                const std::string uri_str(img.uri);
+                if (uri_str.rfind("data:", 0) != 0) {
+                    const auto img_path = gltf_parent / uri_str;
+                    decoded = stbi_load(img_path.string().c_str(), &w, &h, &comp, 4);
+                }
+            }
+            if (decoded && w > 0 && h > 0) {
+                std::span<const uint8_t> rgba(decoded, size_t(w) * size_t(h) * 4);
+                auto ktx = render::Ktx2Texture::pack_rgba8(
+                    static_cast<uint32_t>(w), static_cast<uint32_t>(h), rgba, true, true);
+                stbi_image_free(decoded);
+                if (!ktx) {
+                    cgltf_free(data);
+                    return std::unexpected(ktx.error());
+                }
+                const std::string fname = img.name ? (std::string(img.name) + ".ktx2")
+                                                   : ("tex_" + std::to_string(ii) + ".ktx2");
+                const auto out_path = out_root / fname;
+                if (!write_bytes(out_path, *ktx)) {
+                    cgltf_free(data);
+                    return make_error(ErrorCode::IoError, "failed to write .ktx2 file");
+                }
+                ++summary.textures_exported;
+                summary.output_files.push_back(out_path.string());
+            } else if (decoded) {
+                stbi_image_free(decoded);
+            }
+        }
+    }
+    if (summary.textures_exported == 0 && data->materials_count > 0) {
+        const uint32_t count = static_cast<uint32_t>(data->materials_count);
         for (uint32_t ti = 0; ti < count; ++ti) {
             uint8_t r = 200, g = 180, b = 160, a = 255;
-            if (ti < data->materials_count && data->materials[ti].has_pbr_metallic_roughness) {
+            if (data->materials[ti].has_pbr_metallic_roughness) {
                 const float* bc = data->materials[ti].pbr_metallic_roughness.base_color_factor;
                 r = static_cast<uint8_t>(std::lround(std::clamp(bc[0], 0.0f, 1.0f) * 255.0f));
                 g = static_cast<uint8_t>(std::lround(std::clamp(bc[1], 0.0f, 1.0f) * 255.0f));

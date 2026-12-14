@@ -45,10 +45,33 @@ public:
         return write_idx_.load(std::memory_order_acquire) - read_idx_.load(std::memory_order_acquire);
     }
 
+    const float* raw_buffer() const noexcept { return buffer_; }
+    size_t capacity() const noexcept { return CapacitySamples; }
+
 private:
     float buffer_[CapacitySamples]{};
     alignas(64) std::atomic<size_t> write_idx_{0};
     alignas(64) std::atomic<size_t> read_idx_{0};
+};
+
+// Streaming 4-bit IMA-ADPCM chunked decoder: decodes one small nibble window at a time
+// so long music streams incrementally without materializing whole tracks on the heap.
+class AudioStreamDecoder {
+public:
+    static std::vector<std::byte> encode_ima_adpcm(std::span<const int16_t> mono_pcm) noexcept;
+
+    void reset(std::vector<std::byte> encoded_stream, bool loop = true) noexcept;
+    float next_sample() noexcept;
+    bool finished() const noexcept { return !loop_ && cursor_nibble_ >= total_nibbles_; }
+    size_t compressed_bytes() const noexcept { return data_.size(); }
+
+private:
+    std::vector<std::byte> data_;
+    size_t cursor_nibble_{0};
+    size_t total_nibbles_{0};
+    int32_t predictor_{0};
+    int32_t step_index_{0};
+    bool loop_{true};
 };
 
 struct SpatialListener {
@@ -67,16 +90,21 @@ struct SoundEmitterDesc {
     float outer_cone_gain{0.25f};
     float reverb_send{0.15f};
     float gain{1.0f};
-    float frequency_hz{440.0f}; // Fallback synth / test tone or streaming PCM
+    float frequency_hz{440.0f}; // Fallback synth / test tone when streaming=false
     bool streaming{false};
 };
 
-// Spatial 3D Audio Engine with AudioWorklet/SAB ring buffer, attenuation, cone, and reverb bus
+// Spatial 3D Audio Engine with AudioWorklet/SAB ring buffer, streaming decoder, attenuation, cone, and reverb bus
 class AudioEngine : public script::ResourceHandleTarget {
 public:
     explicit AudioEngine(uint32_t sample_rate = 48000) noexcept : sample_rate_(sample_rate) {}
 
+    bool register_web_audioworklet() noexcept;
+
     uint32_t create_emitter(const SoundEmitterDesc& desc) noexcept;
+    uint32_t create_streaming_emitter(SoundEmitterDesc desc,
+                                      std::vector<std::byte> encoded_adpcm,
+                                      bool loop = true) noexcept;
     void destroy_emitter(uint32_t id) noexcept;
     void set_listener(const SpatialListener& listener) noexcept { listener_ = listener; }
 
@@ -101,6 +129,7 @@ private:
     struct EmitterSlot {
         SoundEmitterDesc desc;
         double phase{0.0};
+        AudioStreamDecoder stream;
         bool alive{false};
         uint32_t script_refs{0};
     };

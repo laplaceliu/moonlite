@@ -28,7 +28,12 @@ def main():
     specs = [
         ("kGpuCullWgsl", os.path.join(args.shader_dir, "gpu_cull.slang"), "cs_main", "gpu_cull"),
         ("kClusterLightWgsl", os.path.join(args.shader_dir, "cluster_light.slang"), "cs_main", "cluster_light"),
+        ("kDepthPrepassWgsl", os.path.join(args.shader_dir, "depth_prepass.slang"), "vs_main", "depth_prepass"),
+        ("kHizDownsampleWgsl", os.path.join(args.shader_dir, "hiz_downsample.slang"), "cs_main", "hiz_downsample"),
         ("kPbrForwardWgsl", os.path.join(args.shader_dir, "pbr_forward.slang"), None, "pbr_forward"),
+        ("kPostFxWgsl", os.path.join(args.shader_dir, "post_fx.slang"), None, "post_fx"),
+        ("kUiOverlayWgsl", os.path.join(args.shader_dir, "ui_overlay.slang"), None, "ui_overlay"),
+        ("kObjectIdPickWgsl", os.path.join(args.shader_dir, "object_id_pick.slang"), None, "object_id_pick"),
     ]
 
     lines = [

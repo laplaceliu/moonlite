@@ -5,6 +5,10 @@
 #include <cstring>
 #include <memory>
 
+#if MOONLITE_HAS_FORGE_LIB
+#include "hot_reload_ws.hpp"
+#endif
+
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
 #endif
@@ -108,10 +112,13 @@ int main(int argc, char** argv) {
 #else
     bool use_sdl = false;
     int max_frames = 10;
+    uint16_t hot_reload_port = 0;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--sdl") == 0) use_sdl = true;
         else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             max_frames = static_cast<int>(std::strtol(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--hot-reload") == 0 && i + 1 < argc) {
+            hot_reload_port = static_cast<uint16_t>(std::strtol(argv[++i], nullptr, 10));
         }
     }
 
@@ -176,7 +183,21 @@ int main(int argc, char** argv) {
     engine.audio().create_emitter(audio::SoundEmitterDesc{
         {2.0f, 1.0f, -1.0f}, {0.0f, 0.0f, 1.0f}});
 
+#if MOONLITE_HAS_FORGE_LIB
+    forge::HotReloadWsClient ws_hot_reload;
+    if (hot_reload_port > 0) {
+        (void)ws_hot_reload.connect("127.0.0.1", hot_reload_port);
+    }
+#else
+    (void)hot_reload_port;
+#endif
+
     for (int f = 0; f < max_frames && host->poll_events(); ++f) {
+#if MOONLITE_HAS_FORGE_LIB
+        if (hot_reload_port > 0) {
+            (void)ws_hot_reload.poll_and_apply(engine);
+        }
+#endif
         engine.tick(1.0 / 60.0);
     }
 

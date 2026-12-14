@@ -54,12 +54,35 @@ public:
     RgCompileResult compile(RhiDevice& device) noexcept;
     void execute(const RgCompileResult& compiled) noexcept;
 
+    RhiTextureHandle resolved_texture(RgResourceId id) const noexcept {
+        if (id < resource_to_texture_.size()) return resource_to_texture_[id];
+        return {};
+    }
+
     const std::vector<RgPass>& passes() const noexcept { return passes_; }
 
 private:
+    struct Lifetime {
+        uint32_t first{UINT32_MAX};
+        uint32_t last{0};
+        bool used{false};
+    };
+    struct PoolSlot {
+        uint32_t last_used_step;
+        uint32_t width;
+        uint32_t height;
+        TextureFormat format;
+        RhiTextureHandle tex;
+    };
+
     std::vector<RgTextureDesc> resources_;
     std::vector<RgPass> passes_;
     std::vector<RhiTextureHandle> transient_pool_;
+    std::vector<RhiTextureHandle> resource_to_texture_;
+    std::vector<bool> scratch_needed_res_;
+    std::vector<bool> scratch_pass_alive_;
+    std::vector<Lifetime> scratch_lifetimes_;
+    std::vector<PoolSlot> scratch_aliased_slots_;
 };
 
 } // namespace moonlite::rhi

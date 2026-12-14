@@ -50,7 +50,7 @@ function(moonlite_configure_target target)
             endif()
             if(NOT MOONLITE_SINGLE_THREADED)
                 target_compile_options(${target} PRIVATE -pthread)
-                target_link_options(${target} PRIVATE -pthread)
+                target_link_options(${target} PRIVATE -pthread -sPTHREAD_POOL_SIZE=4)
             endif()
         endif()
 
@@ -74,5 +74,24 @@ function(moonlite_configure_target target)
         target_compile_definitions(${target} PUBLIC MOONLITE_SINGLE_THREADED=1)
     else()
         target_compile_definitions(${target} PUBLIC MOONLITE_SINGLE_THREADED=0)
+    endif()
+endfunction()
+
+option(MOONLITE_ENABLE_WASM_OPT "Run Binaryen wasm-opt -O3 --strip-debug on WASM outputs" ON)
+find_program(MOONLITE_WASM_OPT wasm-opt HINTS "$ENV{EMSDK}/upstream/bin" "/home/antigravity/sdk/emsdk/upstream/bin")
+
+function(moonlite_optimize_wasm target)
+    if(EMSCRIPTEN AND MOONLITE_ENABLE_WASM_OPT AND MOONLITE_WASM_OPT)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${MOONLITE_WASM_OPT}" -O3 --strip-debug
+                --enable-simd --enable-bulk-memory --enable-threads
+                --enable-sign-ext --enable-nontrapping-float-to-int
+                --enable-mutable-globals --enable-reference-types
+                --enable-multivalue --enable-exception-handling
+                "$<TARGET_FILE_DIR:${target}>/$<TARGET_FILE_BASE_NAME:${target}>.wasm"
+                -o "$<TARGET_FILE_DIR:${target}>/$<TARGET_FILE_BASE_NAME:${target}>.wasm"
+            COMMENT "Optimizing $<TARGET_FILE_BASE_NAME:${target}>.wasm with wasm-opt -O3 --strip-debug"
+            VERBATIM
+        )
     endif()
 endfunction()

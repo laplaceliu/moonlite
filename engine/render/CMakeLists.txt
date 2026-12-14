@@ -15,7 +15,12 @@ add_custom_command(
         "${CMAKE_SOURCE_DIR}/cmake/slang_to_header.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gpu_cull.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cluster_light.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/depth_prepass.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hiz_downsample.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pbr_forward.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/post_fx.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_overlay.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/object_id_pick.slang"
     COMMENT "Compiling MoonLite Slang shaders to WGSL"
     VERBATIM
 )
@@ -39,14 +44,7 @@ target_link_libraries(moonlite_render PUBLIC
     moonlite_core
     moonlite_ecs
     moonlite_rhi_webgpu
+    moonlite_zstd
 )
-
-find_library(MOONLITE_ZSTD_LIB NAMES zstd)
-if(MOONLITE_ZSTD_LIB AND NOT EMSCRIPTEN)
-    target_compile_definitions(moonlite_render PUBLIC MOONLITE_HAS_ZSTD=1)
-    target_link_libraries(moonlite_render PUBLIC "${MOONLITE_ZSTD_LIB}")
-else()
-    target_compile_definitions(moonlite_render PUBLIC MOONLITE_HAS_ZSTD=0)
-endif()
 
 moonlite_configure_target(moonlite_render)

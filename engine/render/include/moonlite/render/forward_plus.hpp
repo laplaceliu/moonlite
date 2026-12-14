@@ -3,6 +3,8 @@
 #include "moonlite/core/math.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/render/ktx2_asset.hpp"
+#include "moonlite/render/mesh_asset.hpp"
 #include "moonlite/rhi/render_graph.hpp"
 #include "moonlite/rhi/rhi_device.hpp"
 
@@ -28,23 +30,57 @@ struct CameraState {
     float z_far{500.0f};
 };
 
+struct MaterialDesc {
+    float base_color[4]{0.82f, 0.35f, 0.22f, 1.0f};
+    float roughness{0.35f};
+    float metallic{0.25f};
+    float ao{1.0f};
+    uint32_t albedo_tex_id{0}; // 0 => procedural / no texture override
+};
+
+struct UiQuadCmd {
+    float x{0.0f}, y{0.0f}, w{32.0f}, h{32.0f};
+    float u0{0.0f}, v0{0.0f}, u1{1.0f}, v1{1.0f};
+    float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    bool is_msdf{false};
+};
+
 struct RenderFrameStats {
     uint32_t visible_instances{0};
     uint32_t culled_instances{0};
     uint32_t active_lights{0};
     uint32_t csm_cascades{3};
+    uint32_t scaled_width{0};
+    uint32_t scaled_height{0};
     bool gtao_enabled{true};
     bool bloom_enabled{true};
+    bool hiz_enabled{false};
     uint32_t executed_passes{0};
     uint32_t culled_passes{0};
+    uint32_t ui_quads_drawn{0};
     bool gpu_executed{false};
 };
 
 // Clustered Forward+ + GPU-Driven Render Pipeline (engine_design.md §3.1 - §3.3)
-// Backed by Slang -> WGSL shaders and real WebGPU compute/render execution.
+// Full Slang -> WGSL pipeline:
+//   Depth Pre-Pass -> Hi-Z Downsample -> Multi-Workgroup-Safe GPU Frustum/Occlusion Cull ->
+//   Cluster Light Culling -> 4-Cascade CSM Shadow Atlas -> PBR + Prefiltered IBL + BRDF LUT ->
+//   GTAO + Bloom + ACES Post-FX -> MSDF 2D UI Overlay + Object-ID GPU Picking.
 class ForwardPlusRenderer {
 public:
     VoidResult initialize(rhi::RhiDevice& device, bool render_to_surface = false) noexcept;
+
+    uint32_t register_mesh(rhi::RhiDevice& device, const MeshAsset& mesh) noexcept;
+    uint32_t register_ktx2_texture(rhi::RhiDevice& device, const Ktx2Texture& ktx) noexcept;
+    void set_material(uint32_t material_id, const MaterialDesc& mat) noexcept;
+    void set_bone_matrices(std::span<const Mat4> bones) noexcept;
+    void queue_ui_rect(float x, float y, float w, float h, float r, float g, float b, float a) noexcept;
+    void queue_ui_text(float x, float y, float scale, std::string_view text, float r, float g, float b, float a) noexcept;
+
+    uint32_t flush_uploads(rhi::RhiDevice& device, double budget_ms = 2.0) noexcept {
+        return upload_queue_.flush_budget(device, budget_ms);
+    }
+    size_t pending_uploads() const noexcept { return upload_queue_.pending_count(); }
 
     void build_and_render(rhi::RhiDevice& device,
                           rhi::RenderGraph& graph,
@@ -55,6 +91,9 @@ public:
                           uint32_t width,
                           uint32_t height) noexcept;
 
+    // GPU Object-ID picking pass returning EntityId at pixel (px, py)
+    EntityId pick_entity_at(rhi::RhiDevice& device, uint32_t px, uint32_t py) noexcept;
+
     const RenderFrameStats& last_stats() const noexcept { return last_stats_; }
     const std::vector<rhi::DrawIndexedIndirectCommand>& indirect_commands() const noexcept {
         return indirect_cmds_;
@@ -63,49 +102,170 @@ public:
     rhi::RhiBufferHandle indirect_gpu_buffer() const noexcept { return indirect_buf_; }
     rhi::RhiBufferHandle cluster_grid_gpu_buffer() const noexcept { return cluster_grid_buf_; }
     rhi::RhiTextureHandle offscreen_color_target() const noexcept { return offscreen_color_; }
+    rhi::RhiTextureHandle hdr_color_target() const noexcept { return hdr_color_; }
+    rhi::RhiTextureHandle shadow_atlas_target() const noexcept { return shadow_atlas_; }
 
 private:
-    void ensure_render_targets(rhi::RhiDevice& device, uint32_t width, uint32_t height) noexcept;
+    struct MeshSlot {
+        rhi::RhiBufferHandle vb{};
+        rhi::RhiBufferHandle ib{};
+        std::vector<MeshLod> lods;
+        float bound_radius{1.0f};
+        bool ready{false};
+    };
+
+    struct TexSlot {
+        rhi::RhiTextureHandle tex{};
+        rhi::RhiBindGroupHandle mat_bg{};
+        uint32_t mips_uploaded{0};
+        uint32_t total_mips{0};
+    };
+
+    struct CustomBucket {
+        uint32_t mesh_id{0};
+        uint32_t material_id{0};
+        uint32_t first_instance{0};
+        uint32_t instance_count{0};
+        uint32_t index_count{0};
+    };
+
+    void ensure_render_targets(rhi::RhiDevice& device,
+                               uint32_t out_w,
+                               uint32_t out_h,
+                               uint32_t scene_w,
+                               uint32_t scene_h) noexcept;
 
     static constexpr uint32_t kMaxInstances = 2048;
     static constexpr uint32_t kMaxLights = 256;
+    static constexpr uint32_t kMaxBones = 256;
     static constexpr uint32_t kTotalClusters = 16 * 9 * 24; // 3456
+    static constexpr uint32_t kShadowAtlasSize = 1024;     // 2x2 grid of 512x512 cascades
+    static constexpr uint32_t kShadowTileSize = 512;
 
     bool render_to_surface_{false};
-    uint32_t rt_width_{0};
-    uint32_t rt_height_{0};
+    uint32_t out_width_{0};
+    uint32_t out_height_{0};
+    uint32_t scene_width_{0};
+    uint32_t scene_height_{0};
+    uint32_t hiz_width_{0};
+    uint32_t hiz_height_{0};
+    bool hiz_valid_{false};
 
+    // Core GPU buffers (dynamic buffers set retain_cpu_copy=false to avoid duplicate CPU RAM)
     rhi::RhiBufferHandle cube_vb_{};
     rhi::RhiBufferHandle cube_ib_{};
     rhi::RhiBufferHandle frame_ubo_{};
+    rhi::RhiBufferHandle mat_ubo_{};
     rhi::RhiBufferHandle cull_ubo_{};
     rhi::RhiBufferHandle cluster_ubo_{};
+    rhi::RhiBufferHandle depth_pass_ubo_{};
+    rhi::RhiBufferHandle shadow_pass_ubos_[4]{};
+    rhi::RhiBufferHandle hiz_ubo_{};
+    rhi::RhiBufferHandle post_fx_ubo_{};
+    rhi::RhiBufferHandle ui_ubo_{};
+    rhi::RhiBufferHandle ui_vb_{};
+    rhi::RhiBufferHandle ui_ib_{};
+
     rhi::RhiBufferHandle gpu_instance_buf_{};
+    rhi::RhiBufferHandle instance_entity_id_buf_{};
     rhi::RhiBufferHandle visible_indices_buf_{};
     rhi::RhiBufferHandle indirect_buf_{};
     rhi::RhiBufferHandle lights_buf_{};
     rhi::RhiBufferHandle cluster_grid_buf_{};
+    rhi::RhiBufferHandle bone_matrices_buf_{};
+    rhi::RhiBufferHandle hiz_buf_{};
 
+    // Render targets & default IBL / Shadow / MSDF textures
     rhi::RhiTextureHandle offscreen_color_{};
+    rhi::RhiTextureHandle hdr_color_{};
     rhi::RhiTextureHandle depth_tex_{};
+    rhi::RhiTextureHandle shadow_atlas_{};
+    rhi::RhiTextureHandle pick_tex_{};
+    rhi::RhiTextureHandle ibl_env_tex_{};
+    rhi::RhiTextureHandle brdf_lut_tex_{};
+    rhi::RhiTextureHandle default_white_tex_{};
+    rhi::RhiTextureHandle msdf_atlas_tex_{};
 
+    rhi::RhiSamplerHandle linear_sampler_{};
+    rhi::RhiSamplerHandle clamp_sampler_{};
+    rhi::RhiSamplerHandle shadow_sampler_{};
+
+    // Bind group layouts & bind groups (aligned to maxBindGroups = 4)
     rhi::RhiBindGroupLayoutHandle cull_bgl_{};
     rhi::RhiBindGroupLayoutHandle cluster_bgl_{};
+    rhi::RhiBindGroupLayoutHandle depth_g0_bgl_{};
+    rhi::RhiBindGroupLayoutHandle depth_g1_bgl_{};
+    rhi::RhiBindGroupLayoutHandle hiz_bgl_{};
     rhi::RhiBindGroupLayoutHandle fwd_g0_bgl_{};
     rhi::RhiBindGroupLayoutHandle fwd_g1_bgl_{};
     rhi::RhiBindGroupLayoutHandle fwd_g2_bgl_{};
+    rhi::RhiBindGroupLayoutHandle post_fx_bgl_{};
+    rhi::RhiBindGroupLayoutHandle ui_bgl_{};
+    rhi::RhiBindGroupLayoutHandle pick_g1_bgl_{};
 
     rhi::RhiBindGroupHandle cull_bg_{};
     rhi::RhiBindGroupHandle cluster_bg_{};
+    rhi::RhiBindGroupHandle depth_g0_bg_{};
+    rhi::RhiBindGroupHandle depth_g1_bg_{};
+    rhi::RhiBindGroupHandle shadow_g0_bgs_[4]{};
+    rhi::RhiBindGroupHandle hiz_bg_{};
     rhi::RhiBindGroupHandle fwd_g0_bg_{};
-    rhi::RhiBindGroupHandle fwd_g1_bg_{};
+    rhi::RhiBindGroupHandle fwd_g1_default_bg_{};
     rhi::RhiBindGroupHandle fwd_g2_bg_{};
+    rhi::RhiBindGroupHandle post_fx_bg_{};
+    rhi::RhiBindGroupHandle ui_bg_{};
+    rhi::RhiBindGroupHandle pick_g1_bg_{};
 
+    // Pipelines
     rhi::RhiPipelineHandle cull_pipe_{};
     rhi::RhiPipelineHandle cluster_light_pipe_{};
+    rhi::RhiPipelineHandle depth_prepass_pipe_{};
+    rhi::RhiPipelineHandle shadow_depth_pipe_{};
+    rhi::RhiPipelineHandle hiz_pipe_{};
     rhi::RhiPipelineHandle pbr_forward_pipe_{};
+    rhi::RhiPipelineHandle post_fx_pipe_{};
+    rhi::RhiPipelineHandle ui_overlay_pipe_{};
+    rhi::RhiPipelineHandle pick_pipe_{};
 
+    // Registered meshes, KTX2 textures, materials & upload queue
+    std::vector<MeshSlot> meshes_;
+    std::vector<TexSlot> textures_;
+    std::vector<MaterialDesc> materials_;
+    rhi::RhiUploadQueue upload_queue_;
+
+    // Preallocated scratch vectors (zero per-frame heap allocations)
+    struct GpuInstanceInput {
+        Mat4 world_matrix{Mat4::identity()};
+        float bounding_sphere[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    };
+    struct GpuPointLight {
+        float pos_radius[4]{0.0f, 0.0f, 0.0f, 1.0f};
+        float color_int[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    };
+    struct UiVertex {
+        float pos[2];
+        float is_msdf;
+        float uv[2];
+        float color[4];
+    };
+
+    std::vector<GpuInstanceInput> scratch_instances_;
+    std::vector<uint32_t> scratch_entity_ids_;
+    std::vector<uint32_t> scratch_mesh_ids_;
+    std::vector<uint32_t> scratch_mat_ids_;
+    std::vector<GpuPointLight> scratch_lights_;
+    std::vector<UiQuadCmd> queued_ui_quads_;
+    std::vector<UiVertex> scratch_ui_verts_;
+    std::vector<uint32_t> scratch_ui_indices_;
     std::vector<rhi::DrawIndexedIndirectCommand> indirect_cmds_;
+    std::vector<CustomBucket> scratch_custom_buckets_;
+
+    uint32_t last_primary_mesh_id_{0};
+    uint32_t last_inst_count_{0};
+    uint32_t last_device_gen_{0};
+    Mat4 last_view_proj_{Mat4::identity()};
+    std::vector<Mat4> pending_bones_;
+    bool bones_dirty_{false};
     RenderFrameStats last_stats_{};
 };
 

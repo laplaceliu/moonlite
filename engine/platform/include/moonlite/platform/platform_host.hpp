@@ -32,6 +32,14 @@ struct NativeSurfaceDesc {
     std::string canvas_selector{"#canvas"};
 };
 
+struct InputSnapshot {
+    float move_x{0.0f};
+    float move_y{0.0f};
+    float look_dx{0.0f};
+    float look_dy{0.0f};
+    uint32_t buttons_mask{0};
+};
+
 // Host bridge interface (Web postMessage Runner or Native SDL3/Dawn/wgpu host).
 class PlatformHost {
 public:
@@ -44,6 +52,16 @@ public:
     virtual void on_graphics_reset(uint32_t new_generation) noexcept = 0;
     virtual VoidResult write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept = 0;
     virtual Result<std::vector<std::byte>> read_cloud_save(std::string_view key) noexcept = 0;
+    virtual VoidResult submit_leaderboard(std::string_view board, int64_t score) noexcept {
+        (void)board; (void)score; return {};
+    }
+    virtual Result<bool> purchase_iap(std::string_view product_id) noexcept {
+        (void)product_id; return true;
+    }
+    virtual VoidResult send_multiplayer_message(std::string_view channel, std::span<const std::byte> payload) noexcept {
+        (void)channel; (void)payload; return {};
+    }
+    virtual InputSnapshot input_state() const noexcept { return {}; }
 };
 
 class HeadlessPlatformHost final : public PlatformHost {
@@ -63,15 +81,62 @@ public:
     void on_graphics_reset(uint32_t new_generation) noexcept override { last_reset_gen_ = new_generation; }
     VoidResult write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept override;
     Result<std::vector<std::byte>> read_cloud_save(std::string_view key) noexcept override;
+    VoidResult submit_leaderboard(std::string_view board, int64_t score) noexcept override {
+        last_board_ = std::string(board);
+        last_score_ = score;
+        return {};
+    }
+    VoidResult send_multiplayer_message(std::string_view channel, std::span<const std::byte> payload) noexcept override {
+        last_net_bytes_ = payload.size();
+        (void)channel;
+        return {};
+    }
+    InputSnapshot input_state() const noexcept override { return input_; }
+    void set_input_state(const InputSnapshot& in) noexcept { input_ = in; }
 
     void request_quit() noexcept { quit_requested_ = true; }
     uint32_t last_reset_generation() const noexcept { return last_reset_gen_; }
+    int64_t last_leaderboard_score() const noexcept { return last_score_; }
+    size_t last_net_bytes() const noexcept { return last_net_bytes_; }
 
 private:
     ViewportConfig cfg_;
     bool quit_requested_{false};
     uint32_t last_reset_gen_{0};
+    int64_t last_score_{0};
+    std::string last_board_;
+    size_t last_net_bytes_{0};
+    InputSnapshot input_{};
     std::vector<std::pair<std::string, std::vector<std::byte>>> cloud_saves_;
+};
+
+// Web postMessage Runner bridge (uses window.parent.postMessage under Emscripten, in-memory fallback natively)
+class WebPlatformHost final : public PlatformHost {
+public:
+    explicit WebPlatformHost(ViewportConfig cfg = {}) noexcept : cfg_(cfg) {}
+
+    std::string_view host_name() const noexcept override { return "WebPostMessageHost"; }
+    ViewportConfig viewport() const noexcept override { return cfg_; }
+    NativeSurfaceDesc native_surface() const noexcept override {
+        return NativeSurfaceDesc{NativeSurfaceDesc::Kind::EmscriptenCanvas, nullptr, nullptr, 0, "#canvas"};
+    }
+    bool poll_events() noexcept override { return !quit_requested_; }
+    void on_graphics_reset(uint32_t new_generation) noexcept override;
+    VoidResult write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept override;
+    Result<std::vector<std::byte>> read_cloud_save(std::string_view key) noexcept override;
+    VoidResult submit_leaderboard(std::string_view board, int64_t score) noexcept override;
+    Result<bool> purchase_iap(std::string_view product_id) noexcept override;
+    VoidResult send_multiplayer_message(std::string_view channel, std::span<const std::byte> payload) noexcept override;
+    InputSnapshot input_state() const noexcept override { return input_; }
+    void set_input_state(const InputSnapshot& in) noexcept { input_ = in; }
+
+private:
+    void post_host_event(std::string_view type, std::string_view json_payload) const noexcept;
+
+    ViewportConfig cfg_;
+    bool quit_requested_{false};
+    InputSnapshot input_{};
+    std::vector<std::pair<std::string, std::vector<std::byte>>> local_cache_;
 };
 
 #if MOONLITE_ENABLE_SDL3

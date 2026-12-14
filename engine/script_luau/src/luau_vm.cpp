@@ -349,6 +349,394 @@ BindResult impl_has_capability(lua_State* L) noexcept {
     return 1;
 }
 
+BindResult impl_raycast_batch(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    IScriptEngineBridge* bridge = vm->engine_bridge();
+    size_t req_len = 0;
+    size_t hit_len = 0;
+    const void* req_raw = lua_tobuffer(L, 1, &req_len);
+    void* hit_raw = lua_tobuffer(L, 2, &hit_len);
+    if (!req_raw || !hit_raw) {
+        return std::unexpected("raycast_batch expects (req_buffer, hit_buffer, count?)");
+    }
+    if (req_len < sizeof(BufferFrameHeader) || hit_len < sizeof(BufferFrameHeader)) {
+        return std::unexpected("raycast buffers too small for frame header");
+    }
+    const BufferFrameHeader hdr = read_buffer_header(req_raw);
+    if (hdr.magic_ver != BufferFrameHeader::kMagicVer ||
+        hdr.layout_id != BufferFrameHeader::kLayoutRaycastReq32) {
+        return std::unexpected("invalid raycast request buffer header");
+    }
+    uint32_t count = hdr.count;
+    if (!lua_isnoneornil(L, 3)) {
+        const lua_Integer req_count = lua_tointeger(L, 3);
+        if (req_count < 0) return std::unexpected("negative raycast count");
+        count = std::min(count, static_cast<uint32_t>(req_count));
+    }
+    const size_t max_reqs = (req_len - sizeof(BufferFrameHeader)) / sizeof(RaycastReqPacket);
+    const size_t max_hits = (hit_len - sizeof(BufferFrameHeader)) / sizeof(RaycastHitPacket);
+    const uint32_t safe_count = static_cast<uint32_t>(std::min<size_t>({count, max_reqs, max_hits}));
+
+    const auto* req_bytes = static_cast<const std::byte*>(req_raw) + sizeof(BufferFrameHeader);
+    auto* hit_bytes = static_cast<std::byte*>(hit_raw) + sizeof(BufferFrameHeader);
+
+    constexpr size_t kStackMax = 64;
+    RaycastReqPacket stack_reqs[kStackMax];
+    RaycastHitPacket stack_hits[kStackMax];
+    std::vector<RaycastReqPacket> heap_reqs;
+    std::vector<RaycastHitPacket> heap_hits;
+
+    std::span<RaycastReqPacket> req_span;
+    std::span<RaycastHitPacket> hit_span;
+    if (safe_count <= kStackMax) {
+        req_span = std::span<RaycastReqPacket>(stack_reqs, safe_count);
+        hit_span = std::span<RaycastHitPacket>(stack_hits, safe_count);
+    } else {
+        heap_reqs.resize(safe_count);
+        heap_hits.resize(safe_count);
+        req_span = heap_reqs;
+        hit_span = heap_hits;
+    }
+
+    for (uint32_t i = 0; i < safe_count; ++i) {
+        std::memcpy(&req_span[i], req_bytes + i * sizeof(RaycastReqPacket), sizeof(RaycastReqPacket));
+        if (!all_finite(req_span[i])) {
+            return std::unexpected("non-finite raycast request");
+        }
+    }
+
+    uint32_t total_hits = 0;
+    if (bridge && safe_count > 0) {
+        total_hits = bridge->bridge_raycast_batch(req_span, hit_span);
+    }
+    for (uint32_t i = 0; i < safe_count; ++i) {
+        std::memcpy(hit_bytes + i * sizeof(RaycastHitPacket), &hit_span[i], sizeof(RaycastHitPacket));
+    }
+
+    BufferFrameHeader out_hdr;
+    out_hdr.magic_ver = BufferFrameHeader::kMagicVer;
+    out_hdr.count = safe_count;
+    out_hdr.layout_id = BufferFrameHeader::kLayoutRaycastHit32;
+    out_hdr.flags = (safe_count < count) ? BufferFrameHeader::kFlagTruncated : 0u;
+    write_buffer_header(hit_raw, out_hdr);
+
+    lua_pushinteger(L, static_cast<lua_Integer>(total_hits));
+    return 1;
+}
+
+BindResult impl_overlap_sphere(lua_State* L) noexcept {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3) || !lua_isnumber(L, 4)) {
+        return std::unexpected("overlap_sphere expects (x, y, z, radius)");
+    }
+    const float x = static_cast<float>(lua_tonumber(L, 1));
+    const float y = static_cast<float>(lua_tonumber(L, 2));
+    const float z = static_cast<float>(lua_tonumber(L, 3));
+    const float r = static_cast<float>(lua_tonumber(L, 4));
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(r) || r < 0.0f) {
+        return std::unexpected("invalid overlap sphere parameters");
+    }
+    LuauVm* vm = get_vm(L);
+    uint32_t ids[64]{};
+    uint32_t found = 0;
+    if (auto* bridge = vm->engine_bridge()) {
+        found = bridge->bridge_overlap_sphere(x, y, z, r, ids);
+    }
+    lua_createtable(L, static_cast<int>(found), 0);
+    for (uint32_t i = 0; i < found; ++i) {
+        lua_pushinteger(L, static_cast<lua_Integer>(ids[i]));
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    return 1;
+}
+
+BindResult impl_create_mesh(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* path = lua_tolstring(L, 1, &len);
+    if (!path || len == 0) return std::unexpected("create_mesh expects VFS path string");
+    LuauVm* vm = get_vm(L);
+    IScriptEngineBridge* bridge = vm->engine_bridge();
+    if (!bridge) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const uint32_t id = bridge->bridge_create_mesh(std::string_view(path, len));
+    if (id == 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    return vm->push_resource_handle(L, vm->mesh_pool(), id, UserdataTag::MeshHandle);
+}
+
+BindResult impl_create_audio_emitter(lua_State* L) noexcept {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3)) {
+        return std::unexpected("create_audio_emitter expects (x, y, z, freqHz?)");
+    }
+    const float x = static_cast<float>(lua_tonumber(L, 1));
+    const float y = static_cast<float>(lua_tonumber(L, 2));
+    const float z = static_cast<float>(lua_tonumber(L, 3));
+    const float freq = lua_isnumber(L, 4) ? static_cast<float>(lua_tonumber(L, 4)) : 440.0f;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(freq)) {
+        return std::unexpected("non-finite audio emitter args");
+    }
+    LuauVm* vm = get_vm(L);
+    IScriptEngineBridge* bridge = vm->engine_bridge();
+    if (!bridge) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const uint32_t id = bridge->bridge_create_audio_emitter(x, y, z, freq);
+    if (id == 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    return vm->push_resource_handle(L, vm->audio_pool(), id, UserdataTag::AudioClip);
+}
+
+BindResult impl_set_camera(lua_State* L) noexcept {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3) ||
+        !lua_isnumber(L, 4) || !lua_isnumber(L, 5) || !lua_isnumber(L, 6)) {
+        return std::unexpected("set_camera expects 6 finite numbers (px,py,pz, tx,ty,tz)");
+    }
+    const float vals[6] = {
+        static_cast<float>(lua_tonumber(L, 1)), static_cast<float>(lua_tonumber(L, 2)),
+        static_cast<float>(lua_tonumber(L, 3)), static_cast<float>(lua_tonumber(L, 4)),
+        static_cast<float>(lua_tonumber(L, 5)), static_cast<float>(lua_tonumber(L, 6)),
+    };
+    for (float v : vals) {
+        if (!std::isfinite(v)) return std::unexpected("non-finite camera coordinate");
+    }
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_set_camera(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]);
+    }
+    return 0;
+}
+
+BindResult impl_set_listener(lua_State* L) noexcept {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3) ||
+        !lua_isnumber(L, 4) || !lua_isnumber(L, 5) || !lua_isnumber(L, 6)) {
+        return std::unexpected("set_listener expects 6 finite numbers");
+    }
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_set_listener(
+            static_cast<float>(lua_tonumber(L, 1)), static_cast<float>(lua_tonumber(L, 2)),
+            static_cast<float>(lua_tonumber(L, 3)), static_cast<float>(lua_tonumber(L, 4)),
+            static_cast<float>(lua_tonumber(L, 5)), static_cast<float>(lua_tonumber(L, 6)));
+    }
+    return 0;
+}
+
+BindResult impl_read_input(lua_State* L) noexcept {
+    size_t len = 0;
+    void* raw = lua_tobuffer(L, 1, &len);
+    if (!raw || len < sizeof(BufferFrameHeader) + sizeof(InputPacket)) {
+        return std::unexpected("read_input expects buffer >= 48 bytes");
+    }
+    InputPacket pkt{};
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_read_input(pkt);
+    }
+    BufferFrameHeader hdr;
+    hdr.magic_ver = BufferFrameHeader::kMagicVer;
+    hdr.count = 1u;
+    hdr.layout_id = BufferFrameHeader::kLayoutInput32;
+    hdr.flags = 0u;
+    write_buffer_header(raw, hdr);
+    std::memcpy(static_cast<std::byte*>(raw) + sizeof(BufferFrameHeader), &pkt, sizeof(InputPacket));
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_draw_ui_rect(lua_State* L) noexcept {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3) || !lua_isnumber(L, 4)) {
+        return std::unexpected("draw_ui_rect expects (x, y, w, h, r?, g?, b?, a?)");
+    }
+    const float r = lua_isnumber(L, 5) ? static_cast<float>(lua_tonumber(L, 5)) : 1.0f;
+    const float g = lua_isnumber(L, 6) ? static_cast<float>(lua_tonumber(L, 6)) : 1.0f;
+    const float b = lua_isnumber(L, 7) ? static_cast<float>(lua_tonumber(L, 7)) : 1.0f;
+    const float a = lua_isnumber(L, 8) ? static_cast<float>(lua_tonumber(L, 8)) : 1.0f;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_draw_ui_rect(
+            static_cast<float>(lua_tonumber(L, 1)), static_cast<float>(lua_tonumber(L, 2)),
+            static_cast<float>(lua_tonumber(L, 3)), static_cast<float>(lua_tonumber(L, 4)),
+            r, g, b, a);
+    }
+    return 0;
+}
+
+BindResult impl_draw_text(lua_State* L) noexcept {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3)) {
+        return std::unexpected("draw_text expects (x, y, scale, text, r?, g?, b?, a?)");
+    }
+    size_t len = 0;
+    const char* txt = lua_tolstring(L, 4, &len);
+    if (!txt) return std::unexpected("draw_text expects string arg #4");
+    const float r = lua_isnumber(L, 5) ? static_cast<float>(lua_tonumber(L, 5)) : 1.0f;
+    const float g = lua_isnumber(L, 6) ? static_cast<float>(lua_tonumber(L, 6)) : 1.0f;
+    const float b = lua_isnumber(L, 7) ? static_cast<float>(lua_tonumber(L, 7)) : 1.0f;
+    const float a = lua_isnumber(L, 8) ? static_cast<float>(lua_tonumber(L, 8)) : 1.0f;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_draw_ui_text(
+            static_cast<float>(lua_tonumber(L, 1)), static_cast<float>(lua_tonumber(L, 2)),
+            static_cast<float>(lua_tonumber(L, 3)), std::string_view(txt, len), r, g, b, a);
+    }
+    return 0;
+}
+
+BindResult impl_play_animation(lua_State* L) noexcept {
+    void* raw = lua_tolightuserdatatagged(L, 1, kTagEntity);
+    if (!raw) return std::unexpected("arg #1 must be an Entity handle");
+    const EntityId id = EntityId::from_bits(reinterpret_cast<uintptr_t>(raw));
+    size_t len = 0;
+    const char* clip = lua_tolstring(L, 2, &len);
+    if (!clip) return std::unexpected("arg #2 must be clip name");
+    const float t = lua_isnumber(L, 3) ? static_cast<float>(lua_tonumber(L, 3)) : 0.0f;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_play_animation(id, std::string_view(clip, len), t);
+    }
+    return 0;
+}
+
+// Capability Object callbacks (only injected when capability is granted in manifest)
+BindResult impl_cap_cloud_write(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    if (!vm->has_capability("cloud_save")) return std::unexpected("capability cloud_save revoked");
+    size_t klen = 0;
+    const char* key = lua_tolstring(L, 1, &klen);
+    if (!key) return std::unexpected("cloud_save.write expects string key");
+    size_t blen = 0;
+    const void* ptr = lua_tobuffer(L, 2, &blen);
+    if (!ptr) {
+        ptr = lua_tolstring(L, 2, &blen);
+    }
+    if (!ptr) return std::unexpected("cloud_save.write expects string or buffer payload");
+    bool ok = false;
+    if (auto* bridge = vm->engine_bridge()) {
+        ok = bridge->bridge_cloud_write(std::string_view(key, klen),
+                                        std::span<const std::byte>(static_cast<const std::byte*>(ptr), blen));
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_cap_cloud_read(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    if (!vm->has_capability("cloud_save")) return std::unexpected("capability cloud_save revoked");
+    size_t klen = 0;
+    const char* key = lua_tolstring(L, 1, &klen);
+    if (!key) return std::unexpected("cloud_save.read expects string key");
+    std::vector<std::byte> out;
+    if (auto* bridge = vm->engine_bridge(); !bridge || !bridge->bridge_cloud_read(std::string_view(key, klen), out)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    void* buf = lua_newbuffer(L, out.size());
+    if (!out.empty()) {
+        std::memcpy(buf, out.data(), out.size());
+    }
+    return 1;
+}
+
+BindResult impl_cap_leaderboard_submit(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    if (!vm->has_capability("leaderboard")) return std::unexpected("capability leaderboard revoked");
+    size_t blen = 0;
+    const char* board = lua_tolstring(L, 1, &blen);
+    if (!board || !lua_isnumber(L, 2)) return std::unexpected("leaderboard.submit expects (board, score)");
+    const int64_t score = static_cast<int64_t>(lua_tonumber(L, 2));
+    bool ok = false;
+    if (auto* bridge = vm->engine_bridge()) {
+        ok = bridge->bridge_leaderboard_submit(std::string_view(board, blen), score);
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_cap_iap_purchase(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    if (!vm->has_capability("iap")) return std::unexpected("capability iap revoked");
+    size_t slen = 0;
+    const char* sku = lua_tolstring(L, 1, &slen);
+    if (!sku) return std::unexpected("iap.purchase expects sku string");
+    bool ok = false;
+    if (auto* bridge = vm->engine_bridge()) {
+        ok = bridge->bridge_iap_purchase(std::string_view(sku, slen));
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_cap_net_send(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    if (!vm->has_capability("multiplayer")) return std::unexpected("capability multiplayer revoked");
+    size_t clen = 0;
+    const char* ch = lua_tolstring(L, 1, &clen);
+    if (!ch) return std::unexpected("multiplayer.send expects channel string");
+    size_t plen = 0;
+    const void* payload = lua_tobuffer(L, 2, &plen);
+    if (!payload) payload = lua_tolstring(L, 2, &plen);
+    if (!payload) return std::unexpected("multiplayer.send expects payload buffer or string");
+    bool ok = false;
+    if (auto* bridge = vm->engine_bridge()) {
+        ok = bridge->bridge_net_send(std::string_view(ch, clen),
+                                     std::span<const std::byte>(static_cast<const std::byte*>(payload), plen));
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+// Memory-DoS caps on stdlib amplification builtins (string.rep / table.sort / table.concat)
+int safe_string_rep(lua_State* L) noexcept {
+    size_t slen = 0;
+    (void)luaL_checklstring(L, 1, &slen);
+    const int n = luaL_checkinteger(L, 2);
+    size_t sep_len = 0;
+    if (!lua_isnoneornil(L, 3)) {
+        (void)luaL_checklstring(L, 3, &sep_len);
+    }
+    LuauVm* vm = get_vm(L);
+    const size_t max_bytes = vm ? vm->config().max_string_rep_bytes : (4ULL * 1024ULL * 1024ULL);
+    if (n > 0) {
+        const size_t n_sz = static_cast<size_t>(n);
+        if (slen > max_bytes || sep_len > max_bytes ||
+            (slen > 0 && n_sz > max_bytes / slen) ||
+            (sep_len > 0 && n_sz > 1 && (n_sz - 1) > max_bytes / sep_len) ||
+            (n_sz * slen + (n_sz > 0 ? (n_sz - 1) * sep_len : 0)) > max_bytes) {
+            luaL_error(L, "string.rep output exceeds sandbox max_string_rep_bytes");
+        }
+    }
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, lua_gettop(L) - 1, 1);
+    return 1;
+}
+
+int safe_table_sort(lua_State* L) noexcept {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    LuauVm* vm = get_vm(L);
+    const int max_len = vm ? vm->config().max_table_sort_len : 262144;
+    if (lua_objlen(L, 1) > max_len) {
+        luaL_error(L, "table.sort length exceeds sandbox limit");
+    }
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, lua_gettop(L) - 1, 0);
+    return 0;
+}
+
+int safe_table_concat(lua_State* L) noexcept {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    LuauVm* vm = get_vm(L);
+    const int max_len = vm ? vm->config().max_table_sort_len : 262144;
+    if (lua_objlen(L, 1) > max_len) {
+        luaL_error(L, "table.concat length exceeds sandbox limit");
+    }
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, lua_gettop(L) - 1, 1);
+    return 1;
+}
+
 BindResult impl_resource_destroy(lua_State* L) noexcept {
     void* ud = lua_touserdata(L, 1);
     if (!ud) return std::unexpected("invalid resource handle");
@@ -410,8 +798,18 @@ BindResult impl_vfs_require(lua_State* L) noexcept {
     }
 
     std::vector<std::byte> bytecode;
+    std::span<const std::byte> exec_span;
     if (is_bytecode) {
         bytecode = std::move(*mod_res);
+        if (vm->config().require_signed_bytecode) {
+            auto verified = LuauVm::verify_signed_bytecode(vm->config().bytecode_hmac_key, bytecode);
+            if (!verified) {
+                return std::unexpected("unsigned or tampered module bytecode");
+            }
+            exec_span = *verified;
+        } else {
+            exec_span = bytecode;
+        }
     } else {
         auto comp = LuauVm::compile_source(
             std::string_view(reinterpret_cast<const char*>(mod_res->data()), mod_res->size()), 1);
@@ -419,6 +817,7 @@ BindResult impl_vfs_require(lua_State* L) noexcept {
             return std::unexpected("failed to compile module");
         }
         bytecode = std::move(*comp);
+        exec_span = bytecode;
     }
 
     lua_State* mod_thread = lua_newthread(L);
@@ -428,8 +827,8 @@ BindResult impl_vfs_require(lua_State* L) noexcept {
     const int load_rc = luau_load(
         mod_thread,
         chunk_name.c_str(),
-        reinterpret_cast<const char*>(bytecode.data()),
-        bytecode.size(),
+        reinterpret_cast<const char*>(exec_span.data()),
+        exec_span.size(),
         0);
     if (load_rc != 0) {
         lua_pop(L, 1); // pop mod_thread
@@ -464,6 +863,71 @@ int lua_sanitized_traceback(lua_State* L) noexcept {
     const char* msg = lua_tostring(L, 1);
     luaL_traceback(L, L, msg ? msg : "", 1);
     return 1;
+}
+
+struct ApiRegEntry {
+    const char* name;
+    lua_CFunction func;
+    const char* d_luau_sig;
+};
+
+constexpr ApiRegEntry kMoonliteApiRegistry[] = {
+    {"spawn", luau_trampoline<impl_spawn>, "spawn: () -> Entity"},
+    {"destroy", luau_trampoline<impl_destroy>, "destroy: (entity: Entity) -> ()"},
+    {"is_alive", luau_trampoline<impl_is_alive>, "is_alive: (entity: Entity) -> boolean"},
+    {"entity_bits", luau_trampoline<impl_entity_bits>, "entity_bits: (entity: Entity) -> number"},
+    {"add_transform", luau_trampoline<impl_add_transform>, "add_transform: (entity: Entity, pos: vector, qx: number?, qy: number?, qz: number?, qw: number?) -> ()"},
+    {"add_velocity", luau_trampoline<impl_add_velocity>, "add_velocity: (entity: Entity, vel: vector) -> ()"},
+    {"add_mesh_renderer", luau_trampoline<impl_add_mesh_renderer>, "add_mesh_renderer: (entity: Entity, meshId: number, materialId: number) -> ()"},
+    {"get_position", luau_trampoline<impl_get_position>, "get_position: (entity: Entity) -> vector?"},
+    {"set_position", luau_trampoline<impl_set_position>, "set_position: (entity: Entity, pos: vector) -> ()"},
+    {"commit_transforms", luau_trampoline<impl_commit_transforms>, "commit_transforms: (buf: buffer, count: number) -> ()"},
+    {"read_transforms", luau_trampoline<impl_read_transforms>, "read_transforms: (buf: buffer, maxCount: number) -> number"},
+    {"alive_count", luau_trampoline<impl_alive_count>, "alive_count: () -> number"},
+    {"has_capability", luau_trampoline<impl_has_capability>, "has_capability: (name: string) -> boolean"},
+    {"raycast_batch", luau_trampoline<impl_raycast_batch>, "raycast_batch: (reqBuf: buffer, hitBuf: buffer, count: number?) -> number"},
+    {"overlap_sphere", luau_trampoline<impl_overlap_sphere>, "overlap_sphere: (x: number, y: number, z: number, radius: number) -> {number}"},
+    {"create_mesh", luau_trampoline<impl_create_mesh>, "create_mesh: (vfsPath: string) -> ResourceHandle?"},
+    {"create_audio_emitter", luau_trampoline<impl_create_audio_emitter>, "create_audio_emitter: (x: number, y: number, z: number, freqHz: number?) -> ResourceHandle?"},
+    {"set_camera", luau_trampoline<impl_set_camera>, "set_camera: (px: number, py: number, pz: number, tx: number, ty: number, tz: number) -> ()"},
+    {"set_listener", luau_trampoline<impl_set_listener>, "set_listener: (px: number, py: number, pz: number, fx: number, fy: number, fz: number) -> ()"},
+    {"read_input", luau_trampoline<impl_read_input>, "read_input: (buf: buffer) -> boolean"},
+    {"draw_ui_rect", luau_trampoline<impl_draw_ui_rect>, "draw_ui_rect: (x: number, y: number, w: number, h: number, r: number?, g: number?, b: number?, a: number?) -> ()"},
+    {"draw_text", luau_trampoline<impl_draw_text>, "draw_text: (x: number, y: number, scale: number, text: string, r: number?, g: number?, b: number?, a: number?) -> ()"},
+    {"play_animation", luau_trampoline<impl_play_animation>, "play_animation: (entity: Entity, clip: string, timeSec: number?) -> ()"},
+};
+
+void install_stdlib_guards(lua_State* L) noexcept {
+    lua_getglobal(L, "string");
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "rep");
+        if (lua_isfunction(L, -1)) {
+            lua_pushcclosure(L, safe_string_rep, "rep", 1);
+            lua_setfield(L, -2, "rep");
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+
+    lua_getglobal(L, "table");
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "sort");
+        if (lua_isfunction(L, -1)) {
+            lua_pushcclosure(L, safe_table_sort, "sort", 1);
+            lua_setfield(L, -2, "sort");
+        } else {
+            lua_pop(L, 1);
+        }
+        lua_getfield(L, -1, "concat");
+        if (lua_isfunction(L, -1)) {
+            lua_pushcclosure(L, safe_table_concat, "concat", 1);
+            lua_setfield(L, -2, "concat");
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
 }
 
 void setup_resource_metatable(lua_State* L, int tag) noexcept {
@@ -507,6 +971,7 @@ VoidResult LuauVm::initialize() noexcept {
     cb->interrupt = &on_luau_interrupt;
 
     luaL_openlibs(L_);
+    install_stdlib_guards(L_);
 
     // Tag names & resource metatables
     lua_setlightuserdataname(L_, kTagEntity, "Entity");
@@ -539,28 +1004,21 @@ VoidResult LuauVm::initialize() noexcept {
     lua_getfield(L_, LUA_REGISTRYINDEX, "_MOONLITE_PERSISTENT");
     lua_setglobal(L_, "persistent");
 
-    // Register `moonlite` API table
-    static const luaL_Reg kMoonliteFuncs[] = {
-        {"spawn", luau_trampoline<impl_spawn>},
-        {"destroy", luau_trampoline<impl_destroy>},
-        {"is_alive", luau_trampoline<impl_is_alive>},
-        {"entity_bits", luau_trampoline<impl_entity_bits>},
-        {"add_transform", luau_trampoline<impl_add_transform>},
-        {"add_velocity", luau_trampoline<impl_add_velocity>},
-        {"add_mesh_renderer", luau_trampoline<impl_add_mesh_renderer>},
-        {"get_position", luau_trampoline<impl_get_position>},
-        {"set_position", luau_trampoline<impl_set_position>},
-        {"commit_transforms", luau_trampoline<impl_commit_transforms>},
-        {"read_transforms", luau_trampoline<impl_read_transforms>},
-        {"alive_count", luau_trampoline<impl_alive_count>},
-        {"has_capability", luau_trampoline<impl_has_capability>},
-        {nullptr, nullptr},
-    };
-    luaL_register(L_, "moonlite", kMoonliteFuncs);
+    // Register `moonlite` API table from unified registry
+    constexpr size_t kApiCount = sizeof(kMoonliteApiRegistry) / sizeof(kMoonliteApiRegistry[0]);
+    luaL_Reg regs[kApiCount + 1]{};
+    for (size_t i = 0; i < kApiCount; ++i) {
+        regs[i] = {kMoonliteApiRegistry[i].name, kMoonliteApiRegistry[i].func};
+    }
+    regs[kApiCount] = {nullptr, nullptr};
+    luaL_register(L_, "moonlite", regs);
     lua_pop(L_, 1);
 
     // Freeze globals and enable safeenv
     luaL_sandbox(L_);
+
+    // Inject granted Capability Objects (read-only sub-tables inside `moonlite`)
+    refresh_capability_objects();
 
     // Keep `persistent` writable across hot reloads while globals/libs remain frozen
     lua_getfield(L_, LUA_REGISTRYINDEX, "_MOONLITE_PERSISTENT");
@@ -657,6 +1115,15 @@ VoidResult LuauVm::exec_bytecode(std::span<const std::byte> bytecode,
                                  double deadline_ms) noexcept {
     if (!L_) return make_error(ErrorCode::InternalError, "LuauVm not initialized");
 
+    std::span<const std::byte> exec_span = bytecode;
+    if (config_.require_signed_bytecode) {
+        auto verified = verify_signed_bytecode(config_.bytecode_hmac_key, bytecode);
+        if (!verified) {
+            return std::unexpected(verified.error());
+        }
+        exec_span = *verified;
+    }
+
     lua_State* thread = lua_newthread(L_);
     lua_setmemcat(thread, memcat);
     luaL_sandboxthread(thread);
@@ -665,8 +1132,8 @@ VoidResult LuauVm::exec_bytecode(std::span<const std::byte> bytecode,
     const int load_rc = luau_load(
         thread,
         cname.c_str(),
-        reinterpret_cast<const char*>(bytecode.data()),
-        bytecode.size(),
+        reinterpret_cast<const char*>(exec_span.data()),
+        exec_span.size(),
         0);
     if (load_rc != 0) {
         if (const char* err = lua_tostring(thread, -1)) {
@@ -687,6 +1154,10 @@ VoidResult LuauVm::exec_source(std::string_view source,
                                double deadline_ms) noexcept {
     auto bc = compile_source(source, 1);
     if (!bc) return std::unexpected(bc.error());
+    if (config_.require_signed_bytecode) {
+        auto signed_bc = sign_bytecode(config_.bytecode_hmac_key, *bc);
+        return exec_bytecode(signed_bc, chunk_name, memcat, deadline_ms);
+    }
     return exec_bytecode(*bc, chunk_name, memcat, deadline_ms);
 }
 
@@ -773,11 +1244,71 @@ void LuauVm::reset_frame_alloc_stats() noexcept {
 
 void LuauVm::grant_capability(std::string_view name, bool enabled) noexcept {
     capabilities_[std::string(name)] = enabled;
+    refresh_capability_objects();
 }
 
 bool LuauVm::has_capability(std::string_view name) const noexcept {
     auto it = capabilities_.find(std::string(name));
     return it != capabilities_.end() && it->second;
+}
+
+void LuauVm::refresh_capability_objects() noexcept {
+    if (!L_) return;
+    lua_getglobal(L_, "moonlite");
+    if (!lua_istable(L_, -1)) {
+        lua_pop(L_, 1);
+        return;
+    }
+    lua_setreadonly(L_, -1, 0);
+
+    // cloud_save capability object
+    if (has_capability("cloud_save")) {
+        lua_createtable(L_, 0, 2);
+        lua_pushcfunction(L_, luau_trampoline<impl_cap_cloud_read>, "read");
+        lua_setfield(L_, -2, "read");
+        lua_pushcfunction(L_, luau_trampoline<impl_cap_cloud_write>, "write");
+        lua_setfield(L_, -2, "write");
+        lua_setreadonly(L_, -1, 1);
+    } else {
+        lua_pushnil(L_);
+    }
+    lua_setfield(L_, -2, "cloud_save");
+
+    // leaderboard capability object
+    if (has_capability("leaderboard")) {
+        lua_createtable(L_, 0, 1);
+        lua_pushcfunction(L_, luau_trampoline<impl_cap_leaderboard_submit>, "submit");
+        lua_setfield(L_, -2, "submit");
+        lua_setreadonly(L_, -1, 1);
+    } else {
+        lua_pushnil(L_);
+    }
+    lua_setfield(L_, -2, "leaderboard");
+
+    // iap capability object
+    if (has_capability("iap")) {
+        lua_createtable(L_, 0, 1);
+        lua_pushcfunction(L_, luau_trampoline<impl_cap_iap_purchase>, "purchase");
+        lua_setfield(L_, -2, "purchase");
+        lua_setreadonly(L_, -1, 1);
+    } else {
+        lua_pushnil(L_);
+    }
+    lua_setfield(L_, -2, "iap");
+
+    // multiplayer capability object
+    if (has_capability("multiplayer")) {
+        lua_createtable(L_, 0, 1);
+        lua_pushcfunction(L_, luau_trampoline<impl_cap_net_send>, "send");
+        lua_setfield(L_, -2, "send");
+        lua_setreadonly(L_, -1, 1);
+    } else {
+        lua_pushnil(L_);
+    }
+    lua_setfield(L_, -2, "multiplayer");
+
+    lua_setreadonly(L_, -1, 1);
+    lua_pop(L_, 1);
 }
 
 int LuauVm::push_resource_handle(lua_State* thread, ResourceHandleTarget* pool, uint32_t resource_id, UserdataTag tag) noexcept {
@@ -794,8 +1325,50 @@ int LuauVm::push_resource_handle(lua_State* thread, ResourceHandleTarget* pool, 
     return 1;
 }
 
+namespace {
+struct SignedBytecodeHeader {
+    char magic[4]{'M', 'L', 'S', 'G'};
+    uint32_t version{1};
+    Hash256 mac{};
+};
+static_assert(sizeof(SignedBytecodeHeader) == 40);
+} // namespace
+
+std::vector<std::byte> LuauVm::sign_bytecode(const Hash256& key, std::span<const std::byte> bytecode) noexcept {
+    SignedBytecodeHeader hdr;
+    hdr.mac = blake3_keyed_256(key, bytecode);
+    std::vector<std::byte> out(sizeof(SignedBytecodeHeader) + bytecode.size());
+    std::memcpy(out.data(), &hdr, sizeof(SignedBytecodeHeader));
+    if (!bytecode.empty()) {
+        std::memcpy(out.data() + sizeof(SignedBytecodeHeader), bytecode.data(), bytecode.size());
+    }
+    return out;
+}
+
+Result<std::span<const std::byte>> LuauVm::verify_signed_bytecode(const Hash256& key,
+                                                                  std::span<const std::byte> packet) noexcept {
+    if (packet.size() <= sizeof(SignedBytecodeHeader)) {
+        return make_error(ErrorCode::ScriptCompileError, "signed bytecode packet too short");
+    }
+    SignedBytecodeHeader hdr{};
+    std::memcpy(&hdr, packet.data(), sizeof(SignedBytecodeHeader));
+    if (std::memcmp(hdr.magic, "MLSG", 4) != 0 || hdr.version != 1) {
+        return make_error(ErrorCode::ScriptCompileError, "invalid signed bytecode header");
+    }
+    const auto payload = packet.subspan(sizeof(SignedBytecodeHeader));
+    const Hash256 expected = blake3_keyed_256(key, payload);
+    uint8_t diff = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        diff |= static_cast<uint8_t>(hdr.mac[i] ^ expected[i]);
+    }
+    if (diff != 0) {
+        return make_error(ErrorCode::ScriptCompileError, "bytecode MAC verification failed");
+    }
+    return payload;
+}
+
 std::string LuauVm::generate_d_luau() noexcept {
-    return R"(--!strict
+    std::string out = R"(--!strict
 -- Auto-generated MoonLite Engine Luau Type Definitions (.d.luau)
 
 export type Entity = any
@@ -804,24 +1377,73 @@ export type ResourceHandle = {
     is_alive: (self: ResourceHandle) -> boolean,
 }
 
+export type CloudSaveCapability = {
+    read: (key: string) -> buffer?,
+    write: (key: string, data: buffer | string) -> boolean,
+}
+export type LeaderboardCapability = {
+    submit: (board: string, score: number) -> boolean,
+}
+export type IapCapability = {
+    purchase: (sku: string) -> boolean,
+}
+export type MultiplayerCapability = {
+    send: (channel: string, payload: buffer | string) -> boolean,
+}
+
 declare moonlite: {
-    spawn: () -> Entity,
-    destroy: (entity: Entity) -> (),
-    is_alive: (entity: Entity) -> boolean,
-    entity_bits: (entity: Entity) -> number,
-    add_transform: (entity: Entity, pos: vector, qx: number?, qy: number?, qz: number?, qw: number?) -> (),
-    add_velocity: (entity: Entity, vel: vector) -> (),
-    add_mesh_renderer: (entity: Entity, meshId: number, materialId: number) -> (),
-    get_position: (entity: Entity) -> vector?,
-    set_position: (entity: Entity, pos: vector) -> (),
-    commit_transforms: (buf: buffer, count: number) -> (),
-    read_transforms: (buf: buffer, maxCount: number) -> number,
-    alive_count: () -> number,
-    has_capability: (name: string) -> boolean,
+)";
+    for (const auto& entry : kMoonliteApiRegistry) {
+        out += "    ";
+        out += entry.d_luau_sig;
+        out += ",\n";
+    }
+    out += R"(    cloud_save: CloudSaveCapability?,
+    leaderboard: LeaderboardCapability?,
+    iap: IapCapability?,
+    multiplayer: MultiplayerCapability?,
 }
 
 declare persistent: { [string]: any }
 )";
+    return out;
+}
+
+// ---------------- ModVmPool ----------------
+
+Result<LuauVm*> ModVmPool::get_or_create_mod(std::string_view mod_id,
+                                              size_t memory_cap_bytes,
+                                              IScriptEngineBridge* bridge) noexcept {
+    const std::string key(mod_id);
+    if (auto it = mods_.find(key); it != mods_.end()) {
+        return it->second.get();
+    }
+    LuauSandboxConfig cfg = base_config_;
+    cfg.global_memory_limit_bytes = memory_cap_bytes;
+    cfg.allow_loadstring = false;
+    cfg.strict_vfs_require = true;
+
+    auto vm = std::make_unique<LuauVm>(world_, vfs_, cfg);
+    if (bridge) {
+        vm->set_engine_bridge(bridge);
+    }
+    if (auto r = vm->initialize(); !r) {
+        return std::unexpected(r.error());
+    }
+    // Untrusted UGC VMs start with strict memcat 2 cap and zero capabilities
+    vm->set_memcat_limit(2, memory_cap_bytes);
+    LuauVm* ptr = vm.get();
+    mods_.emplace(key, std::move(vm));
+    return ptr;
+}
+
+LuauVm* ModVmPool::find_mod(std::string_view mod_id) noexcept {
+    auto it = mods_.find(std::string(mod_id));
+    return (it == mods_.end()) ? nullptr : it->second.get();
+}
+
+void ModVmPool::unload_mod(std::string_view mod_id) noexcept {
+    mods_.erase(std::string(mod_id));
 }
 
 } // namespace moonlite::script

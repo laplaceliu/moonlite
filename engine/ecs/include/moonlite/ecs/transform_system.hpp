@@ -16,7 +16,7 @@ struct GpuTransformEntry {
 };
 static_assert(sizeof(GpuTransformEntry) == 80);
 
-// Hierarchical TransformSystem with double-buffered GPU instance output
+// Hierarchical TransformSystem with double-buffered GPU instance output & zero-alloc scratch
 class TransformSystem {
 public:
     void update(EcsWorld& world) noexcept;
@@ -29,9 +29,24 @@ public:
         return static_cast<uint32_t>(buffers_[front_idx_].size());
     }
 
+    struct ChildNode {
+        EntityId id;
+        EntityId parent;
+        uint16_t depth;
+        Transform* local;
+        WorldTransform* world_t;
+    };
+
 private:
     std::vector<GpuTransformEntry> buffers_[2];
+    std::vector<ChildNode> child_scratch_;
     uint8_t front_idx_{0};
+};
+
+// C++ bulk movement/velocity integration system (engine_design.md §5)
+class MovementSystem {
+public:
+    static uint32_t integrate_velocities(EcsWorld& world, float dt) noexcept;
 };
 
 } // namespace moonlite

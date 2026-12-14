@@ -9,6 +9,7 @@ target_include_directories(moonlite_vfs PUBLIC
 
 target_link_libraries(moonlite_vfs PUBLIC
     moonlite_core
+    moonlite_zstd
 )
 
 moonlite_configure_target(moonlite_vfs)

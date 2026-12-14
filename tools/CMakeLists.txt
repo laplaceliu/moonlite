@@ -2,6 +2,7 @@ if(NOT EMSCRIPTEN)
     add_library(moonlite_forge_lib STATIC
         forge/asset_importer.cpp
         forge/hot_reload_ws.cpp
+        forge/scene_editor.cpp
     )
 
     target_include_directories(moonlite_forge_lib PUBLIC
@@ -12,6 +13,7 @@ if(NOT EMSCRIPTEN)
         moonlite_runtime
         meshoptimizer
         cgltf
+        moonlite_stb
     )
 
     moonlite_configure_target(moonlite_forge_lib)

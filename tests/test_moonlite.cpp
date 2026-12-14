@@ -17,6 +17,7 @@
 #if MOONLITE_HAS_FORGE_LIB
 #include "asset_importer.hpp"
 #include "hot_reload_ws.hpp"
+#include "scene_editor.hpp"
 #endif
 
 #include <lua.h>
@@ -485,6 +486,40 @@ void test_real_webgpu_slang_forward_plus() {
     const size_t mid = (32 * 64 + 32) * 4;
     ML_CHECK((*pixels)[mid + 0] > 30 || (*pixels)[mid + 1] > 30 || (*pixels)[mid + 2] > 30);
 
+    // GPU Object-ID Picking test at center pixel (32, 32) should resolve to `cube`
+    const EntityId picked = renderer.pick_entity_at(rhi, 32, 32);
+    ML_CHECK(picked == cube);
+
+    // Progressive KTX2 low-mip-first upload via RhiUploadQueue
+    std::vector<uint8_t> ktx_px(16 * 16 * 4, 200);
+    auto packed_ktx = render::Ktx2Texture::pack_rgba8(16, 16, ktx_px, true, true);
+    ML_CHECK(packed_ktx.has_value());
+    auto parsed_ktx = render::Ktx2Texture::parse(*packed_ktx);
+    ML_CHECK(parsed_ktx.has_value());
+    const uint32_t tex_id = renderer.register_ktx2_texture(rhi, *parsed_ktx);
+    ML_CHECK(tex_id > 0);
+    (void)renderer.flush_uploads(rhi, 10.0);
+
+    // Multi-workgroup (>64) GPU culling race-free verification (85 visible entities across 2 compute workgroups)
+    for (int i = 0; i < 84; ++i) {
+        const EntityId e = world.spawn();
+        const float fx = float((i % 9) - 4) * 0.3f;
+        const float fy = float((i / 9) - 4) * 0.25f;
+        world.add_component(e, Transform{{fx, fy, -1.0f}, Quat::identity(), {0.2f, 0.2f, 0.2f}, 1});
+        world.add_component(e, WorldTransform{});
+        world.add_component(e, MeshRenderer{1, 1, 1});
+    }
+    transforms.update(world);
+    renderer.queue_ui_rect(4.0f, 4.0f, 24.0f, 8.0f, 0.2f, 0.8f, 0.4f, 1.0f);
+    renderer.queue_ui_text(8.0f, 16.0f, 1.0f, "MOONLITE", 1.0f, 1.0f, 1.0f, 1.0f);
+    renderer.build_and_render(rhi, rg, world, transforms, cam, lights, 64, 64);
+    ML_CHECK(renderer.last_stats().executed_passes == 7);
+    auto multi_ind = rhi.readback_buffer(renderer.indirect_gpu_buffer(), 0, sizeof(rhi::DrawIndexedIndirectCommand));
+    ML_CHECK(multi_ind.has_value());
+    rhi::DrawIndexedIndirectCommand multi_cmd{};
+    std::memcpy(&multi_cmd, multi_ind->data(), sizeof(multi_cmd));
+    ML_CHECK(multi_cmd.instance_count == 85);
+
     // Real WebGPU device.lost recovery test: rebuilds adapter, device, buffers, and pipelines, then re-renders!
     ML_CHECK(rhi.handle_device_lost().has_value());
     ML_CHECK(rhi.stats().device_generation == 2);
@@ -663,9 +698,249 @@ void test_forge_gltf_and_websocket_hot_reload() {
     ML_CHECK(engine.luau().exec_source("assert(persistent.val == 15)", "check_ws_hr").has_value());
 
     ws_server.stop();
+
+    // 3. Forge Publish (.gpak Zstd + FastCDC + SRI manifest) + SceneDocument + PlayModeSession + UndoHistory
+    const auto pub_dir = tmp_dir / "publish_out";
+    auto pub_res = forge::publish_gpak_bundle(tmp_dir.string(), pub_dir.string(), "live");
+    ML_CHECK(pub_res.has_value());
+    ML_CHECK(pub_res->gpak_chunks >= 1);
+    ML_CHECK(pub_res->fastcdc_chunks >= 1);
+    ML_CHECK(std::filesystem::exists(pub_res->gpak_path));
+    ML_CHECK(std::filesystem::exists(pub_res->manifest_path));
+
+    EcsWorld ed_world;
+    const EntityId ed_ent = ed_world.spawn();
+    const Transform orig_t{{1.0f, 2.0f, 3.0f}, Quat::identity(), {1.0f, 1.0f, 1.0f}, 1};
+    const Transform moved_t{{9.0f, 2.0f, 3.0f}, Quat::identity(), {1.0f, 1.0f, 1.0f}, 1};
+    ed_world.add_component(ed_ent, orig_t);
+    ed_world.add_component(ed_ent, MeshRenderer{1, 1, 1});
+
+    forge::UndoHistory undo;
+    undo.push_and_execute(std::make_unique<forge::SetTransformCommand>(ed_world, ed_ent, orig_t, moved_t));
+    ML_CHECK(std::abs(ed_world.try_get<Transform>(ed_ent)->position.x - 9.0f) < 1e-4f);
+    ML_CHECK(undo.undo());
+    ML_CHECK(std::abs(ed_world.try_get<Transform>(ed_ent)->position.x - 1.0f) < 1e-4f);
+    ML_CHECK(undo.redo());
+    ML_CHECK(std::abs(ed_world.try_get<Transform>(ed_ent)->position.x - 9.0f) < 1e-4f);
+
+    forge::PlayModeSession play;
+    ML_CHECK(play.enter_play(ed_world));
+    ed_world.try_get_mut<Transform>(ed_ent)->position.x = 42.0f;
+    ML_CHECK(play.exit_play_rollback(ed_world));
+    bool found_9 = false;
+    ed_world.each<Transform>([&](EntityId, Transform& t) {
+        if (std::abs(t.position.x - 9.0f) < 1e-4f) found_9 = true;
+    });
+    ML_CHECK(found_9);
+
+    auto scene_doc = forge::SceneDocument::capture_from_world(ed_world, "TestScene");
+    auto scene_bytes = scene_doc.serialize();
+    ML_CHECK(scene_bytes.has_value());
+    auto scene_dec = forge::SceneDocument::deserialize(*scene_bytes);
+    ML_CHECK(scene_dec.has_value() && scene_dec->entities.size() == 1);
+
     std::filesystem::remove_all(tmp_dir, ec);
 }
 #endif
+
+void test_extended_subsystems_and_security() {
+    using namespace moonlite;
+
+    // 1. Zstd .gpak compression + GpakStreamSession range streaming + OpfsCacheBridge + Hash256 LRU
+    GpakBuildInput zin;
+    zin.manifest.entry_module = "main";
+    zin.enable_zstd = true;
+    std::vector<std::byte> rep_data(8192);
+    for (size_t i = 0; i < rep_data.size(); ++i) {
+        rep_data[i] = static_cast<std::byte>((i * 3) % 13);
+    }
+    zin.chunks.push_back({"assets/repeat.bin", ChunkPriority::Essential, rep_data});
+    zin.chunks.push_back({"assets/stream.bin", ChunkPriority::Streaming, rep_data});
+    auto zpacked = GpakPackage::pack(zin);
+    ML_CHECK(zpacked.has_value());
+    ML_CHECK(zpacked->size() < rep_data.size()); // Compressed smaller than 1x raw!
+
+    auto zpkg = GpakPackage::open_from_memory(*zpacked);
+    ML_CHECK(zpkg.has_value());
+    ML_CHECK(zpkg->verify_all().has_value());
+    auto zdec = zpkg->read_chunk_decoded("assets/repeat.bin", true);
+    ML_CHECK(zdec.has_value() && *zdec == rep_data);
+
+    auto stream_sess = GpakStreamSession::open_range(
+        zpacked->size(),
+        [&](uint64_t off, uint64_t sz) -> Result<std::vector<std::byte>> {
+            if (off + sz > zpacked->size()) return make_error(ErrorCode::OutOfBounds, "range oob");
+            return std::vector<std::byte>(zpacked->begin() + static_cast<ptrdiff_t>(off),
+                                          zpacked->begin() + static_cast<ptrdiff_t>(off + sz));
+        });
+    ML_CHECK(stream_sess.has_value());
+    ML_CHECK(stream_sess->fetch_essential().has_value());
+    ML_CHECK(stream_sess->is_chunk_cached("assets/repeat.bin"));
+    ML_CHECK(!stream_sess->is_chunk_cached("assets/stream.bin"));
+    TaskGraph tg;
+    (void)stream_sess->request_chunk_async(tg, "assets/stream.bin");
+    tg.tick();
+    ML_CHECK(stream_sess->is_chunk_cached("assets/stream.bin"));
+    auto sdec = stream_sess->read_chunk_decoded("assets/stream.bin");
+    ML_CHECK(sdec.has_value() && *sdec == rep_data);
+
+    // VFS Hash256 shared LRU cache + OpfsCacheBridge
+    Vfs vfs;
+    ML_CHECK(vfs.mount_gpak(std::move(*zpkg)).has_value());
+    auto sh1 = vfs.read_file_shared("assets/repeat.bin");
+    auto sh2 = vfs.read_file_shared("assets/repeat.bin");
+    ML_CHECK(sh1.has_value() && sh2.has_value());
+    ML_CHECK(sh1->get() == sh2->get()); // Shared pointer hit from full Hash256 LRU
+    ML_CHECK(vfs.stats().cache_hits >= 1);
+
+    OpfsCacheBridge opfs;
+    const Hash256 ch_key = blake3_256(rep_data);
+    opfs.put(ch_key, rep_data);
+    std::vector<std::byte> opfs_got;
+    ML_CHECK(opfs.try_get(ch_key, opfs_got) && opfs_got == rep_data);
+
+    // 2. Streaming IMA-ADPCM AudioDecoder (4:1 compression)
+    std::vector<int16_t> pcm(512);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        pcm[i] = static_cast<int16_t>(std::sin(double(i) * 0.1) * 12000.0);
+    }
+    auto adpcm = audio::AudioStreamDecoder::encode_ima_adpcm(pcm);
+    ML_CHECK(adpcm.size() == 4 + (pcm.size() + 1) / 2); // 4B header + 4-bit nibbles (4:1 vs 16-bit PCM)
+    audio::AudioEngine aud(48000);
+    const uint32_t se = aud.create_streaming_emitter({{0, 0, 0}, {0, 0, 1}}, std::move(adpcm), true);
+    ML_CHECK(se > 0);
+    float smix[128]{};
+    aud.mix_and_submit(smix);
+    ML_CHECK(aud.output_ring().readable() == 128);
+
+    // 3. Cryptographic signed bytecode verification ("MLSG" keyed BLAKE3-256)
+    const Hash256 hmac_key = blake3_256("moonlite-signing-key-v1");
+    const std::string raw_bc_str = "DUMMY_BYTECODE_PAYLOAD";
+    std::vector<std::byte> raw_bc(raw_bc_str.size());
+    std::memcpy(raw_bc.data(), raw_bc_str.data(), raw_bc_str.size());
+    auto signed_pkt = script::LuauVm::sign_bytecode(hmac_key, raw_bc);
+    ML_CHECK(script::LuauVm::verify_signed_bytecode(hmac_key, signed_pkt).has_value());
+    auto bad_pkt = signed_pkt;
+    bad_pkt.back() = static_cast<std::byte>(uint8_t(bad_pkt.back()) ^ 0x55u);
+    ML_CHECK(!script::LuauVm::verify_signed_bytecode(hmac_key, bad_pkt).has_value());
+
+    // 4. Generated .d.luau registry alignment
+    const std::string dluau = script::LuauVm::generate_d_luau();
+    ML_CHECK(dluau.find("raycast_batch:") != std::string::npos);
+    ML_CHECK(dluau.find("CloudSaveCapability") != std::string::npos);
+
+    // 5. Full Engine + ScriptBridge + SystemPhase Sync Points + Capability Objects + ModVmPool
+    platform::WebPlatformHost web_host(platform::ViewportConfig{640, 360, 1.0f, "WebRunner"});
+    web_host.set_input_state(platform::InputSnapshot{0.5f, -0.25f, 1.0f, 0.0f, 0x07u});
+
+    EngineConfig ecfg;
+    ecfg.enable_webgpu = false;
+    MoonLiteEngine engine(web_host, ecfg);
+    ML_CHECK(engine.initialize().has_value());
+
+    int phase_mask = 0;
+    engine.set_phase_callback([&](SystemPhase p, double) {
+        phase_mask |= (1 << static_cast<int>(p));
+    });
+
+    // Spawn floor physics collider & integrated velocity entity
+    engine.physics().create_body(physics::BodyDesc{
+        EntityId::null(), physics::ShapeType::Box, physics::MotionType::Static,
+        {0.0f, 0.0f, 0.0f}, Quat::identity(), {10.0f, 0.5f, 10.0f}, 0.0f, 0.2f});
+    const EntityId dyn_ent = engine.world().spawn();
+    engine.world().add_component(dyn_ent, Transform{{0.0f, 2.0f, 0.0f}, Quat::identity(), {1, 1, 1}, 1});
+    engine.world().add_component(dyn_ent, Velocity{{1.0f, 0.0f, 0.0f}, {}});
+
+    engine.luau().grant_capability("cloud_save", true);
+    engine.luau().grant_capability("leaderboard", false);
+
+#if MOONLITE_ENABLE_LUAU_COMPILER
+    // Test real compiled & signed bytecode enforcement
+    auto comp_bc = script::LuauVm::compile_source("local a = 2 + 3; assert(a == 5)", 1);
+    ML_CHECK(comp_bc.has_value());
+    {
+        EcsWorld sw;
+        Vfs sv;
+        script::LuauSandboxConfig scfg;
+        scfg.require_signed_bytecode = true;
+        scfg.bytecode_hmac_key = hmac_key;
+        script::LuauVm svm(sw, sv, scfg);
+        ML_CHECK(svm.initialize().has_value());
+        ML_CHECK(!svm.exec_bytecode(*comp_bc, "unsigned_bc").has_value());
+        auto signed_luau = script::LuauVm::sign_bytecode(hmac_key, *comp_bc);
+        ML_CHECK(svm.exec_bytecode(signed_luau, "signed_bc").has_value());
+    }
+
+    // Test new engine bridge APIs & Capability Objects from Luau
+    const char* kBridgeScript = R"(
+assert(moonlite.cloud_save ~= nil)
+assert(moonlite.leaderboard == nil)
+assert(moonlite.iap == nil)
+
+local save_buf = buffer.fromstring("moonlite_save_v1")
+assert(moonlite.cloud_save.write("slot0", save_buf))
+local read_buf = moonlite.cloud_save.read("slot0")
+assert(read_buf ~= nil and buffer.tostring(read_buf) == "moonlite_save_v1")
+
+local req = buffer.create(16 + 32)
+local hit = buffer.create(16 + 32)
+buffer.writeu32(req, 0, 0x4D4C0100)
+buffer.writeu32(req, 4, 1)
+buffer.writeu32(req, 8, 2) -- kLayoutRaycastReq32
+buffer.writeu32(req, 12, 0)
+buffer.writef32(req, 16, 0.0) buffer.writef32(req, 20, 5.0) buffer.writef32(req, 24, 0.0)
+buffer.writef32(req, 28, 20.0) -- max_distance
+buffer.writef32(req, 32, 0.0) buffer.writef32(req, 36, -1.0) buffer.writef32(req, 40, 0.0)
+buffer.writeu32(req, 44, 0xFFFFFFFF)
+local hits = moonlite.raycast_batch(req, hit, 1)
+assert(hits == 1)
+assert(buffer.readu32(hit, 16) == 1) -- hit == 1
+
+local ov = moonlite.overlap_sphere(0, 0, 0, 2.0)
+assert(#ov >= 1)
+
+local inp = buffer.create(48)
+assert(moonlite.read_input(inp))
+assert(buffer.readu32(inp, 8) == 4) -- kLayoutInput32
+assert(buffer.readu32(inp, 32) == 7) -- buttons == 0x07
+
+local mh = moonlite.create_mesh("assets/missing_fallback.mesh")
+assert(mh ~= nil and mh:is_alive())
+mh:destroy()
+assert(not mh:is_alive())
+
+local ah = moonlite.create_audio_emitter(1, 2, 3, 523.25)
+assert(ah ~= nil and ah:is_alive())
+ah:destroy()
+
+moonlite.set_camera(0, 2, 5, 0, 0, 0)
+moonlite.set_listener(0, 2, 5, 0, 0, -1)
+moonlite.draw_ui_rect(10, 10, 40, 20, 1, 0, 0, 1)
+moonlite.draw_text(10, 40, 1.0, "OK", 1, 1, 1, 1)
+
+-- String DoS cap guard
+local rep_ok = pcall(function() return string.rep("A", 8 * 1024 * 1024) end)
+assert(not rep_ok)
+)";
+    ML_CHECK(engine.luau().exec_source(kBridgeScript, "bridge_test").has_value());
+
+    // Revoking capability live removes Capability Object cleanly
+    engine.luau().grant_capability("cloud_save", false);
+    ML_CHECK(engine.luau().exec_source("assert(moonlite.cloud_save == nil)", "cap_revoked").has_value());
+
+    // Isolated ModVmPool check
+    script::ModVmPool mod_pool(engine.world(), engine.vfs());
+    auto mod_res = mod_pool.get_or_create_mod("ugc_mod_alpha", 4ULL * 1024ULL * 1024ULL);
+    ML_CHECK(mod_res.has_value() && mod_pool.active_mod_count() == 1);
+    ML_CHECK((*mod_res)->exec_source("assert(moonlite.cloud_save == nil)", "mod_check").has_value());
+    mod_pool.unload_mod("ugc_mod_alpha");
+    ML_CHECK(mod_pool.active_mod_count() == 0);
+#endif
+
+    (void)engine.tick(1.0 / 60.0);
+    ML_CHECK(phase_mask == 0x0F); // All 4 SystemPhases synchronized!
+    ML_CHECK(engine.world().try_get<Transform>(dyn_ent)->position.x > 0.0f);
+}
 
 void run_benchmarks() {
     using namespace moonlite;
@@ -766,6 +1041,7 @@ int main() {
 #if MOONLITE_HAS_FORGE_LIB
     test_forge_gltf_and_websocket_hot_reload();
 #endif
+    test_extended_subsystems_and_security();
     run_benchmarks();
 
     if (g_failures > 0) {

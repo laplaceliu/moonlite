@@ -17,24 +17,17 @@ void TransformSystem::update(EcsWorld& world) noexcept {
         gpu_out.push_back(GpuTransformEntry{wt.matrix, static_cast<uint32_t>(id.to_bits()), 0, {}});
     });
 
-    // Pass 2: Child entities sorted by topological depth
-    struct ChildNode {
-        EntityId id;
-        EntityId parent;
-        uint16_t depth;
-        Transform* local;
-        WorldTransform* world_t;
-    };
-    std::vector<ChildNode> children;
+    // Pass 2: Child entities sorted by topological depth (reusing preallocated scratch buffer)
+    child_scratch_.clear();
     world.each<Transform, WorldTransform, Parent>([&](EntityId id, Transform& t, WorldTransform& wt, Parent& p) {
-        children.push_back(ChildNode{id, p.entity, p.depth, &t, &wt});
+        child_scratch_.push_back(ChildNode{id, p.entity, p.depth, &t, &wt});
     });
 
-    std::sort(children.begin(), children.end(), [](const ChildNode& a, const ChildNode& b) {
+    std::sort(child_scratch_.begin(), child_scratch_.end(), [](const ChildNode& a, const ChildNode& b) {
         return a.depth < b.depth;
     });
 
-    for (const ChildNode& c : children) {
+    for (const ChildNode& c : child_scratch_) {
         const Mat4 local_m = Mat4::from_trs(c.local->position, c.local->rotation, c.local->scale);
         if (const auto* parent_wt = world.try_get<WorldTransform>(c.parent)) {
             c.world_t->matrix = parent_wt->matrix * local_m;
@@ -46,6 +39,16 @@ void TransformSystem::update(EcsWorld& world) noexcept {
     }
 
     front_idx_ = back_idx;
+}
+
+uint32_t MovementSystem::integrate_velocities(EcsWorld& world, float dt) noexcept {
+    uint32_t updated = 0;
+    world.each<Transform, Velocity>([&](EntityId /*id*/, Transform& t, Velocity& v) {
+        t.position = t.position + v.linear * dt;
+        t.dirty = 1;
+        ++updated;
+    });
+    return updated;
 }
 
 } // namespace moonlite

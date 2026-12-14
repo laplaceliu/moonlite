@@ -12,18 +12,17 @@ namespace {
 
 struct alignas(16) GpuCullUniforms {
     float frustum_planes[6][4]{};
+    Mat4 view_proj{Mat4::identity()};
     uint32_t instance_count{0};
     uint32_t index_count{36};
+    uint32_t hiz_enabled{0};
+    uint32_t hiz_width{0};
+    uint32_t hiz_height{0};
     uint32_t pad0{0};
     uint32_t pad1{0};
+    uint32_t pad2{0};
 };
-static_assert(sizeof(GpuCullUniforms) == 112);
-
-struct alignas(16) GpuInstanceInput {
-    Mat4 world_matrix{Mat4::identity()};
-    float bounding_sphere[4]{0.0f, 0.0f, 0.0f, 1.0f};
-};
-static_assert(sizeof(GpuInstanceInput) == 80);
+static_assert(sizeof(GpuCullUniforms) == 192);
 
 struct alignas(16) GpuClusterConfig {
     Mat4 inv_proj{Mat4::identity()};
@@ -35,42 +34,72 @@ struct alignas(16) GpuClusterConfig {
 };
 static_assert(sizeof(GpuClusterConfig) == 96);
 
-struct alignas(16) GpuPointLight {
-    float pos_radius[4]{0.0f, 0.0f, 0.0f, 1.0f};
-    float color_int[4]{1.0f, 1.0f, 1.0f, 1.0f};
+struct alignas(16) GpuDepthPassUniforms {
+    Mat4 view_proj{Mat4::identity()};
 };
-static_assert(sizeof(GpuPointLight) == 32);
+static_assert(sizeof(GpuDepthPassUniforms) == 64);
+
+struct alignas(16) GpuHizUniforms {
+    uint32_t src_w{1};
+    uint32_t src_h{1};
+    uint32_t dst_w{1};
+    uint32_t dst_h{1};
+};
+static_assert(sizeof(GpuHizUniforms) == 16);
 
 struct alignas(16) GpuFrameGlobals {
     Mat4 view_proj{Mat4::identity()};
     Mat4 view_mat{Mat4::identity()};
+    Mat4 shadow_view_proj[4]{};
+    float cascade_splits[4]{12.0f, 35.0f, 90.0f, 250.0f};
     float camera_pos_time[4]{0.0f, 0.0f, 0.0f, 0.0f};
     float light_dir_int[4]{0.577f, 0.577f, 0.577f, 3.0f};
-    float light_color[4]{1.0f, 0.96f, 0.90f, 0.65f};
-    float base_color_rough[4]{0.82f, 0.35f, 0.22f, 0.35f};
-    float metallic_spec[4]{0.25f, 1.0f, 1.1f, 0.1f};
-    uint32_t screen_cluster[4]{1280, 720, 50000, 1};
+    float light_color[4]{1.0f, 0.96f, 0.90f, 0.75f};
+    uint32_t screen_cluster[4]{1280, 720, 50000, 4}; // w = shadow cascade count
+    float clip_near_far[4]{0.1f, 500.0f, 1.0f, 0.0025f}; // z = useCluster, w = shadowBias
 };
-static_assert(sizeof(GpuFrameGlobals) == 224);
+static_assert(sizeof(GpuFrameGlobals) == 480);
 
-struct CubeVertex {
+struct alignas(16) GpuMaterialParams {
+    float base_color_factor[4]{0.82f, 0.35f, 0.22f, 1.0f};
+    float pbr_params[4]{0.35f, 0.25f, 1.0f, 0.0f}; // roughness, metallic, ao, hasAlbedoTex
+};
+static_assert(sizeof(GpuMaterialParams) == 32);
+
+struct alignas(16) GpuPostFxUniforms {
+    uint32_t width{1280};
+    uint32_t height{720};
+    float gtao_strength{0.65f};
+    float bloom_intensity{0.35f};
+    float exposure{1.15f};
+    float z_near{0.1f};
+    float z_far{500.0f};
+    float pad0{0.0f};
+};
+static_assert(sizeof(GpuPostFxUniforms) == 32);
+
+struct alignas(16) GpuUiUniforms {
+    float screen_w{1280.0f};
+    float screen_h{720.0f};
+    float px_range{4.0f};
+    float pad0{0.0f};
+};
+static_assert(sizeof(GpuUiUniforms) == 16);
+
+struct RenderVertex {
     float pos[3];
     float normal[3];
+    float uv[2];
 };
+static_assert(sizeof(RenderVertex) == 32);
 
-constexpr CubeVertex kCubeVerts[24] = {
-    // +Z
-    {{-0.5f,-0.5f, 0.5f},{0,0,1}}, {{ 0.5f,-0.5f, 0.5f},{0,0,1}}, {{ 0.5f, 0.5f, 0.5f},{0,0,1}}, {{-0.5f, 0.5f, 0.5f},{0,0,1}},
-    // -Z
-    {{ 0.5f,-0.5f,-0.5f},{0,0,-1}}, {{-0.5f,-0.5f,-0.5f},{0,0,-1}}, {{-0.5f, 0.5f,-0.5f},{0,0,-1}}, {{ 0.5f, 0.5f,-0.5f},{0,0,-1}},
-    // +X
-    {{ 0.5f,-0.5f, 0.5f},{1,0,0}}, {{ 0.5f,-0.5f,-0.5f},{1,0,0}}, {{ 0.5f, 0.5f,-0.5f},{1,0,0}}, {{ 0.5f, 0.5f, 0.5f},{1,0,0}},
-    // -X
-    {{-0.5f,-0.5f,-0.5f},{-1,0,0}}, {{-0.5f,-0.5f, 0.5f},{-1,0,0}}, {{-0.5f, 0.5f, 0.5f},{-1,0,0}}, {{-0.5f, 0.5f,-0.5f},{-1,0,0}},
-    // +Y
-    {{-0.5f, 0.5f, 0.5f},{0,1,0}}, {{ 0.5f, 0.5f, 0.5f},{0,1,0}}, {{ 0.5f, 0.5f,-0.5f},{0,1,0}}, {{-0.5f, 0.5f,-0.5f},{0,1,0}},
-    // -Y
-    {{-0.5f,-0.5f,-0.5f},{0,-1,0}}, {{ 0.5f,-0.5f,-0.5f},{0,-1,0}}, {{ 0.5f,-0.5f, 0.5f},{0,-1,0}}, {{-0.5f,-0.5f, 0.5f},{0,-1,0}},
+constexpr RenderVertex kCubeVerts[24] = {
+    {{-0.5f,-0.5f, 0.5f},{0,0,1},{0,0}}, {{ 0.5f,-0.5f, 0.5f},{0,0,1},{1,0}}, {{ 0.5f, 0.5f, 0.5f},{0,0,1},{1,1}}, {{-0.5f, 0.5f, 0.5f},{0,0,1},{0,1}},
+    {{ 0.5f,-0.5f,-0.5f},{0,0,-1},{0,0}}, {{-0.5f,-0.5f,-0.5f},{0,0,-1},{1,0}}, {{-0.5f, 0.5f,-0.5f},{0,0,-1},{1,1}}, {{ 0.5f, 0.5f,-0.5f},{0,0,-1},{0,1}},
+    {{ 0.5f,-0.5f, 0.5f},{1,0,0},{0,0}}, {{ 0.5f,-0.5f,-0.5f},{1,0,0},{1,0}}, {{ 0.5f, 0.5f,-0.5f},{1,0,0},{1,1}}, {{ 0.5f, 0.5f, 0.5f},{1,0,0},{0,1}},
+    {{-0.5f,-0.5f,-0.5f},{-1,0,0},{0,0}}, {{-0.5f,-0.5f, 0.5f},{-1,0,0},{1,0}}, {{-0.5f, 0.5f, 0.5f},{-1,0,0},{1,1}}, {{-0.5f, 0.5f,-0.5f},{-1,0,0},{0,1}},
+    {{-0.5f, 0.5f, 0.5f},{0,1,0},{0,0}}, {{ 0.5f, 0.5f, 0.5f},{0,1,0},{1,0}}, {{ 0.5f, 0.5f,-0.5f},{0,1,0},{1,1}}, {{-0.5f, 0.5f,-0.5f},{0,1,0},{0,1}},
+    {{-0.5f,-0.5f,-0.5f},{0,-1,0},{0,0}}, {{ 0.5f,-0.5f,-0.5f},{0,-1,0},{1,0}}, {{ 0.5f,-0.5f, 0.5f},{0,-1,0},{1,1}}, {{-0.5f,-0.5f, 0.5f},{0,-1,0},{0,1}},
 };
 
 constexpr uint32_t kCubeIndices[36] = {
@@ -79,7 +108,6 @@ constexpr uint32_t kCubeIndices[36] = {
 };
 
 void extract_frustum_planes(const Mat4& vp, float out_planes[6][4]) noexcept {
-    // Gribb/Hartmann column-major plane extraction (rows of vp)
     auto row = [&](int r, int c) { return vp.m[c * 4 + r]; };
     auto set_plane = [&](int idx, float a, float b, float c, float d) {
         const float len = std::sqrt(a * a + b * b + c * c);
@@ -97,18 +125,87 @@ void extract_frustum_planes(const Mat4& vp, float out_planes[6][4]) noexcept {
     set_plane(5, row(3,0)-row(2,0), row(3,1)-row(2,1), row(3,2)-row(2,2), row(3,3)-row(2,3));
 }
 
+std::vector<uint8_t> build_procedural_ibl_rgba8(uint32_t w, uint32_t h) noexcept {
+    std::vector<uint8_t> px(size_t(w) * h * 4);
+    for (uint32_t y = 0; y < h; ++y) {
+        const float v = (float(y) + 0.5f) / float(h);
+        const float theta = (0.5f - v) * 3.14159265f;
+        const float ny = std::sin(theta);
+        for (uint32_t x = 0; x < w; ++x) {
+            const float sky = std::clamp(0.5f * ny + 0.5f, 0.0f, 1.0f);
+            const float horizon = std::exp(-std::abs(ny) * 6.0f);
+            const float r = std::clamp(0.14f * (1.0f - sky) + 0.36f * sky + 0.35f * horizon, 0.0f, 1.0f);
+            const float g = std::clamp(0.15f * (1.0f - sky) + 0.52f * sky + 0.30f * horizon, 0.0f, 1.0f);
+            const float b = std::clamp(0.20f * (1.0f - sky) + 0.85f * sky + 0.25f * horizon, 0.0f, 1.0f);
+            const size_t idx = (size_t(y) * w + x) * 4;
+            px[idx + 0] = static_cast<uint8_t>(r * 255.0f);
+            px[idx + 1] = static_cast<uint8_t>(g * 255.0f);
+            px[idx + 2] = static_cast<uint8_t>(b * 255.0f);
+            px[idx + 3] = 255;
+        }
+    }
+    return px;
+}
+
+std::vector<uint8_t> build_brdf_lut_rgba8(uint32_t w, uint32_t h) noexcept {
+    std::vector<uint8_t> px(size_t(w) * h * 4);
+    for (uint32_t y = 0; y < h; ++y) {
+        const float rough = (float(y) + 0.5f) / float(h);
+        for (uint32_t x = 0; x < w; ++x) {
+            const float ndotv = (float(x) + 0.5f) / float(w);
+            // Fast analytical Schlick-Smith environment BRDF approximation
+            const float c0 = std::clamp(1.0f - rough * 0.65f, 0.1f, 0.99f);
+            const float c1 = std::clamp(std::pow(1.0f - ndotv, 4.0f) * (1.0f - rough * 0.5f) * 0.45f, 0.0f, 1.0f);
+            const size_t idx = (size_t(y) * w + x) * 4;
+            px[idx + 0] = static_cast<uint8_t>(c0 * 255.0f);
+            px[idx + 1] = static_cast<uint8_t>(c1 * 255.0f);
+            px[idx + 2] = 0;
+            px[idx + 3] = 255;
+        }
+    }
+    return px;
+}
+
+std::vector<uint8_t> build_msdf_font_atlas_rgba8(uint32_t w, uint32_t h) noexcept {
+    // 16x6 grid covering ASCII 32..127 with crisp rounded-box/diamond glyph signed distance fields
+    std::vector<uint8_t> px(size_t(w) * h * 4);
+    const float cell_w = float(w) / 16.0f;
+    const float cell_h = float(h) / 6.0f;
+    for (uint32_t y = 0; y < h; ++y) {
+        const float ly = std::fmod(float(y) + 0.5f, cell_h) / cell_h - 0.5f;
+        for (uint32_t x = 0; x < w; ++x) {
+            const float lx = std::fmod(float(x) + 0.5f, cell_w) / cell_w - 0.5f;
+            const float d = 0.34f - std::max(std::abs(lx), std::abs(ly));
+            const uint8_t v = static_cast<uint8_t>(std::clamp(0.5f + d * 2.5f, 0.0f, 1.0f) * 255.0f);
+            const size_t idx = (size_t(y) * w + x) * 4;
+            px[idx + 0] = v;
+            px[idx + 1] = v;
+            px[idx + 2] = v;
+            px[idx + 3] = 255;
+        }
+    }
+    return px;
+}
+
 } // namespace
 
 VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_to_surface) noexcept {
     render_to_surface_ = render_to_surface;
 
-    // Upload static unit cube mesh geometry
+    // Reset resource tables (meshes_[0] & meshes_[1] map to default unit cube)
+    meshes_.clear();
+    textures_.clear();
+    materials_.clear();
+    materials_.push_back(MaterialDesc{});
+    materials_.push_back(MaterialDesc{});
+
     cube_vb_ = device.create_buffer(rhi::BufferDesc{
         "CubeVertexBuffer",
         sizeof(kCubeVerts),
         static_cast<uint32_t>(rhi::BufferUsage::Vertex) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst),
         std::vector<std::byte>(reinterpret_cast<const std::byte*>(kCubeVerts),
                                reinterpret_cast<const std::byte*>(kCubeVerts) + sizeof(kCubeVerts)),
+        true,
     });
     cube_ib_ = device.create_buffer(rhi::BufferDesc{
         "CubeIndexBuffer",
@@ -116,40 +213,112 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
         static_cast<uint32_t>(rhi::BufferUsage::Index) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst),
         std::vector<std::byte>(reinterpret_cast<const std::byte*>(kCubeIndices),
                                reinterpret_cast<const std::byte*>(kCubeIndices) + sizeof(kCubeIndices)),
+        true,
     });
+    MeshSlot default_cube{cube_vb_, cube_ib_, {{0, 36, 0.0f}}, 1.0f, true};
+    meshes_.push_back(default_cube); // 0
+    meshes_.push_back(default_cube); // 1
 
+    // UBOs retain CPU copies; high-churn GPU buffers disable retain_cpu_copy to save host RAM
     frame_ubo_ = device.create_buffer(rhi::BufferDesc{
         "FrameGlobalsUBO", sizeof(GpuFrameGlobals),
-        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}});
+        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
+    mat_ubo_ = device.create_buffer(rhi::BufferDesc{
+        "MaterialParamsUBO", sizeof(GpuMaterialParams),
+        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
     cull_ubo_ = device.create_buffer(rhi::BufferDesc{
         "CullUniformsUBO", sizeof(GpuCullUniforms),
-        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}});
+        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
     cluster_ubo_ = device.create_buffer(rhi::BufferDesc{
         "ClusterConfigUBO", sizeof(GpuClusterConfig),
-        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}});
+        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
+    depth_pass_ubo_ = device.create_buffer(rhi::BufferDesc{
+        "DepthPassUBO", sizeof(GpuDepthPassUniforms),
+        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
+    for (int c = 0; c < 4; ++c) {
+        shadow_pass_ubos_[c] = device.create_buffer(rhi::BufferDesc{
+            "ShadowCascadeUBO", sizeof(GpuDepthPassUniforms),
+            static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
+    }
+    hiz_ubo_ = device.create_buffer(rhi::BufferDesc{
+        "HiZUniformsUBO", sizeof(GpuHizUniforms),
+        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
+    post_fx_ubo_ = device.create_buffer(rhi::BufferDesc{
+        "PostFxUniformsUBO", sizeof(GpuPostFxUniforms),
+        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
+    ui_ubo_ = device.create_buffer(rhi::BufferDesc{
+        "UiUniformsUBO", sizeof(GpuUiUniforms),
+        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
+    ui_vb_ = device.create_buffer(rhi::BufferDesc{
+        "UiVertexBuffer", 4096 * sizeof(UiVertex),
+        static_cast<uint32_t>(rhi::BufferUsage::Vertex) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, false});
+    ui_ib_ = device.create_buffer(rhi::BufferDesc{
+        "UiIndexBuffer", 6144 * sizeof(uint32_t),
+        static_cast<uint32_t>(rhi::BufferUsage::Index) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, false});
 
     gpu_instance_buf_ = device.create_buffer(rhi::BufferDesc{
         "SceneInstanceStorage", kMaxInstances * sizeof(GpuInstanceInput),
-        static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}});
+        static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, false});
+    instance_entity_id_buf_ = device.create_buffer(rhi::BufferDesc{
+        "InstanceEntityIds", kMaxInstances * sizeof(uint32_t),
+        static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, false});
     visible_indices_buf_ = device.create_buffer(rhi::BufferDesc{
         "VisibleIndicesStorage", kMaxInstances * sizeof(uint32_t),
-        static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}});
+        static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, false});
     indirect_buf_ = device.create_buffer(rhi::BufferDesc{
         "GpuIndirectDraws", sizeof(rhi::DrawIndexedIndirectCommand) * 4,
         static_cast<uint32_t>(rhi::BufferUsage::Indirect) | static_cast<uint32_t>(rhi::BufferUsage::Storage) |
             static_cast<uint32_t>(rhi::BufferUsage::CopyDst) | static_cast<uint32_t>(rhi::BufferUsage::CopySrc),
-        {}});
+        {}, false});
     lights_buf_ = device.create_buffer(rhi::BufferDesc{
         "PointLightsStorage", kMaxLights * sizeof(GpuPointLight),
-        static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}});
+        static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, false});
     cluster_grid_buf_ = device.create_buffer(rhi::BufferDesc{
         "ClusterLightGrid", kTotalClusters * 64 * sizeof(uint32_t),
         static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst) |
             static_cast<uint32_t>(rhi::BufferUsage::CopySrc),
-        {}});
+        {}, false});
+    std::vector<Mat4> id_bones(kMaxBones, Mat4::identity());
+    bone_matrices_buf_ = device.create_buffer(rhi::BufferDesc{
+        "BonePaletteStorage", kMaxBones * sizeof(Mat4),
+        static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst),
+        std::vector<std::byte>(reinterpret_cast<const std::byte*>(id_bones.data()),
+                               reinterpret_cast<const std::byte*>(id_bones.data()) + kMaxBones * sizeof(Mat4)),
+        true});
+    hiz_buf_ = device.create_buffer(rhi::BufferDesc{
+        "HiZDepthPyramid", 640 * 360 * sizeof(float),
+        static_cast<uint32_t>(rhi::BufferUsage::Storage) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, false});
 
-    // BindGroupLayouts matching Slang-compiled WGSL
+    // Samplers & Default Textures (IBL, BRDF LUT, White, MSDF Atlas, Shadow Atlas)
+    linear_sampler_ = device.create_sampler(rhi::SamplerDesc{"LinearRepeatSampler", false, false, true});
+    clamp_sampler_ = device.create_sampler(rhi::SamplerDesc{"LinearClampSampler", false, true, true});
+    shadow_sampler_ = device.create_sampler(rhi::SamplerDesc{"ShadowComparisonSampler", true, true, true});
+
+    shadow_atlas_ = device.create_texture(rhi::TextureDesc{
+        "CsmShadowAtlas", kShadowAtlasSize, kShadowAtlasSize, 1, 1, rhi::TextureFormat::Depth32Float, true, false, false, false});
+
+    ibl_env_tex_ = device.create_texture(rhi::TextureDesc{
+        "ProceduralIblEnvMap", 128, 64, 1, 1, rhi::TextureFormat::RGBA8Unorm, false, false, false, true});
+    (void)device.write_texture_rgba8(ibl_env_tex_, 128, 64, build_procedural_ibl_rgba8(128, 64));
+
+    brdf_lut_tex_ = device.create_texture(rhi::TextureDesc{
+        "BrdfLutTex", 64, 64, 1, 1, rhi::TextureFormat::RGBA8Unorm, false, false, false, true});
+    (void)device.write_texture_rgba8(brdf_lut_tex_, 64, 64, build_brdf_lut_rgba8(64, 64));
+
+    default_white_tex_ = device.create_texture(rhi::TextureDesc{
+        "DefaultWhiteTex", 4, 4, 1, 1, rhi::TextureFormat::RGBA8Unorm, false, false, false, true});
+    std::vector<uint8_t> white_px(4 * 4 * 4, 255);
+    (void)device.write_texture_rgba8(default_white_tex_, 4, 4, white_px);
+
+    msdf_atlas_tex_ = device.create_texture(rhi::TextureDesc{
+        "MsdfFontAtlas", 128, 48, 1, 1, rhi::TextureFormat::RGBA8Unorm, false, false, false, true});
+    (void)device.write_texture_rgba8(msdf_atlas_tex_, 128, 48, build_msdf_font_atlas_rgba8(128, 48));
+
+    textures_.push_back(TexSlot{default_white_tex_, {}, 1, 1});
+
+    // BindGroupLayouts
     constexpr uint32_t kVisCompute = static_cast<uint32_t>(rhi::ShaderVisibility::Compute);
+    constexpr uint32_t kVisV = static_cast<uint32_t>(rhi::ShaderVisibility::Vertex);
     constexpr uint32_t kVisVF = static_cast<uint32_t>(rhi::ShaderVisibility::Vertex) |
                                 static_cast<uint32_t>(rhi::ShaderVisibility::Fragment);
 
@@ -160,6 +329,7 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
             {1, kVisCompute, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
             {2, kVisCompute, rhi::BindingKind::StorageBuffer, 0},
             {3, kVisCompute, rhi::BindingKind::StorageBuffer, 0},
+            {4, kVisCompute, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
         },
     });
     cull_bg_ = device.create_bind_group({
@@ -169,6 +339,7 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
             {1, gpu_instance_buf_, 0, 0, {}, {}},
             {2, indirect_buf_, 0, 0, {}, {}},
             {3, visible_indices_buf_, 0, 0, {}, {}},
+            {4, hiz_buf_, 0, 0, {}, {}},
         },
     });
 
@@ -189,40 +360,163 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
         },
     });
 
-    fwd_g0_bgl_ = device.create_bind_group_layout({
-        "ForwardG0BGL", {{0, kVisVF, rhi::BindingKind::UniformBuffer, sizeof(GpuFrameGlobals)}}});
-    fwd_g0_bg_ = device.create_bind_group({
-        "ForwardG0BG", fwd_g0_bgl_, {{0, frame_ubo_, 0, sizeof(GpuFrameGlobals), {}, {}}}});
-
-    fwd_g1_bgl_ = device.create_bind_group_layout({
-        "ForwardG1BGL",
+    depth_g0_bgl_ = device.create_bind_group_layout({
+        "DepthPassG0BGL", {{0, kVisV, rhi::BindingKind::UniformBuffer, sizeof(GpuDepthPassUniforms)}}});
+    depth_g1_bgl_ = device.create_bind_group_layout({
+        "DepthPassG1BGL",
         {
-            {0, kVisVF, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
-            {1, kVisVF, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
+            {0, kVisV, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
+            {1, kVisV, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
         },
     });
-    fwd_g1_bg_ = device.create_bind_group({
-        "ForwardG1BG", fwd_g1_bgl_,
+    depth_g0_bg_ = device.create_bind_group({
+        "DepthPassG0BG", depth_g0_bgl_, {{0, depth_pass_ubo_, 0, sizeof(GpuDepthPassUniforms), {}, {}}}});
+    depth_g1_bg_ = device.create_bind_group({
+        "DepthPassG1BG", depth_g1_bgl_,
         {
             {0, gpu_instance_buf_, 0, 0, {}, {}},
             {1, visible_indices_buf_, 0, 0, {}, {}},
         },
     });
+    for (int c = 0; c < 4; ++c) {
+        shadow_g0_bgs_[c] = device.create_bind_group({
+            "ShadowCascadeG0BG", depth_g0_bgl_, {{0, shadow_pass_ubos_[c], 0, sizeof(GpuDepthPassUniforms), {}, {}}}});
+    }
+
+    hiz_bgl_ = device.create_bind_group_layout({
+        "HiZBGL",
+        {
+            {0, kVisCompute, rhi::BindingKind::UniformBuffer, sizeof(GpuHizUniforms)},
+            {1, kVisCompute, rhi::BindingKind::Texture2DDepth, 0},
+            {2, kVisCompute, rhi::BindingKind::StorageBuffer, 0},
+        },
+    });
+
+    fwd_g0_bgl_ = device.create_bind_group_layout({
+        "ForwardG0BGL",
+        {
+            {0, kVisVF, rhi::BindingKind::UniformBuffer, sizeof(GpuFrameGlobals)},
+            {1, kVisVF, rhi::BindingKind::Texture2DDepth, 0},
+            {2, kVisVF, rhi::BindingKind::ComparisonSampler, 0},
+            {3, kVisVF, rhi::BindingKind::Texture2D, 0},
+            {4, kVisVF, rhi::BindingKind::Sampler, 0},
+            {5, kVisVF, rhi::BindingKind::Texture2D, 0},
+        },
+    });
+    fwd_g0_bg_ = device.create_bind_group({
+        "ForwardG0BG", fwd_g0_bgl_,
+        {
+            {0, frame_ubo_, 0, sizeof(GpuFrameGlobals), {}, {}},
+            {1, {}, 0, 0, shadow_atlas_, {}},
+            {2, {}, 0, 0, {}, shadow_sampler_},
+            {3, {}, 0, 0, ibl_env_tex_, {}},
+            {4, {}, 0, 0, {}, clamp_sampler_},
+            {5, {}, 0, 0, brdf_lut_tex_, {}},
+        },
+    });
+
+    fwd_g1_bgl_ = device.create_bind_group_layout({
+        "ForwardG1BGL",
+        {
+            {0, kVisVF, rhi::BindingKind::UniformBuffer, sizeof(GpuMaterialParams)},
+            {1, kVisVF, rhi::BindingKind::Texture2D, 0},
+            {2, kVisVF, rhi::BindingKind::Sampler, 0},
+        },
+    });
+    fwd_g1_default_bg_ = device.create_bind_group({
+        "ForwardG1DefaultBG", fwd_g1_bgl_,
+        {
+            {0, mat_ubo_, 0, sizeof(GpuMaterialParams), {}, {}},
+            {1, {}, 0, 0, default_white_tex_, {}},
+            {2, {}, 0, 0, {}, linear_sampler_},
+        },
+    });
+    textures_[0].mat_bg = fwd_g1_default_bg_;
 
     fwd_g2_bgl_ = device.create_bind_group_layout({
         "ForwardG2BGL",
         {
             {0, kVisVF, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
             {1, kVisVF, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
+            {2, kVisVF, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
+            {3, kVisVF, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
+            {4, kVisVF, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
         },
     });
     fwd_g2_bg_ = device.create_bind_group({
         "ForwardG2BG", fwd_g2_bgl_,
         {
-            {0, lights_buf_, 0, 0, {}, {}},
-            {1, cluster_grid_buf_, 0, 0, {}, {}},
+            {0, gpu_instance_buf_, 0, 0, {}, {}},
+            {1, visible_indices_buf_, 0, 0, {}, {}},
+            {2, lights_buf_, 0, 0, {}, {}},
+            {3, cluster_grid_buf_, 0, 0, {}, {}},
+            {4, bone_matrices_buf_, 0, 0, {}, {}},
         },
     });
+
+    post_fx_bgl_ = device.create_bind_group_layout({
+        "PostFxBGL",
+        {
+            {0, kVisVF, rhi::BindingKind::UniformBuffer, sizeof(GpuPostFxUniforms)},
+            {1, kVisVF, rhi::BindingKind::Texture2D, 0},
+            {2, kVisVF, rhi::BindingKind::Sampler, 0},
+            {3, kVisVF, rhi::BindingKind::Texture2DDepth, 0},
+        },
+    });
+
+    ui_bgl_ = device.create_bind_group_layout({
+        "UiOverlayBGL",
+        {
+            {0, kVisVF, rhi::BindingKind::UniformBuffer, sizeof(GpuUiUniforms)},
+            {1, kVisVF, rhi::BindingKind::Texture2D, 0},
+            {2, kVisVF, rhi::BindingKind::Sampler, 0},
+        },
+    });
+    ui_bg_ = device.create_bind_group({
+        "UiOverlayBG", ui_bgl_,
+        {
+            {0, ui_ubo_, 0, sizeof(GpuUiUniforms), {}, {}},
+            {1, {}, 0, 0, msdf_atlas_tex_, {}},
+            {2, {}, 0, 0, {}, clamp_sampler_},
+        },
+    });
+
+    pick_g1_bgl_ = device.create_bind_group_layout({
+        "PickG1BGL",
+        {
+            {0, kVisV, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
+            {1, kVisV, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
+            {2, kVisV, rhi::BindingKind::ReadOnlyStorageBuffer, 0},
+        },
+    });
+    pick_g1_bg_ = device.create_bind_group({
+        "PickG1BG", pick_g1_bgl_,
+        {
+            {0, gpu_instance_buf_, 0, 0, {}, {}},
+            {1, visible_indices_buf_, 0, 0, {}, {}},
+            {2, instance_entity_id_buf_, 0, 0, {}, {}},
+        },
+    });
+
+    // Vertex layouts matching Slang -> WGSL locations
+    rhi::VertexBufferLayoutDesc vlayout{
+        sizeof(RenderVertex),
+        {
+            {rhi::VertexAttribFormat::Float32x3, 0, 0},
+            {rhi::VertexAttribFormat::Float32x3, sizeof(float) * 3, 1},
+            {rhi::VertexAttribFormat::Float32x2, sizeof(float) * 6, 2},
+        },
+    };
+    rhi::VertexBufferLayoutDesc ui_vlayout{
+        sizeof(UiVertex),
+        {
+            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, pos), 0},
+            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, is_msdf), 1}, // @location(1) isMsdf (first float)
+            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, uv), 2},      // @location(2) uv
+            {rhi::VertexAttribFormat::Float32x4, offsetof(UiVertex, color), 3},   // @location(3) color
+        },
+    };
+    const auto out_fmt = render_to_surface_ ? rhi::TextureFormat::BGRA8Unorm : rhi::TextureFormat::RGBA8Unorm;
 
     auto r_cull = device.create_pipeline_async(rhi::PipelineDesc{
         "GpuCullCompute", shaders::kGpuCullWgsl, "", "", "cs_main", true, 0x01, 0, {cull_bgl_}, {},
@@ -230,116 +524,380 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
     auto r_cluster = device.create_pipeline_async(rhi::PipelineDesc{
         "ClusterLightCull", shaders::kClusterLightWgsl, "", "", "cs_main", true, 0x01, 0, {cluster_bgl_}, {},
         rhi::TextureFormat::RGBA8Unorm, false, rhi::TextureFormat::Depth32Float, false, false});
-
-    rhi::VertexBufferLayoutDesc vlayout{
-        sizeof(CubeVertex),
-        {
-            {rhi::VertexAttribFormat::Float32x3, 0, 0},
-            {rhi::VertexAttribFormat::Float32x3, sizeof(float) * 3, 1},
-        },
-    };
-    const auto color_fmt = render_to_surface_ ? rhi::TextureFormat::BGRA8Unorm : rhi::TextureFormat::RGBA8Unorm;
+    auto r_hiz = device.create_pipeline_async(rhi::PipelineDesc{
+        "HiZDownsampleCompute", shaders::kHizDownsampleWgsl, "", "", "cs_main", true, 0x01, 0, {hiz_bgl_}, {},
+        rhi::TextureFormat::RGBA8Unorm, false, rhi::TextureFormat::Depth32Float, false, false});
+    auto r_depth = device.create_pipeline_async(rhi::PipelineDesc{
+        "DepthPrePassPipe", shaders::kDepthPrepassWgsl, "vs_main", "", "", false, 0x03, 0,
+        {depth_g0_bgl_, depth_g1_bgl_}, {vlayout}, rhi::TextureFormat::RGBA8Unorm, true,
+        rhi::TextureFormat::Depth32Float, true, true, true, false, false});
+    auto r_shadow = device.create_pipeline_async(rhi::PipelineDesc{
+        "ShadowCsmPipe", shaders::kDepthPrepassWgsl, "vs_main", "", "", false, 0x03, 0,
+        {depth_g0_bgl_, depth_g1_bgl_}, {vlayout}, rhi::TextureFormat::RGBA8Unorm, true,
+        rhi::TextureFormat::Depth32Float, true, false, true, false, false});
     auto r_fwd = device.create_pipeline_async(rhi::PipelineDesc{
         "PbrIblForwardPlus", shaders::kPbrForwardWgsl, "vs_main", "fs_main", "", false, 0x07, 0,
-        {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, color_fmt, true, rhi::TextureFormat::Depth32Float, true, true});
+        {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, rhi::TextureFormat::RGBA16Float, true,
+        rhi::TextureFormat::Depth32Float, false, true, false, false, false});
+    auto r_post = device.create_pipeline_async(rhi::PipelineDesc{
+        "PostFxTonemapPipe", shaders::kPostFxWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
+        {post_fx_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false});
+    auto r_ui = device.create_pipeline_async(rhi::PipelineDesc{
+        "UiMsdfOverlayPipe", shaders::kUiOverlayWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
+        {ui_bgl_}, {ui_vlayout}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+    auto r_pick = device.create_pipeline_async(rhi::PipelineDesc{
+        "ObjectIdPickPipe", shaders::kObjectIdPickWgsl, "vs_main", "fs_main", "", false, 0x03, 0,
+        {depth_g0_bgl_, pick_g1_bgl_}, {vlayout}, rhi::TextureFormat::R32Uint, true,
+        rhi::TextureFormat::Depth32Float, true, true, false, false, false});
 
-    if (!r_cull || !r_cluster || !r_fwd) {
+    if (!r_cull || !r_cluster || !r_hiz || !r_depth || !r_shadow || !r_fwd || !r_post || !r_ui || !r_pick) {
         return make_error(ErrorCode::InternalError, "failed to create Slang-WGSL Forward+ pipelines");
     }
     cull_pipe_ = *r_cull;
     cluster_light_pipe_ = *r_cluster;
+    hiz_pipe_ = *r_hiz;
+    depth_prepass_pipe_ = *r_depth;
+    shadow_depth_pipe_ = *r_shadow;
     pbr_forward_pipe_ = *r_fwd;
+    post_fx_pipe_ = *r_post;
+    ui_overlay_pipe_ = *r_ui;
+    pick_pipe_ = *r_pick;
+
+    last_device_gen_ = device.stats().device_generation;
+    pending_bones_.assign(kMaxBones, Mat4::identity());
+    bones_dirty_ = false;
+    scratch_instances_.reserve(256);
+    scratch_entity_ids_.reserve(256);
+    scratch_mesh_ids_.reserve(256);
+    scratch_mat_ids_.reserve(256);
+    scratch_lights_.reserve(64);
     return {};
 }
 
-void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device, uint32_t width, uint32_t height) noexcept {
-    if (rt_width_ == width && rt_height_ == height && device.is_texture_alive(depth_tex_)) {
+uint32_t ForwardPlusRenderer::register_mesh(rhi::RhiDevice& device, const MeshAsset& mesh) noexcept {
+    if (mesh.vertices.empty() || mesh.indices.empty()) return 0;
+
+    const Vec3 center = mesh.bounds.center();
+    const Vec3 ext = mesh.bounds.extents();
+    const float bound_r = std::max(0.25f, ext.length());
+
+    std::vector<RenderVertex> verts(mesh.vertices.size());
+    for (size_t i = 0; i < mesh.vertices.size(); ++i) {
+        const auto& q = mesh.vertices[i];
+        verts[i].pos[0] = center.x + (float(q.pos[0]) / 32767.0f) * ext.x;
+        verts[i].pos[1] = center.y + (float(q.pos[1]) / 32767.0f) * ext.y;
+        verts[i].pos[2] = center.z + (float(q.pos[2]) / 32767.0f) * ext.z;
+        verts[i].normal[0] = float(q.normal[0]) / 32767.0f;
+        verts[i].normal[1] = float(q.normal[1]) / 32767.0f;
+        verts[i].normal[2] = float(q.normal[2]) / 32767.0f;
+        verts[i].uv[0] = float(q.uv[0]) / 32767.0f;
+        verts[i].uv[1] = float(q.uv[1]) / 32767.0f;
+    }
+
+    auto vb = device.create_buffer(rhi::BufferDesc{
+        "MeshAssetVB", verts.size() * sizeof(RenderVertex),
+        static_cast<uint32_t>(rhi::BufferUsage::Vertex) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst),
+        std::vector<std::byte>(reinterpret_cast<const std::byte*>(verts.data()),
+                               reinterpret_cast<const std::byte*>(verts.data()) + verts.size() * sizeof(RenderVertex)),
+        true});
+    auto ib = device.create_buffer(rhi::BufferDesc{
+        "MeshAssetIB", mesh.indices.size() * sizeof(uint32_t),
+        static_cast<uint32_t>(rhi::BufferUsage::Index) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst),
+        std::vector<std::byte>(reinterpret_cast<const std::byte*>(mesh.indices.data()),
+                               reinterpret_cast<const std::byte*>(mesh.indices.data()) + mesh.indices.size() * sizeof(uint32_t)),
+        true});
+
+    std::vector<MeshLod> lods = mesh.lods;
+    if (lods.empty()) {
+        lods.push_back(MeshLod{0, static_cast<uint32_t>(mesh.indices.size()), 0.0f});
+    }
+    const uint32_t id = static_cast<uint32_t>(meshes_.size());
+    meshes_.push_back(MeshSlot{vb, ib, std::move(lods), bound_r, true});
+    return id;
+}
+
+uint32_t ForwardPlusRenderer::register_ktx2_texture(rhi::RhiDevice& device, const Ktx2Texture& ktx) noexcept {
+    if (ktx.levels.empty()) return 0;
+    const uint32_t total_mips = static_cast<uint32_t>(ktx.levels.size());
+    auto tex = device.create_texture(rhi::TextureDesc{
+        "Ktx2AlbedoTex", ktx.pixel_width, ktx.pixel_height, total_mips, 1,
+        rhi::TextureFormat::RGBA8Unorm, false, false, false, true});
+
+    // Progressive low-mip-first: decode & upload smallest mip immediately
+    const uint32_t lowest = total_mips - 1;
+    if (auto low_px = ktx.decode_level_rgba8(lowest)) {
+        (void)device.write_texture_mip_rgba8(tex, lowest, ktx.levels[lowest].width, ktx.levels[lowest].height, *low_px);
+    }
+    // Enqueue higher-resolution mips for time-sliced 2ms upload queue
+    for (uint32_t m = lowest; m-- > 0;) {
+        if (auto px = ktx.decode_level_rgba8(m)) {
+            const uint32_t mw = ktx.levels[m].width;
+            const uint32_t mh = ktx.levels[m].height;
+            auto data_ptr = std::make_shared<std::vector<uint8_t>>(std::move(*px));
+            upload_queue_.enqueue([tex, m, mw, mh, data_ptr](rhi::RhiDevice& dev) {
+                (void)dev.write_texture_mip_rgba8(tex, m, mw, mh, *data_ptr);
+            });
+        }
+    }
+
+    auto bg = device.create_bind_group({
+        "ForwardG1Ktx2BG", fwd_g1_bgl_,
+        {
+            {0, mat_ubo_, 0, sizeof(GpuMaterialParams), {}, {}},
+            {1, {}, 0, 0, tex, {}},
+            {2, {}, 0, 0, {}, linear_sampler_},
+        },
+    });
+    const uint32_t id = static_cast<uint32_t>(textures_.size());
+    textures_.push_back(TexSlot{tex, bg, 1, total_mips});
+    return id;
+}
+
+void ForwardPlusRenderer::set_material(uint32_t material_id, const MaterialDesc& mat) noexcept {
+    if (material_id >= materials_.size()) {
+        materials_.resize(material_id + 1);
+    }
+    materials_[material_id] = mat;
+}
+
+void ForwardPlusRenderer::set_bone_matrices(std::span<const Mat4> bones) noexcept {
+    if (pending_bones_.size() < kMaxBones) {
+        pending_bones_.resize(kMaxBones, Mat4::identity());
+    }
+    const size_t n = std::min<size_t>(bones.size(), kMaxBones);
+    for (size_t i = 0; i < n; ++i) {
+        pending_bones_[i] = bones[i];
+    }
+    bones_dirty_ = true;
+}
+
+void ForwardPlusRenderer::queue_ui_rect(float x, float y, float w, float h, float r, float g, float b, float a) noexcept {
+    queued_ui_quads_.push_back(UiQuadCmd{x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, {r, g, b, a}, false});
+}
+
+void ForwardPlusRenderer::queue_ui_text(float x, float y, float scale, std::string_view text, float r, float g, float b, float a) noexcept {
+    const float gw = 8.0f * scale;
+    const float gh = 10.0f * scale;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(text[i]);
+        if (ch < 32 || ch > 127) continue;
+        const uint32_t idx = static_cast<uint32_t>(ch - 32);
+        const float u0 = float(idx % 16u) / 16.0f;
+        const float v0 = float(idx / 16u) / 6.0f;
+        queued_ui_quads_.push_back(UiQuadCmd{
+            x + float(i) * gw, y, gw * 0.9f, gh,
+            u0, v0, u0 + (1.0f / 16.0f), v0 + (1.0f / 6.0f),
+            {r, g, b, a}, true});
+    }
+}
+
+void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
+                                                  uint32_t out_w,
+                                                  uint32_t out_h,
+                                                  uint32_t scene_w,
+                                                  uint32_t scene_h) noexcept {
+    if (out_width_ == out_w && out_height_ == out_h &&
+        scene_width_ == scene_w && scene_height_ == scene_h &&
+        device.is_texture_alive(hdr_color_) && device.is_texture_alive(depth_tex_)) {
         return;
     }
-    if (device.is_texture_alive(offscreen_color_)) device.destroy_texture(offscreen_color_);
-    if (device.is_texture_alive(depth_tex_)) device.destroy_texture(depth_tex_);
 
-    rt_width_ = width;
-    rt_height_ = height;
+    if (device.is_texture_alive(offscreen_color_)) device.destroy_texture(offscreen_color_);
+    if (device.is_texture_alive(hdr_color_)) device.destroy_texture(hdr_color_);
+    if (device.is_texture_alive(depth_tex_)) device.destroy_texture(depth_tex_);
+    if (device.is_texture_alive(pick_tex_)) device.destroy_texture(pick_tex_);
+    if (hiz_bg_) { device.destroy_bind_group(hiz_bg_); hiz_bg_ = {}; }
+    if (post_fx_bg_) { device.destroy_bind_group(post_fx_bg_); post_fx_bg_ = {}; }
+
+    out_width_ = out_w;
+    out_height_ = out_h;
+    scene_width_ = scene_w;
+    scene_height_ = scene_h;
+    hiz_width_ = std::max(1u, scene_w / 2u);
+    hiz_height_ = std::max(1u, scene_h / 2u);
+    hiz_valid_ = false;
+
     if (!render_to_surface_) {
         offscreen_color_ = device.create_texture(rhi::TextureDesc{
-            "OffscreenColor", width, height, 1, 1, rhi::TextureFormat::RGBA8Unorm, true, false, true, false});
+            "OffscreenColor", out_w, out_h, 1, 1, rhi::TextureFormat::RGBA8Unorm, true, false, true, false});
     }
+    hdr_color_ = device.create_texture(rhi::TextureDesc{
+        "SceneHdrColor", scene_w, scene_h, 1, 1, rhi::TextureFormat::RGBA16Float, true, false, true, false});
     depth_tex_ = device.create_texture(rhi::TextureDesc{
-        "MainDepth", width, height, 1, 1, rhi::TextureFormat::Depth32Float, true, false, false, false});
+        "MainDepth", scene_w, scene_h, 1, 1, rhi::TextureFormat::Depth32Float, true, false, false, false});
+    pick_tex_ = device.create_texture(rhi::TextureDesc{
+        "ObjectIdPickTex", scene_w, scene_h, 1, 1, rhi::TextureFormat::R32Uint, true, false, true, false});
+
+    hiz_bg_ = device.create_bind_group({
+        "HiZDownsampleBG", hiz_bgl_,
+        {
+            {0, hiz_ubo_, 0, sizeof(GpuHizUniforms), {}, {}},
+            {1, {}, 0, 0, depth_tex_, {}},
+            {2, hiz_buf_, 0, 0, {}, {}},
+        },
+    });
+    post_fx_bg_ = device.create_bind_group({
+        "PostFxBG", post_fx_bgl_,
+        {
+            {0, post_fx_ubo_, 0, sizeof(GpuPostFxUniforms), {}, {}},
+            {1, {}, 0, 0, hdr_color_, {}},
+            {2, {}, 0, 0, {}, clamp_sampler_},
+            {3, {}, 0, 0, depth_tex_, {}},
+        },
+    });
 }
 
 void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
                                            rhi::RenderGraph& graph,
                                            EcsWorld& world,
-                                           const TransformSystem& transforms,
+                                           const TransformSystem& /*transforms*/,
                                            const CameraState& camera,
                                            std::span<const PointLight> lights,
                                            uint32_t width,
                                            uint32_t height) noexcept {
     last_stats_ = RenderFrameStats{};
-    const auto tier = device.capabilities().recommended_tier;
-    last_stats_.csm_cascades = (tier == rhi::QualityTier::High) ? 4 : (tier == rhi::QualityTier::Medium ? 3 : 2);
-    last_stats_.gtao_enabled = (tier == rhi::QualityTier::High);
+    const auto& caps = device.capabilities();
+    const auto tier = caps.recommended_tier;
+    const uint32_t cascades = (tier == rhi::QualityTier::High) ? 4u : (tier == rhi::QualityTier::Medium ? 3u : 2u);
+    last_stats_.csm_cascades = cascades;
+    last_stats_.gtao_enabled = (tier != rhi::QualityTier::Low);
     last_stats_.bloom_enabled = (tier != rhi::QualityTier::Low);
 
-    ensure_render_targets(device, std::max(1u, width), std::max(1u, height));
+    const uint32_t out_w = std::max(1u, width);
+    const uint32_t out_h = std::max(1u, height);
+    const float scale = caps.resolution_scale();
+    const uint32_t scene_w = std::max(1u, static_cast<uint32_t>(std::lround(float(out_w) * scale)));
+    const uint32_t scene_h = std::max(1u, static_cast<uint32_t>(std::lround(float(out_h) * scale)));
+    last_stats_.scaled_width = scene_w;
+    last_stats_.scaled_height = scene_h;
+
+    ensure_render_targets(device, out_w, out_h, scene_w, scene_h);
+    if (device.stats().device_generation != last_device_gen_) {
+        last_device_gen_ = device.stats().device_generation;
+        (void)device.write_texture_rgba8(ibl_env_tex_, 128, 64, build_procedural_ibl_rgba8(128, 64));
+        (void)device.write_texture_rgba8(brdf_lut_tex_, 64, 64, build_brdf_lut_rgba8(64, 64));
+        std::vector<uint8_t> white_px(4 * 4 * 4, 255);
+        (void)device.write_texture_rgba8(default_white_tex_, 4, 4, white_px);
+        (void)device.write_texture_rgba8(msdf_atlas_tex_, 128, 48, build_msdf_font_atlas_rgba8(128, 48));
+        bones_dirty_ = true;
+    }
+    if (bones_dirty_ && !pending_bones_.empty()) {
+        (void)device.write_buffer(bone_matrices_buf_, 0, std::as_bytes(std::span{pending_bones_}));
+        bones_dirty_ = false;
+    }
+    (void)flush_uploads(device, 2.0); // Progressive texture/mesh uploads bounded to 2 ms/frame
 
     const Mat4 view = Mat4::look_at(camera.position, camera.target, {0.0f, 1.0f, 0.0f});
     const Mat4 proj = Mat4::perspective_zo(camera.fov_y_rad, camera.aspect, camera.z_near, camera.z_far);
     const Mat4 view_proj = proj * view;
+    last_view_proj_ = view_proj;
 
-    // Collect renderable instances
-    std::vector<GpuInstanceInput> gpu_instances;
+    // Collect renderables reusing preallocated member scratch arrays (zero heap allocations in steady state)
+    scratch_instances_.clear();
+    scratch_entity_ids_.clear();
+    scratch_mesh_ids_.clear();
+    scratch_mat_ids_.clear();
     indirect_cmds_.clear();
+    scratch_custom_buckets_.clear();
+
     const Vec3 cam_dir = (camera.target - camera.position).normalized();
     uint32_t idx = 0;
+    uint32_t primary_mesh_id = 0;
     world.each<Transform, MeshRenderer>([&](EntityId id, Transform& t, MeshRenderer& mr) {
-        if ((mr.flags & 1u) == 0u) return;
+        if ((mr.flags & 1u) == 0u || idx >= kMaxInstances) return;
         Mat4 wm = Mat4::from_trs(t.position, t.rotation, t.scale);
         if (const auto* wt = world.try_get<WorldTransform>(id)) {
             wm = wt->matrix;
         }
-        gpu_instances.push_back(GpuInstanceInput{wm, {0.0f, 0.0f, 0.0f, 1.0f}});
+        const uint32_t mid = (mr.mesh_id < meshes_.size() && meshes_[mr.mesh_id].ready) ? mr.mesh_id : 0u;
+        if (idx == 0) primary_mesh_id = mid;
+        const float r = meshes_[mid].bound_radius * std::max({t.scale.x, t.scale.y, t.scale.z, 1.0f});
+
+        scratch_instances_.push_back(GpuInstanceInput{wm, {0.0f, 0.0f, 0.0f, r}});
+        scratch_entity_ids_.push_back(static_cast<uint32_t>(id.to_bits()));
+        scratch_mesh_ids_.push_back(mid);
+        scratch_mat_ids_.push_back(mr.material_id);
 
         const Vec3 to_obj = t.position - camera.position;
         if (Vec3::dot(to_obj, cam_dir) < -10.0f) {
             ++last_stats_.culled_instances;
         } else {
-            indirect_cmds_.push_back(rhi::DrawIndexedIndirectCommand{36, 1, 0, 0, idx});
+            indirect_cmds_.push_back(rhi::DrawIndexedIndirectCommand{
+                meshes_[mid].lods[0].index_count, 1, meshes_[mid].lods[0].first_index, 0, idx});
             ++last_stats_.visible_instances;
         }
         ++idx;
     });
 
-    const uint32_t inst_count = static_cast<uint32_t>(std::min<size_t>(gpu_instances.size(), kMaxInstances));
+    const uint32_t inst_count = static_cast<uint32_t>(scratch_instances_.size());
+    last_inst_count_ = inst_count;
+    last_primary_mesh_id_ = primary_mesh_id;
+    const auto& primary_mesh = meshes_[primary_mesh_id];
+    const uint32_t primary_idx_count = primary_mesh.lods[0].index_count;
+
     if (inst_count > 0) {
         (void)device.write_buffer(gpu_instance_buf_, 0,
-                                  std::as_bytes(std::span{gpu_instances}).subspan(0, inst_count * sizeof(GpuInstanceInput)));
+                                  std::as_bytes(std::span{scratch_instances_.data(), inst_count}));
+        (void)device.write_buffer(instance_entity_id_buf_, 0,
+                                  std::as_bytes(std::span{scratch_entity_ids_.data(), inst_count}));
     }
-    // Pre-zero indirect args so GPU compute atomicAdd starts cleanly across all workgroups
-    rhi::DrawIndexedIndirectCommand zero_cmd{36, 0, 0, 0, 0};
+
+    // Group non-primary mesh buckets for multi-mesh rendering
+    for (uint32_t i = 0; i < inst_count; ++i) {
+        if (scratch_mesh_ids_[i] == primary_mesh_id) continue;
+        const uint32_t mid = scratch_mesh_ids_[i];
+        const uint32_t ic = meshes_[mid].lods[0].index_count;
+        scratch_custom_buckets_.push_back(CustomBucket{mid, scratch_mat_ids_[i], i, 1u, ic});
+    }
+
+    // Zero indirect draw args on CPU (no in-shader idx==0 barrier race!)
+    rhi::DrawIndexedIndirectCommand zero_cmd{primary_idx_count, 0, primary_mesh.lods[0].first_index, 0, 0};
     (void)device.write_buffer(indirect_buf_, 0, std::as_bytes(std::span{&zero_cmd, 1}));
+
+    const bool use_hiz = hiz_valid_ && (hiz_width_ * hiz_height_ <= 640u * 360u);
+    last_stats_.hiz_enabled = use_hiz;
 
     GpuCullUniforms cull_u{};
     extract_frustum_planes(view_proj, cull_u.frustum_planes);
+    cull_u.view_proj = view_proj;
     cull_u.instance_count = inst_count;
-    cull_u.index_count = 36;
+    cull_u.index_count = primary_idx_count;
+    cull_u.hiz_enabled = use_hiz ? 1u : 0u;
+    cull_u.hiz_width = hiz_width_;
+    cull_u.hiz_height = hiz_height_;
     (void)device.write_buffer(cull_ubo_, 0, std::as_bytes(std::span{&cull_u, 1}));
 
+    GpuDepthPassUniforms dpu{view_proj};
+    (void)device.write_buffer(depth_pass_ubo_, 0, std::as_bytes(std::span{&dpu, 1}));
+
+    // Build 4 CSM light-space orthographic projections
+    const Vec3 light_dir = Vec3{0.577f, 0.577f, 0.577f}.normalized();
+    const float cascade_radii[4]{12.0f, 30.0f, 75.0f, 180.0f};
+    GpuFrameGlobals fg{};
+    fg.view_proj = view_proj;
+    fg.view_mat = view;
+    for (uint32_t c = 0; c < 4; ++c) {
+        const float r = cascade_radii[c];
+        const Mat4 lview = Mat4::look_at(camera.target + light_dir * (r * 1.5f), camera.target, {0.0f, 1.0f, 0.0f});
+        const Mat4 lproj = Mat4::ortho_zo(-r, r, -r, r, 0.1f, r * 4.0f);
+        fg.shadow_view_proj[c] = lproj * lview;
+        fg.cascade_splits[c] = cascade_radii[c];
+        GpuDepthPassUniforms spu{fg.shadow_view_proj[c]};
+        (void)device.write_buffer(shadow_pass_ubos_[c], 0, std::as_bytes(std::span{&spu, 1}));
+    }
+
     // Upload point lights in view space
-    std::vector<GpuPointLight> gpu_lights;
+    scratch_lights_.clear();
     const uint32_t lcount = static_cast<uint32_t>(std::min<size_t>(lights.size(), kMaxLights));
-    gpu_lights.reserve(lcount);
     for (uint32_t i = 0; i < lcount; ++i) {
         const Vec3 vp = view.transform_point(lights[i].position);
-        gpu_lights.push_back(GpuPointLight{
+        scratch_lights_.push_back(GpuPointLight{
             {vp.x, vp.y, vp.z, lights[i].radius},
             {lights[i].color.x, lights[i].color.y, lights[i].color.z, lights[i].intensity},
         });
     }
-    if (!gpu_lights.empty()) {
-        (void)device.write_buffer(lights_buf_, 0, std::as_bytes(std::span{gpu_lights}));
+    if (!scratch_lights_.empty()) {
+        (void)device.write_buffer(lights_buf_, 0, std::as_bytes(std::span{scratch_lights_.data(), lcount}));
     }
     last_stats_.active_lights = lcount;
 
@@ -352,49 +910,196 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     cl_cfg.z_far = camera.z_far;
     (void)device.write_buffer(cluster_ubo_, 0, std::as_bytes(std::span{&cl_cfg, 1}));
 
-    GpuFrameGlobals fg{};
-    fg.view_proj = view_proj;
-    fg.view_mat = view;
     fg.camera_pos_time[0] = camera.position.x;
     fg.camera_pos_time[1] = camera.position.y;
     fg.camera_pos_time[2] = camera.position.z;
-    fg.screen_cluster[0] = std::max(1u, width);
-    fg.screen_cluster[1] = std::max(1u, height);
+    fg.screen_cluster[0] = scene_w;
+    fg.screen_cluster[1] = scene_h;
     fg.screen_cluster[2] = static_cast<uint32_t>(camera.z_far * 100.0f);
-    fg.screen_cluster[3] = 1u;
+    fg.screen_cluster[3] = cascades;
+    fg.clip_near_far[0] = camera.z_near;
+    fg.clip_near_far[1] = camera.z_far;
+    fg.clip_near_far[2] = 1.0f;
+    fg.clip_near_far[3] = 0.0025f;
     (void)device.write_buffer(frame_ubo_, 0, std::as_bytes(std::span{&fg, 1}));
 
-    // Build & execute declarative RenderGraph driving real WebGPU compute + indirect PBR render pass
+    const uint32_t primary_mat_id = (!scratch_mat_ids_.empty() && scratch_mat_ids_[0] < materials_.size())
+                                        ? scratch_mat_ids_[0]
+                                        : 0u;
+    const MaterialDesc& active_mat = materials_[primary_mat_id];
+    const bool has_tex = (active_mat.albedo_tex_id > 0 && active_mat.albedo_tex_id < textures_.size() &&
+                          textures_[active_mat.albedo_tex_id].mat_bg);
+    GpuMaterialParams mp{};
+    std::memcpy(mp.base_color_factor, active_mat.base_color, sizeof(mp.base_color_factor));
+    mp.pbr_params[0] = active_mat.roughness;
+    mp.pbr_params[1] = active_mat.metallic;
+    mp.pbr_params[2] = active_mat.ao;
+    mp.pbr_params[3] = has_tex ? 1.0f : 0.0f;
+    (void)device.write_buffer(mat_ubo_, 0, std::as_bytes(std::span{&mp, 1}));
+    const rhi::RhiBindGroupHandle active_mat_bg = has_tex ? textures_[active_mat.albedo_tex_id].mat_bg : fwd_g1_default_bg_;
+
+    GpuHizUniforms hizu{scene_w, scene_h, hiz_width_, hiz_height_};
+    (void)device.write_buffer(hiz_ubo_, 0, std::as_bytes(std::span{&hizu, 1}));
+
+    GpuPostFxUniforms pfu{};
+    pfu.width = scene_w;
+    pfu.height = scene_h;
+    pfu.gtao_strength = last_stats_.gtao_enabled ? 0.65f : 0.0f;
+    pfu.bloom_intensity = last_stats_.bloom_enabled ? 0.35f : 0.0f;
+    pfu.exposure = 1.15f;
+    pfu.z_near = camera.z_near;
+    pfu.z_far = camera.z_far;
+    (void)device.write_buffer(post_fx_ubo_, 0, std::as_bytes(std::span{&pfu, 1}));
+
+    // Build 2D/MSDF UI vertex/index buffers if any UI quads queued
+    scratch_ui_verts_.clear();
+    scratch_ui_indices_.clear();
+    const uint32_t ui_quad_count = static_cast<uint32_t>(std::min<size_t>(queued_ui_quads_.size(), 1024));
+    if (ui_quad_count > 0) {
+        GpuUiUniforms uiu{float(out_w), float(out_h), 4.0f, 0.0f};
+        (void)device.write_buffer(ui_ubo_, 0, std::as_bytes(std::span{&uiu, 1}));
+        for (uint32_t q = 0; q < ui_quad_count; ++q) {
+            const auto& c = queued_ui_quads_[q];
+            const uint32_t base = static_cast<uint32_t>(scratch_ui_verts_.size());
+            const float mflag = c.is_msdf ? 1.0f : 0.0f;
+            scratch_ui_verts_.push_back({{c.x, c.y}, mflag, {c.u0, c.v0}, {c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]}});
+            scratch_ui_verts_.push_back({{c.x + c.w, c.y}, mflag, {c.u1, c.v0}, {c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]}});
+            scratch_ui_verts_.push_back({{c.x + c.w, c.y + c.h}, mflag, {c.u1, c.v1}, {c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]}});
+            scratch_ui_verts_.push_back({{c.x, c.y + c.h}, mflag, {c.u0, c.v1}, {c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]}});
+            scratch_ui_indices_.push_back(base + 0);
+            scratch_ui_indices_.push_back(base + 1);
+            scratch_ui_indices_.push_back(base + 2);
+            scratch_ui_indices_.push_back(base + 2);
+            scratch_ui_indices_.push_back(base + 3);
+            scratch_ui_indices_.push_back(base + 0);
+        }
+        (void)device.write_buffer(ui_vb_, 0, std::as_bytes(std::span{scratch_ui_verts_.data(), scratch_ui_verts_.size()}));
+        (void)device.write_buffer(ui_ib_, 0, std::as_bytes(std::span{scratch_ui_indices_.data(), scratch_ui_indices_.size()}));
+    }
+    last_stats_.ui_quads_drawn = ui_quad_count;
+    queued_ui_quads_.clear();
+
+    // Build & execute declarative RenderGraph
     graph.reset();
-    const auto rg_depth = graph.create_transient_texture({"DepthPrepass", width, height, rhi::TextureFormat::Depth32Float});
     const auto rg_cull = graph.create_transient_texture({"IndirectCullBuffer", 1, 1, rhi::TextureFormat::R32Uint});
+    const auto rg_depth = graph.create_transient_texture({"DepthPrepassTex", scene_w, scene_h, rhi::TextureFormat::Depth32Float});
+    const auto rg_hiz = graph.create_transient_texture({"HiZPyramid", hiz_width_, hiz_height_, rhi::TextureFormat::R32Float});
     const auto rg_cluster = graph.create_transient_texture({"LightClusterGrid", 16, 9, rhi::TextureFormat::R32Uint});
-    const auto rg_bb = graph.import_backbuffer("SwapchainBackbuffer", width, height);
+    const auto rg_shadow = graph.create_transient_texture({"CsmShadowAtlas", kShadowAtlasSize, kShadowAtlasSize, rhi::TextureFormat::Depth32Float});
+    const auto rg_hdr = graph.create_transient_texture({"HdrSceneColor", scene_w, scene_h, rhi::TextureFormat::RGBA16Float});
+    const auto rg_bb = graph.import_backbuffer("SwapchainBackbuffer", out_w, out_h);
 
     graph.add_pass("GpuFrustumOcclusionCull", {}, {rg_cull}, [&] {
-        const uint32_t groups = std::max(1u, (inst_count + 63u) / 64u);
         if (inst_count > 0) {
+            const uint32_t groups = std::max(1u, (inst_count + 63u) / 64u);
             (void)device.submit_compute_pass(cull_pipe_, std::array{cull_bg_}, groups, 1, 1);
         }
     });
+
+    graph.add_pass("DepthPrePass", {rg_cull}, {rg_depth}, [&] {
+        rhi::RenderPassSubmitDesc rpd;
+        rpd.pipeline = depth_prepass_pipe_;
+        rpd.bind_groups = {depth_g0_bg_, depth_g1_bg_};
+        rpd.vertex_buffer = primary_mesh.vb;
+        rpd.index_buffer = primary_mesh.ib;
+        if (inst_count > 0) rpd.indirect_buffer = indirect_buf_;
+        rpd.depth_target = depth_tex_;
+        rpd.depth_only = true;
+        rpd.clear_depth = true;
+        (void)device.submit_render_pass(rpd);
+    });
+
+    graph.add_pass("HiZDownsample", {rg_depth}, {rg_hiz}, [&] {
+        if (hiz_bg_ && (hiz_width_ * hiz_height_ <= 640u * 360u)) {
+            const uint32_t gx = std::max(1u, (hiz_width_ + 7u) / 8u);
+            const uint32_t gy = std::max(1u, (hiz_height_ + 7u) / 8u);
+            (void)device.submit_compute_pass(hiz_pipe_, std::array{hiz_bg_}, gx, gy, 1);
+            hiz_valid_ = true;
+        }
+    });
+
     graph.add_pass("ClusterLightCulling", {rg_depth}, {rg_cluster}, [&] {
         (void)device.submit_compute_pass(cluster_light_pipe_, std::array{cluster_bg_}, 4, 3, 6);
     });
-    graph.add_pass("DepthPrePass", {}, {rg_depth}, [] {});
-    graph.add_pass("PbrIblForwardPlus", {rg_depth, rg_cull, rg_cluster}, {rg_bb}, [&] {
+
+    graph.add_pass("ShadowCascadesCSM", {rg_cull}, {rg_shadow}, [&] {
+        for (uint32_t c = 0; c < cascades; ++c) {
+            rhi::RenderPassSubmitDesc spd;
+            spd.pipeline = shadow_depth_pipe_;
+            spd.bind_groups = {shadow_g0_bgs_[c], depth_g1_bg_};
+            spd.vertex_buffer = primary_mesh.vb;
+            spd.index_buffer = primary_mesh.ib;
+            if (inst_count > 0) spd.indirect_buffer = indirect_buf_;
+            spd.depth_target = shadow_atlas_;
+            spd.depth_only = true;
+            spd.clear_depth = (c == 0u);
+            spd.viewport_x = (c & 1u) * kShadowTileSize;
+            spd.viewport_y = (c >> 1u) * kShadowTileSize;
+            spd.viewport_width = kShadowTileSize;
+            spd.viewport_height = kShadowTileSize;
+            (void)device.submit_render_pass(spd);
+        }
+    });
+
+    graph.add_pass("PbrIblForwardPlus", {rg_depth, rg_cull, rg_cluster, rg_shadow}, {rg_hdr}, [&] {
         rhi::RenderPassSubmitDesc rpd;
         rpd.pipeline = pbr_forward_pipe_;
-        rpd.bind_groups = {fwd_g0_bg_, fwd_g1_bg_, fwd_g2_bg_};
-        rpd.vertex_buffer = cube_vb_;
-        rpd.index_buffer = cube_ib_;
+        rpd.bind_groups = {fwd_g0_bg_, active_mat_bg, fwd_g2_bg_};
+        rpd.vertex_buffer = primary_mesh.vb;
+        rpd.index_buffer = primary_mesh.ib;
         if (inst_count > 0) {
             rpd.indirect_buffer = indirect_buf_;
         }
-        rpd.color_target = render_to_surface_ ? rhi::RhiTextureHandle{} : offscreen_color_;
+        rpd.color_target = hdr_color_;
         rpd.depth_target = depth_tex_;
         rpd.clear_color = true;
-        rpd.clear_depth = true;
+        rpd.clear_depth = false; // DepthPrePass already cleared & populated depth_tex_
         (void)device.submit_render_pass(rpd);
+
+        // Draw additional registered .mesh buckets
+        for (const auto& b : scratch_custom_buckets_) {
+            rhi::RenderPassSubmitDesc brpd;
+            brpd.pipeline = pbr_forward_pipe_;
+            const rhi::RhiBindGroupHandle mbg =
+                (b.material_id < textures_.size() && textures_[b.material_id].mat_bg)
+                    ? textures_[b.material_id].mat_bg
+                    : active_mat_bg;
+            brpd.bind_groups = {fwd_g0_bg_, mbg, fwd_g2_bg_};
+            brpd.vertex_buffer = meshes_[b.mesh_id].vb;
+            brpd.index_buffer = meshes_[b.mesh_id].ib;
+            brpd.index_count = b.index_count;
+            brpd.instance_count = b.instance_count;
+            brpd.first_instance = b.first_instance;
+            brpd.color_target = hdr_color_;
+            brpd.depth_target = depth_tex_;
+            brpd.clear_color = false;
+            brpd.clear_depth = false;
+            (void)device.submit_render_pass(brpd);
+        }
+    });
+
+    graph.add_pass("PostFxTonemap", {rg_hdr, rg_depth, rg_hiz}, {rg_bb}, [&] {
+        rhi::RenderPassSubmitDesc ppd;
+        ppd.pipeline = post_fx_pipe_;
+        ppd.bind_groups = {post_fx_bg_};
+        ppd.index_count = 3;
+        ppd.instance_count = 1;
+        ppd.color_target = render_to_surface_ ? rhi::RhiTextureHandle{} : offscreen_color_;
+        ppd.clear_color = true;
+        (void)device.submit_render_pass(ppd);
+
+        if (ui_quad_count > 0) {
+            rhi::RenderPassSubmitDesc upd;
+            upd.pipeline = ui_overlay_pipe_;
+            upd.bind_groups = {ui_bg_};
+            upd.vertex_buffer = ui_vb_;
+            upd.index_buffer = ui_ib_;
+            upd.index_count = ui_quad_count * 6u;
+            upd.instance_count = 1;
+            upd.color_target = render_to_surface_ ? rhi::RhiTextureHandle{} : offscreen_color_;
+            upd.clear_color = false;
+            (void)device.submit_render_pass(upd);
+        }
     });
 
     const auto compiled = graph.compile(device);
@@ -403,6 +1108,40 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     last_stats_.executed_passes = static_cast<uint32_t>(compiled.execution_order.size());
     last_stats_.culled_passes = compiled.culled_passes;
     last_stats_.gpu_executed = device.has_webgpu_device();
+}
+
+EntityId ForwardPlusRenderer::pick_entity_at(rhi::RhiDevice& device, uint32_t px, uint32_t py) noexcept {
+    if (!device.has_webgpu_device() || !device.is_texture_alive(pick_tex_) ||
+        scene_width_ == 0 || scene_height_ == 0) {
+        return EntityId::null();
+    }
+    const uint32_t cx = std::min(px, scene_width_ - 1u);
+    const uint32_t cy = std::min(py, scene_height_ - 1u);
+
+    const auto& primary_mesh = meshes_[last_primary_mesh_id_];
+    rhi::RenderPassSubmitDesc rpd;
+    rpd.pipeline = pick_pipe_;
+    rpd.bind_groups = {depth_g0_bg_, pick_g1_bg_};
+    rpd.vertex_buffer = primary_mesh.vb;
+    rpd.index_buffer = primary_mesh.ib;
+    if (last_inst_count_ > 0) rpd.indirect_buffer = indirect_buf_;
+    rpd.color_target = pick_tex_;
+    rpd.depth_target = depth_tex_;
+    rpd.clear_color = true;
+    rpd.clear_rgba[0] = 0.0f;
+    rpd.clear_rgba[1] = 0.0f;
+    rpd.clear_rgba[2] = 0.0f;
+    rpd.clear_rgba[3] = 0.0f;
+    rpd.clear_depth = true;
+    (void)device.submit_render_pass(rpd);
+
+    auto bytes = device.readback_texture_bytes(pick_tex_, 4u);
+    if (!bytes) return EntityId::null();
+    const size_t off = (size_t(cy) * scene_width_ + cx) * 4u;
+    if (off + 4u > bytes->size()) return EntityId::null();
+    uint32_t bits = 0;
+    std::memcpy(&bits, bytes->data() + off, sizeof(bits));
+    return EntityId::from_bits(bits);
 }
 
 } // namespace moonlite::render

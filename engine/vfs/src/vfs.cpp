@@ -2,15 +2,15 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+#endif
 
 namespace moonlite {
 
 namespace {
-uint64_t fold_hash(const Hash256& h) noexcept {
-    uint64_t out = 0;
-    std::memcpy(&out, h.data(), sizeof(out));
-    return out;
-}
 
 bool is_safe_virtual_path(std::string_view p) noexcept {
     if (p.empty() || p.front() == '/') return false;
@@ -41,7 +41,71 @@ Result<std::vector<std::byte>> read_host_file(const std::string& full_path) noex
     std::fclose(f);
     return buf;
 }
+
 } // namespace
+
+void OpfsCacheBridge::configure_native_dir(std::string dir_path) noexcept {
+    native_dir_ = std::move(dir_path);
+    if (!native_dir_.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(native_dir_, ec);
+    }
+}
+
+void OpfsCacheBridge::put(const Hash256& key, std::span<const std::byte> data) noexcept {
+    mem_store_[key] = std::vector<std::byte>(data.begin(), data.end());
+    if (!native_dir_.empty()) {
+        const std::string fpath = native_dir_ + "/" + hash_to_hex(key) + ".opfs";
+        if (std::FILE* f = std::fopen(fpath.c_str(), "wb")) {
+            if (!data.empty()) std::fwrite(data.data(), 1, data.size(), f);
+            std::fclose(f);
+        }
+    }
+#if defined(__EMSCRIPTEN__)
+    const std::string hex = hash_to_hex(key);
+    EM_ASM({
+        const k = UTF8ToString($0);
+        if (typeof navigator !== 'undefined' && navigator.storage && navigator.storage.getDirectory) {
+            navigator.storage.getDirectory().then(async (root) => {
+                const fh = await root.getFileHandle(k + '.opfs', { create: true });
+                const wr = await fh.createWritable();
+                const view = HEAPU8.subarray($1, $1 + $2);
+                await wr.write(view);
+                await wr.close();
+            }).catch(() => {});
+        }
+    }, hex.c_str(), data.data(), static_cast<int>(data.size()));
+#endif
+}
+
+bool OpfsCacheBridge::try_get(const Hash256& key, std::vector<std::byte>& out) const noexcept {
+    if (auto it = mem_store_.find(key); it != mem_store_.end()) {
+        out = it->second;
+        return true;
+    }
+    if (!native_dir_.empty()) {
+        const std::string fpath = native_dir_ + "/" + hash_to_hex(key) + ".opfs";
+        if (auto res = read_host_file(fpath)) {
+            mem_store_[key] = *res;
+            out = std::move(*res);
+            return true;
+        }
+    }
+    return false;
+}
+
+TaskId OpfsCacheBridge::register_browser_opfs_warmup(TaskGraph& tg) noexcept {
+    return tg.add_task("VFS.OpfsWarmup", []() -> Result<TaskState> {
+#if defined(__EMSCRIPTEN__)
+        EM_ASM({
+            if (typeof navigator !== 'undefined' && navigator.storage && navigator.storage.getDirectory) {
+                navigator.storage.getDirectory().catch(() => {});
+            }
+        });
+#endif
+        return TaskState::Completed;
+    });
+}
 
 VoidResult Vfs::mount_gpak(GpakPackage pkg) noexcept {
     packages_.push_back(std::move(pkg));
@@ -88,48 +152,85 @@ bool Vfs::exists(std::string_view virtual_path) const noexcept {
     return false;
 }
 
-Result<std::vector<std::byte>> Vfs::read_file(std::string_view virtual_path) noexcept {
+void Vfs::cache_insert(const Hash256& key, std::shared_ptr<const std::vector<std::byte>> data) noexcept {
+    if (!data) return;
+    if (auto it = hash_cache_.find(key); it != hash_cache_.end()) {
+        lru_order_.erase(it->second.lru_it);
+        stats_.cache_bytes -= it->second.data->size();
+        hash_cache_.erase(it);
+    }
+    lru_order_.push_front(key);
+    stats_.cache_bytes += data->size();
+    hash_cache_.emplace(key, CacheNode{std::move(data), lru_order_.begin()});
+    evict_if_needed();
+}
+
+void Vfs::evict_if_needed() noexcept {
+    while (stats_.cache_bytes > max_cache_bytes_ && !lru_order_.empty()) {
+        const Hash256 victim = lru_order_.back();
+        lru_order_.pop_back();
+        if (auto it = hash_cache_.find(victim); it != hash_cache_.end()) {
+            stats_.cache_bytes -= it->second.data->size();
+            hash_cache_.erase(it);
+            ++stats_.cache_evictions;
+        }
+    }
+}
+
+Result<std::shared_ptr<const std::vector<std::byte>>> Vfs::read_file_shared(std::string_view virtual_path) noexcept {
     if (!is_safe_virtual_path(virtual_path)) {
         return make_error(ErrorCode::InvalidArgument, "unsafe virtual path");
     }
 
-    // 1. Hot-reload overlay takes precedence
     if (auto it = overlay_.find(std::string(virtual_path)); it != overlay_.end()) {
-        return it->second;
+        return std::make_shared<const std::vector<std::byte>>(it->second);
     }
 
-    // 2. Mounted .gpak packages (latest mounted wins) + BLAKE3 cache
     for (auto it = packages_.rbegin(); it != packages_.rend(); ++it) {
         if (const GpakChunkEntry* entry = it->find_entry(virtual_path)) {
-            const uint64_t key = fold_hash(entry->content_hash);
+            const Hash256& key = entry->content_hash;
             if (auto cit = hash_cache_.find(key); cit != hash_cache_.end()) {
                 ++stats_.cache_hits;
-                return cit->second;
+                lru_order_.splice(lru_order_.begin(), lru_order_, cit->second.lru_it);
+                return cit->second.data;
+            }
+            std::vector<std::byte> opfs_bytes;
+            if (opfs_.try_get(key, opfs_bytes)) {
+                ++stats_.opfs_hits;
+                auto sp = std::make_shared<const std::vector<std::byte>>(std::move(opfs_bytes));
+                cache_insert(key, sp);
+                return sp;
             }
             ++stats_.cache_misses;
-            auto span_res = it->read_chunk(virtual_path, true);
-            if (!span_res) return std::unexpected(span_res.error());
-            std::vector<std::byte> copy(span_res->begin(), span_res->end());
-            hash_cache_[key] = copy;
-            return copy;
+            auto dec_res = it->read_chunk_decoded(virtual_path, true);
+            if (!dec_res) return std::unexpected(dec_res.error());
+            opfs_.put(key, *dec_res);
+            auto sp = std::make_shared<const std::vector<std::byte>>(std::move(*dec_res));
+            cache_insert(key, sp);
+            return sp;
         }
     }
 
-    // 3. Host dev root fallback
     for (auto it = host_roots_.rbegin(); it != host_roots_.rend(); ++it) {
         std::string full = *it + "/" + std::string(virtual_path);
         if (auto res = read_host_file(full)) {
-            return res;
+            return std::make_shared<const std::vector<std::byte>>(std::move(*res));
         }
     }
 
     return make_error(ErrorCode::NotFound, "virtual file not found");
 }
 
-Result<std::string> Vfs::read_text(std::string_view virtual_path) noexcept {
-    auto res = read_file(virtual_path);
+Result<std::vector<std::byte>> Vfs::read_file(std::string_view virtual_path) noexcept {
+    auto res = read_file_shared(virtual_path);
     if (!res) return std::unexpected(res.error());
-    return std::string(reinterpret_cast<const char*>(res->data()), res->size());
+    return *(*res);
+}
+
+Result<std::string> Vfs::read_text(std::string_view virtual_path) noexcept {
+    auto res = read_file_shared(virtual_path);
+    if (!res) return std::unexpected(res.error());
+    return std::string(reinterpret_cast<const char*>((*res)->data()), (*res)->size());
 }
 
 Result<std::vector<std::byte>> Vfs::resolve_module(std::string_view module_name, bool* out_is_bytecode) noexcept {
@@ -137,7 +238,6 @@ Result<std::vector<std::byte>> Vfs::resolve_module(std::string_view module_name,
         return make_error(ErrorCode::InvalidArgument, "unsafe module path");
     }
 
-    // Candidate order: bytecode first (.luauc), then source (.luau), with or without scripts/ prefix
     const std::string name(module_name);
     const std::string candidates[4] = {
         "scripts/" + name + ".luauc",

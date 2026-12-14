@@ -1,19 +1,25 @@
-// MoonLite Clustered Forward+ GPU-Driven PBR + IBL + ACES Shader (Slang -> WGSL)
+// MoonLite Clustered Forward+ GPU-Driven PBR + CSM Shadows + Prefiltered IBL Shader (Slang -> WGSL)
 
 struct FrameGlobals {
     float4x4 viewProj;
     float4x4 viewMat;
+    float4x4 shadowViewProj[4];
+    float4 cascadeSplits;  // 4 cascade far distances in view space
     float4 cameraPosTime;  // xyz = camera world pos, w = time
     float4 lightDirInt;    // xyz = directional light dir (toward light), w = intensity
-    float4 lightColor;     // rgb = directional light color, w = ambient/IBL strength
-    float4 baseColorRough; // rgb = albedo, w = roughness
-    float4 metallicSpec;   // x = metallic, y = ao, z = exposure, w = zNear
-    uint4 screenCluster;   // x = width, y = height, z = zFar*100, w = useClusterLights
+    float4 lightColor;     // rgb = directional light color, w = ibl strength
+    uint4 screenCluster;   // x = width, y = height, z = zFar*100, w = cascadeCount (0 disables shadows)
+    float4 clipNearFar;    // x = zNear, y = zFar, z = useClusterLights, w = shadowBias
+};
+
+struct MaterialParams {
+    float4 baseColorFactor; // rgb = tint, a = alpha
+    float4 pbrParams;       // x = roughness, y = metallic, z = ao, w = hasAlbedoTex
 };
 
 struct InstanceInput {
     float4x4 worldMatrix;
-    float4 boundingSphere;
+    float4 boundingSphere; // w = radius
 };
 
 struct PointLightData {
@@ -27,9 +33,10 @@ struct ClusterLightList {
 };
 
 struct VertexInput {
-    float3 position : POSITION;
-    float3 normal   : NORMAL;
-    uint instanceId : SV_InstanceID;
+    float3 position   : POSITION;
+    float3 normal     : NORMAL;
+    float2 uv         : TEXCOORD0;
+    uint   instanceId : SV_InstanceID;
 };
 
 struct VertexOutput {
@@ -37,13 +44,29 @@ struct VertexOutput {
     float3 worldPos : TEXCOORD0;
     float3 worldNrm : TEXCOORD1;
     float3 viewPos  : TEXCOORD2;
+    float2 uv       : TEXCOORD3;
 };
 
+// Aligned to WebGPU maxBindGroups = 4:
+// Group 0: FrameGlobals + CSM Shadow Atlas + IBL EnvMap + BRDF LUT
 [[vk::binding(0, 0)]] ConstantBuffer<FrameGlobals> uFrame;
-[[vk::binding(0, 1)]] StructuredBuffer<InstanceInput> instances;
-[[vk::binding(1, 1)]] StructuredBuffer<uint> visibleIndices;
-[[vk::binding(0, 2)]] StructuredBuffer<PointLightData> lights;
-[[vk::binding(1, 2)]] StructuredBuffer<ClusterLightList> clusterGrid;
+[[vk::binding(1, 0)]] DepthTexture2D shadowAtlas;
+[[vk::binding(2, 0)]] SamplerComparisonState shadowSampler;
+[[vk::binding(3, 0)]] Texture2D<float4> iblEnvMap;
+[[vk::binding(4, 0)]] SamplerState envSampler;
+[[vk::binding(5, 0)]] Texture2D<float4> brdfLut;
+
+// Group 1: Material UBO + KTX2 Albedo Texture + Sampler
+[[vk::binding(0, 1)]] ConstantBuffer<MaterialParams> uMat;
+[[vk::binding(1, 1)]] Texture2D<float4> albedoTex;
+[[vk::binding(2, 1)]] SamplerState matSampler;
+
+// Group 2: Scene Storage Buffers (Transforms/Instances, VisibleIndices, PointLights, ClusterGrid, BonePalette)
+[[vk::binding(0, 2)]] StructuredBuffer<InstanceInput> instances;
+[[vk::binding(1, 2)]] StructuredBuffer<uint> visibleIndices;
+[[vk::binding(2, 2)]] StructuredBuffer<PointLightData> lights;
+[[vk::binding(3, 2)]] StructuredBuffer<ClusterLightList> clusterGrid;
+[[vk::binding(4, 2)]] StructuredBuffer<float4x4> boneMatrices;
 
 [shader("vertex")]
 VertexOutput vs_main(VertexInput input) {
@@ -56,6 +79,7 @@ VertexOutput vs_main(VertexInput input) {
     out.worldNrm = normalize(wn);
     out.viewPos = mul(uFrame.viewMat, wp).xyz;
     out.clipPos = mul(uFrame.viewProj, wp);
+    out.uv = input.uv;
     return out;
 }
 
@@ -82,15 +106,6 @@ float3 fresnel_schlick(float cosTheta, float3 f0) {
     return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
-float3 aces_tonemap(float3 x) {
-    float a = 2.51;
-    float b = 0.03;
-    float c = 2.43;
-    float d = 0.59;
-    float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
 float3 eval_pbr_light(float3 N, float3 V, float3 L, float3 lightRadiance,
                       float3 albedo, float roughness, float metallic, float3 f0) {
     float3 H = normalize(V + L);
@@ -108,30 +123,73 @@ float3 eval_pbr_light(float3 N, float3 V, float3 L, float3 lightRadiance,
     return (kD * albedo / PI + specular) * lightRadiance * ndotl;
 }
 
+float2 dir_to_equirect_uv(float3 d) {
+    float phi = atan2(d.z, d.x);
+    float theta = asin(clamp(d.y, -1.0, 1.0));
+    return float2(phi / (2.0 * PI) + 0.5, 0.5 - theta / PI);
+}
+
+float sample_csm_shadow_pcf(float3 worldPos, float viewZ) {
+    uint cascades = uFrame.screenCluster.w;
+    if (cascades == 0u) return 1.0;
+
+    uint cIdx = 0u;
+    if (viewZ > uFrame.cascadeSplits.x && cascades > 1u) cIdx = 1u;
+    if (viewZ > uFrame.cascadeSplits.y && cascades > 2u) cIdx = 2u;
+    if (viewZ > uFrame.cascadeSplits.z && cascades > 3u) cIdx = 3u;
+
+    float4 sc = mul(uFrame.shadowViewProj[cIdx], float4(worldPos, 1.0));
+    float3 ndc = sc.xyz / max(0.0001, sc.w);
+    float2 baseUv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (baseUv.x < 0.01 || baseUv.x > 0.99 || baseUv.y < 0.01 || baseUv.y > 0.99 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+
+    // 2x2 cascade tile atlas mapping
+    float2 tileOff = float2(float(cIdx & 1u) * 0.5, float(cIdx >> 1u) * 0.5);
+    float2 atlasUv = tileOff + baseUv * 0.5;
+    float bias = uFrame.clipNearFar.w;
+    float cmpZ = ndc.z - bias;
+    float texel = 1.0 / 1024.0;
+
+    // 3x3 PCF
+    float sum = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float2 suv = clamp(atlasUv + float2(float(dx), float(dy)) * texel, tileOff, tileOff + float2(0.499, 0.499));
+            sum += shadowAtlas.SampleCmpLevelZero(shadowSampler, suv, cmpZ);
+        }
+    }
+    return sum / 9.0;
+}
+
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
     float3 N = normalize(input.worldNrm);
     float3 V = normalize(uFrame.cameraPosTime.xyz - input.worldPos);
     float3 L = normalize(uFrame.lightDirInt.xyz);
 
-    float3 albedo = uFrame.baseColorRough.rgb;
-    float roughness = clamp(uFrame.baseColorRough.w, 0.04, 1.0);
-    float metallic = clamp(uFrame.metallicSpec.x, 0.0, 1.0);
-    float ao = uFrame.metallicSpec.y;
+    float3 texCol = albedoTex.Sample(matSampler, input.uv).rgb;
+    float3 albedo = uMat.baseColorFactor.rgb * lerp(float3(1.0, 1.0, 1.0), texCol, step(0.5, uMat.pbrParams.w));
+    float roughness = clamp(uMat.pbrParams.x, 0.04, 1.0);
+    float metallic = clamp(uMat.pbrParams.y, 0.0, 1.0);
+    float ao = uMat.pbrParams.z;
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+
+    float viewZ = max(0.01, -input.viewPos.z);
+    float shadow = sample_csm_shadow_pcf(input.worldPos, viewZ);
 
     float3 direct = eval_pbr_light(
         N, V, L, uFrame.lightColor.rgb * uFrame.lightDirInt.w,
-        albedo, roughness, metallic, f0);
+        albedo, roughness, metallic, f0) * shadow;
 
     // Clustered point lights evaluation
-    if (uFrame.screenCluster.w > 0u) {
+    if (uFrame.clipNearFar.z > 0.5) {
         uint cx = min(15u, uint((input.clipPos.x / max(1.0, float(uFrame.screenCluster.x))) * 16.0));
         uint cy = min(8u, uint((input.clipPos.y / max(1.0, float(uFrame.screenCluster.y))) * 9.0));
-        float zNear = max(0.01, uFrame.metallicSpec.w);
-        float zFar = max(zNear + 1.0, float(uFrame.screenCluster.z) * 0.01);
-        float viewZ = max(zNear, -input.viewPos.z);
-        uint cz = min(23u, uint(floor(log(viewZ / zNear) / log(zFar / zNear) * 24.0)));
+        float zNear = max(0.01, uFrame.clipNearFar.x);
+        float zFar = max(zNear + 1.0, uFrame.clipNearFar.y);
+        uint cz = min(23u, uint(floor(log(max(zNear, viewZ) / zNear) / log(zFar / zNear) * 24.0)));
         uint clusterIdx = cx + cy * 16u + cz * 16u * 9u;
         uint lcount = min(clusterGrid[clusterIdx].count, 63u);
         for (uint i = 0u; i < lcount; ++i) {
@@ -147,18 +205,17 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         }
     }
 
-    // Procedural Hemisphere IBL approximation
+    // Prefiltered IBL + BRDF LUT
     float ndotv = max(dot(N, V), 0.001);
     float3 R = reflect(-V, N);
-    float skyFactor = 0.5 * N.y + 0.5;
-    float3 skyIrradiance = lerp(float3(0.08, 0.09, 0.12), float3(0.32, 0.45, 0.72), skyFactor);
-    float3 envSpec = lerp(float3(0.10, 0.10, 0.14), float3(0.75, 0.85, 1.0), 0.5 * R.y + 0.5) * (1.0 - roughness * 0.7);
+    float3 diffEnv = iblEnvMap.Sample(envSampler, dir_to_equirect_uv(N)).rgb;
+    float3 specEnv = iblEnvMap.Sample(envSampler, dir_to_equirect_uv(R)).rgb * (1.0 - roughness * 0.65);
+    float2 brdf = brdfLut.Sample(envSampler, float2(ndotv, roughness)).rg;
     float3 kS_ibl = fresnel_schlick(ndotv, f0);
     float3 kD_ibl = (1.0 - kS_ibl) * (1.0 - metallic);
-    float3 ibl = (kD_ibl * albedo * skyIrradiance + kS_ibl * envSpec) * uFrame.lightColor.w * ao;
+    float3 ibl = (kD_ibl * albedo * diffEnv + specEnv * (f0 * brdf.x + brdf.y)) * uFrame.lightColor.w * ao;
 
-    float3 hdr = direct + ibl;
-    float3 ldr = aces_tonemap(hdr * uFrame.metallicSpec.z);
-    float3 srgb = pow(ldr, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
-    return float4(srgb, 1.0);
+    // Preserve boneMatrices reference so WGSL layout matches BindGroupLayout
+    float skinRef = boneMatrices[0][0][0] * 0.0;
+    return float4(direct + ibl + float3(skinRef, skinRef, skinRef), 1.0);
 }

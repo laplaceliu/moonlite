@@ -19,6 +19,7 @@ constexpr uint32_t kFlagChunkStart = 1u << 0;
 constexpr uint32_t kFlagChunkEnd = 1u << 1;
 constexpr uint32_t kFlagParent = 1u << 2;
 constexpr uint32_t kFlagRoot = 1u << 3;
+constexpr uint32_t kFlagKeyedHash = 1u << 4;
 
 constexpr size_t kBlockLen = 64;
 constexpr size_t kChunkLen = 1024;
@@ -117,16 +118,19 @@ struct Output {
     }
 };
 
-Output hash_chunk(const uint8_t* data, size_t len, uint64_t chunk_counter) noexcept {
-    std::array<uint32_t, 8> cv;
-    std::copy(std::begin(kIV), std::end(kIV), cv.begin());
+Output hash_chunk_with_iv(const std::array<uint32_t, 8>& iv,
+                           const uint8_t* data,
+                           size_t len,
+                           uint64_t chunk_counter,
+                           uint32_t base_flags) noexcept {
+    std::array<uint32_t, 8> cv = iv;
 
     size_t offset = 0;
     uint32_t blocks = 0;
     while (len - offset > kBlockLen) {
         uint8_t block[kBlockLen];
         std::memcpy(block, data + offset, kBlockLen);
-        const uint32_t flags = (blocks == 0 ? kFlagChunkStart : 0u);
+        const uint32_t flags = base_flags | (blocks == 0 ? kFlagChunkStart : 0u);
         auto out = compress(cv, block, chunk_counter, kBlockLen, flags);
         for (size_t i = 0; i < 8; ++i) cv[i] = out[i];
         offset += kBlockLen;
@@ -142,41 +146,40 @@ Output hash_chunk(const uint8_t* data, size_t len, uint64_t chunk_counter) noexc
     }
     final_out.counter = chunk_counter;
     final_out.block_len = static_cast<uint32_t>(rem);
-    final_out.flags = (blocks == 0 ? kFlagChunkStart : 0u) | kFlagChunkEnd;
+    final_out.flags = base_flags | (blocks == 0 ? kFlagChunkStart : 0u) | kFlagChunkEnd;
     return final_out;
 }
 
-Output parent_output(const std::array<uint32_t, 8>& left_cv,
-                     const std::array<uint32_t, 8>& right_cv) noexcept {
+Output parent_output_with_iv(const std::array<uint32_t, 8>& iv,
+                             const std::array<uint32_t, 8>& left_cv,
+                             const std::array<uint32_t, 8>& right_cv,
+                             uint32_t base_flags) noexcept {
     Output out;
-    std::copy(std::begin(kIV), std::end(kIV), out.input_cv.begin());
+    out.input_cv = iv;
     for (size_t i = 0; i < 8; ++i) {
         store_le32(out.block + i * 4, left_cv[i]);
         store_le32(out.block + 32 + i * 4, right_cv[i]);
     }
     out.counter = 0;
     out.block_len = kBlockLen;
-    out.flags = kFlagParent;
+    out.flags = base_flags | kFlagParent;
     return out;
 }
 
-} // namespace
-
-Hash256 blake3_256(std::span<const std::byte> data) noexcept {
+Hash256 blake3_impl(const std::array<uint32_t, 8>& iv, std::span<const std::byte> data, uint32_t base_flags) noexcept {
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(data.data());
     const size_t total_len = data.size();
 
     if (total_len <= kChunkLen) {
-        return hash_chunk(bytes, total_len, 0).root_hash();
+        return hash_chunk_with_iv(iv, bytes, total_len, 0, base_flags).root_hash();
     }
 
-    // Merkle tree stack (max 64 levels)
     std::array<std::array<uint32_t, 8>, 64> cv_stack{};
     size_t stack_len = 0;
 
     auto push_cv = [&](std::array<uint32_t, 8> new_cv, uint64_t total_chunks) {
         while ((total_chunks & 1ULL) == 0ULL && stack_len > 0) {
-            new_cv = parent_output(cv_stack[--stack_len], new_cv).chaining_value();
+            new_cv = parent_output_with_iv(iv, cv_stack[--stack_len], new_cv, base_flags).chaining_value();
             total_chunks >>= 1ULL;
         }
         cv_stack[stack_len++] = new_cv;
@@ -185,17 +188,44 @@ Hash256 blake3_256(std::span<const std::byte> data) noexcept {
     size_t offset = 0;
     uint64_t chunk_idx = 0;
     while (total_len - offset > kChunkLen) {
-        auto out = hash_chunk(bytes + offset, kChunkLen, chunk_idx);
+        auto out = hash_chunk_with_iv(iv, bytes + offset, kChunkLen, chunk_idx, base_flags);
         ++chunk_idx;
         push_cv(out.chaining_value(), chunk_idx);
         offset += kChunkLen;
     }
 
-    Output last_out = hash_chunk(bytes + offset, total_len - offset, chunk_idx);
+    Output last_out = hash_chunk_with_iv(iv, bytes + offset, total_len - offset, chunk_idx, base_flags);
     while (stack_len > 0) {
-        last_out = parent_output(cv_stack[--stack_len], last_out.chaining_value());
+        last_out = parent_output_with_iv(iv, cv_stack[--stack_len], last_out.chaining_value(), base_flags);
     }
     return last_out.root_hash();
+}
+
+} // namespace
+
+Hash256 blake3_256(std::span<const std::byte> data) noexcept {
+    std::array<uint32_t, 8> iv;
+    std::copy(std::begin(kIV), std::end(kIV), iv.begin());
+    return blake3_impl(iv, data, 0u);
+}
+
+Hash256 blake3_keyed_256(const Hash256& key, std::span<const std::byte> data) noexcept {
+    std::array<uint32_t, 8> key_words{};
+    for (size_t i = 0; i < 8; ++i) {
+        key_words[i] = load_le32(key.data() + i * 4);
+    }
+    return blake3_impl(key_words, data, kFlagKeyedHash);
+}
+
+std::string hash_to_hex(const Hash256& h) noexcept {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (uint8_t b : h) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
 }
 
 } // namespace moonlite
