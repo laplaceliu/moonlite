@@ -1,5 +1,6 @@
 include(FetchContent)
 
+# ---------------- 1. Luau 0.750 ----------------
 set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
 set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
@@ -11,17 +12,136 @@ FetchContent_Declare(
     GIT_TAG 0.750
     GIT_SHALLOW TRUE
 )
-
 FetchContent_MakeAvailable(luau)
 
-# Enforce LUA_USE_LONGJMP=1 and -fno-exceptions -fno-rtti on Luau.VM
-# per ecs_luau_binding.md §1.3.
 target_compile_definitions(Luau.VM PUBLIC LUA_USE_LONGJMP=1)
 if(NOT MSVC)
     target_compile_options(Luau.VM PRIVATE -fno-exceptions -fno-rtti)
     target_compile_options(Luau.Common PRIVATE -fno-exceptions -fno-rtti)
     target_compile_options(Luau.Bytecode PRIVATE -fno-exceptions -fno-rtti)
     if(EMSCRIPTEN)
-        target_compile_options(Luau.VM PRIVATE -sSUPPORT_LONGJMP=wasm)
+        target_compile_options(Luau.VM PRIVATE -sSUPPORT_LONGJMP=wasm -Oz -msimd128)
+        target_compile_options(Luau.Common PRIVATE -Oz)
+        target_compile_options(Luau.Bytecode PRIVATE -Oz)
+        target_compile_options(Luau.Compiler PRIVATE -fwasm-exceptions)
+    endif()
+endif()
+
+# ---------------- 2. JoltPhysics v5.3.0 ----------------
+if(MOONLITE_ENABLE_JOLT)
+    set(CPP_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
+    set(CPP_RTTI_ENABLED OFF CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
+    set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+    set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
+    set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+    set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+    set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+    set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+    set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+    set(ENABLE_OBJECT_STREAM OFF CACHE BOOL "" FORCE)
+    set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+    set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+    if(EMSCRIPTEN)
+        set(USE_WASM_SIMD ON CACHE BOOL "" FORCE)
+        set(USE_SSE4_1 OFF CACHE BOOL "" FORCE)
+        set(USE_SSE4_2 OFF CACHE BOOL "" FORCE)
+        set(USE_AVX OFF CACHE BOOL "" FORCE)
+        set(USE_AVX2 OFF CACHE BOOL "" FORCE)
+        set(USE_LZCNT OFF CACHE BOOL "" FORCE)
+        set(USE_TZCNT OFF CACHE BOOL "" FORCE)
+        set(USE_F16C OFF CACHE BOOL "" FORCE)
+        set(USE_FMADD OFF CACHE BOOL "" FORCE)
+    endif()
+
+    FetchContent_Declare(
+        JoltPhysics
+        GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+        GIT_TAG v5.3.0
+        GIT_SHALLOW TRUE
+        SOURCE_SUBDIR Build
+    )
+    FetchContent_MakeAvailable(JoltPhysics)
+    if(NOT MSVC)
+        target_compile_options(Jolt PRIVATE -fno-exceptions -fno-rtti)
+        if(EMSCRIPTEN)
+            target_compile_options(Jolt PRIVATE -msimd128 -Oz -include type_traits)
+        endif()
+    endif()
+endif()
+
+# ---------------- 3. SDL3 (Native Windowing) ----------------
+if(MOONLITE_ENABLE_SDL3 AND NOT EMSCRIPTEN)
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
+    set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+    set(SDL_DIALOG OFF CACHE BOOL "" FORCE)
+    set(SDL_GPU OFF CACHE BOOL "" FORCE)
+    set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+    set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
+    set(SDL_POWER OFF CACHE BOOL "" FORCE)
+    set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+    set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
+    set(SDL_TRAY OFF CACHE BOOL "" FORCE)
+    set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)
+
+    FetchContent_Declare(
+        SDL3
+        GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+        GIT_TAG release-3.4.8
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(SDL3)
+endif()
+
+# ---------------- 4. meshoptimizer & cgltf (Asset Pipeline) ----------------
+if(MOONLITE_BUILD_TOOLS OR MOONLITE_BUILD_TESTS OR MOONLITE_BUILD_SAMPLES)
+    set(MESHOPT_BUILD_DEMO OFF CACHE BOOL "" FORCE)
+    set(MESHOPT_BUILD_GLTFPACK OFF CACHE BOOL "" FORCE)
+    set(MESHOPT_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        meshoptimizer
+        GIT_REPOSITORY https://github.com/zeux/meshoptimizer.git
+        GIT_TAG v1.0.1
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(meshoptimizer)
+
+    FetchContent_Declare(
+        cgltf
+        GIT_REPOSITORY https://github.com/jkuhlmann/cgltf.git
+        GIT_TAG v1.15
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_GetProperties(cgltf)
+    if(NOT cgltf_POPULATED)
+        FetchContent_Populate(cgltf)
+    endif()
+    add_library(cgltf INTERFACE)
+    target_include_directories(cgltf INTERFACE "${cgltf_SOURCE_DIR}")
+endif()
+
+# ---------------- 5. WebGPU (wgpu-native / emdawnwebgpu) ----------------
+if(MOONLITE_ENABLE_WEBGPU)
+    if(EMSCRIPTEN)
+        add_library(moonlite_webgpu_backend INTERFACE)
+        target_compile_definitions(moonlite_webgpu_backend INTERFACE MOONLITE_HAS_WEBGPU=1 MOONLITE_WEBGPU_EMDAWN=1)
+        if(EXISTS "${MOONLITE_EMDAWNWEBGPU_PORT}")
+            target_compile_options(moonlite_webgpu_backend INTERFACE "--use-port=${MOONLITE_EMDAWNWEBGPU_PORT}")
+            target_link_options(moonlite_webgpu_backend INTERFACE "--use-port=${MOONLITE_EMDAWNWEBGPU_PORT}")
+        endif()
+    elseif(EXISTS "${MOONLITE_WGPU_SDK_DIR}/include/webgpu/webgpu.h")
+        add_library(moonlite_webgpu_backend INTERFACE)
+        target_include_directories(moonlite_webgpu_backend INTERFACE "${MOONLITE_WGPU_SDK_DIR}/include")
+        find_library(MOONLITE_WGPU_LIB NAMES wgpu_native PATHS "${MOONLITE_WGPU_SDK_DIR}/lib" NO_DEFAULT_PATH REQUIRED)
+        target_link_libraries(moonlite_webgpu_backend INTERFACE "${MOONLITE_WGPU_LIB}" dl pthread m)
+        target_link_options(moonlite_webgpu_backend INTERFACE "-Wl,-rpath,${MOONLITE_WGPU_SDK_DIR}/lib")
+        target_compile_definitions(moonlite_webgpu_backend INTERFACE MOONLITE_HAS_WEBGPU=1 MOONLITE_WEBGPU_WGPU_NATIVE=1)
     endif()
 endif()

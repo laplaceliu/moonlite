@@ -37,6 +37,8 @@ struct EngineConfig {
     script::LuauSandboxConfig script_config{};
     rhi::AdapterCapabilities adapter_caps{};
     bool single_threaded{false};
+    bool enable_webgpu{true};
+    bool render_to_surface{false};
 };
 
 // MoonLite Engine Runtime Facade.

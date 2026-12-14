@@ -1,13 +1,30 @@
-add_executable(moonlite_forge
-    forge/main.cpp
-)
+if(NOT EMSCRIPTEN)
+    add_library(moonlite_forge_lib STATIC
+        forge/asset_importer.cpp
+        forge/hot_reload_ws.cpp
+    )
 
-set_target_properties(moonlite_forge PROPERTIES OUTPUT_NAME forge)
+    target_include_directories(moonlite_forge_lib PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/forge
+    )
 
-target_link_libraries(moonlite_forge PRIVATE
-    moonlite_core
-    moonlite_vfs
-    moonlite_script_luau
-)
+    target_link_libraries(moonlite_forge_lib PUBLIC
+        moonlite_runtime
+        meshoptimizer
+        cgltf
+    )
 
-moonlite_configure_target(moonlite_forge)
+    moonlite_configure_target(moonlite_forge_lib)
+
+    add_executable(moonlite_forge
+        forge/main.cpp
+    )
+
+    set_target_properties(moonlite_forge PROPERTIES OUTPUT_NAME forge)
+
+    target_link_libraries(moonlite_forge PRIVATE
+        moonlite_forge_lib
+    )
+
+    moonlite_configure_target(moonlite_forge)
+endif()

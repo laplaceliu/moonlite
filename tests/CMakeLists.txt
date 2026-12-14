@@ -7,6 +7,17 @@ target_link_libraries(moonlite_tests PRIVATE
     Luau.VM
 )
 
+if(TARGET moonlite_forge_lib)
+    target_link_libraries(moonlite_tests PRIVATE moonlite_forge_lib)
+    target_compile_definitions(moonlite_tests PRIVATE MOONLITE_HAS_FORGE_LIB=1)
+else()
+    target_compile_definitions(moonlite_tests PRIVATE MOONLITE_HAS_FORGE_LIB=0)
+endif()
+
 moonlite_configure_target(moonlite_tests)
+
+if(EMSCRIPTEN AND MOONLITE_ENABLE_LUAU_COMPILER)
+    target_link_options(moonlite_tests PRIVATE -fwasm-exceptions)
+endif()
 
 add_test(NAME moonlite_unit_tests COMMAND moonlite_tests)

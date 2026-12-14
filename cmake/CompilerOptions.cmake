@@ -8,6 +8,18 @@ option(MOONLITE_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
 option(MOONLITE_ENABLE_LTO "Enable Link Time Optimization" OFF)
 option(MOONLITE_SINGLE_THREADED "Disable worker threads (debug/test mode)" OFF)
 
+option(MOONLITE_ENABLE_JOLT "Use JoltPhysics backend in moonlite_physics" ON)
+option(MOONLITE_ENABLE_WEBGPU "Use real webgpu.h backend (wgpu-native / emdawnwebgpu)" ON)
+if(EMSCRIPTEN)
+    option(MOONLITE_ENABLE_SDL3 "Use SDL3 window host on native desktop" OFF)
+else()
+    option(MOONLITE_ENABLE_SDL3 "Use SDL3 window host on native desktop" ON)
+endif()
+
+set(MOONLITE_WGPU_SDK_DIR "/home/antigravity/sdk/wgpu" CACHE PATH "Path to wgpu-native SDK")
+set(MOONLITE_EMDAWNWEBGPU_PORT "/home/antigravity/sdk/emdawnwebgpu/emdawnwebgpu_pkg/emdawnwebgpu.port.py" CACHE FILEPATH "Path to emdawnwebgpu port")
+set(MOONLITE_SLANGC "/home/antigravity/sdk/slang/bin/slangc" CACHE FILEPATH "Path to slangc compiler")
+
 function(moonlite_configure_target target)
     target_compile_features(${target} PUBLIC cxx_std_23)
 
@@ -24,12 +36,18 @@ function(moonlite_configure_target target)
             -fno-rtti
         )
         if(EMSCRIPTEN)
-            target_compile_options(${target} PRIVATE -msimd128)
+            target_compile_options(${target} PRIVATE -msimd128 -Oz -sSUPPORT_LONGJMP=wasm)
             target_link_options(${target} PRIVATE
                 -sSUPPORT_LONGJMP=wasm
+                -sSTACK_SIZE=1048576
                 -sALLOW_MEMORY_GROWTH=1
                 -sMAXIMUM_MEMORY=2147483648
+                -Oz
             )
+            if(MOONLITE_ENABLE_WEBGPU AND EXISTS "${MOONLITE_EMDAWNWEBGPU_PORT}")
+                target_compile_options(${target} PUBLIC "--use-port=${MOONLITE_EMDAWNWEBGPU_PORT}")
+                target_link_options(${target} PUBLIC "--use-port=${MOONLITE_EMDAWNWEBGPU_PORT}")
+            endif()
             if(NOT MOONLITE_SINGLE_THREADED)
                 target_compile_options(${target} PRIVATE -pthread)
                 target_link_options(${target} PRIVATE -pthread)

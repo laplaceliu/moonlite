@@ -1,10 +1,13 @@
 #pragma once
 
 #include "moonlite/core/error.hpp"
+#include "moonlite/core/task_graph.hpp"
+#include "moonlite/platform/platform_host.hpp"
 #include "moonlite/script/resource_handle.hpp"
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -33,6 +36,7 @@ struct AdapterCapabilities {
     bool supports_etc2{true};
     bool supports_indirect_first_instance{true};
     QualityTier recommended_tier{QualityTier::High};
+    std::string adapter_name{"NullAdapter"};
 
     CompressedFormat preferred_compressed_format() const noexcept {
         if (supports_bc7) return CompressedFormat::BC7;
@@ -60,6 +64,50 @@ enum class BufferUsage : uint32_t {
     CopySrc = 1u << 6,
 };
 
+enum class BindingKind : uint8_t {
+    UniformBuffer = 0,
+    StorageBuffer = 1,
+    ReadOnlyStorageBuffer = 2,
+    Sampler = 3,
+    Texture2D = 4,
+};
+
+enum class ShaderVisibility : uint32_t {
+    Vertex = 1u << 0,
+    Fragment = 1u << 1,
+    Compute = 1u << 2,
+    All = 0x7u,
+};
+
+enum class VertexAttribFormat : uint8_t {
+    Float32x2 = 0,
+    Float32x3 = 1,
+    Float32x4 = 2,
+};
+
+struct VertexAttributeDesc {
+    VertexAttribFormat format{VertexAttribFormat::Float32x3};
+    uint64_t offset{0};
+    uint32_t shader_location{0};
+};
+
+struct VertexBufferLayoutDesc {
+    uint64_t array_stride{0};
+    std::vector<VertexAttributeDesc> attributes;
+};
+
+struct BindGroupLayoutEntryDesc {
+    uint32_t binding{0};
+    uint32_t visibility{static_cast<uint32_t>(ShaderVisibility::All)};
+    BindingKind kind{BindingKind::UniformBuffer};
+    uint64_t min_binding_size{0};
+};
+
+struct BindGroupLayoutDesc {
+    std::string label;
+    std::vector<BindGroupLayoutEntryDesc> entries;
+};
+
 struct BufferDesc {
     std::string label;
     uint64_t size{0};
@@ -76,17 +124,8 @@ struct TextureDesc {
     TextureFormat format{TextureFormat::RGBA8Unorm};
     bool render_attachment{false};
     bool storage_binding{false};
-};
-
-struct PipelineDesc {
-    std::string label;
-    std::string wgsl_source;
-    std::string vs_entry{"vs_main"};
-    std::string fs_entry{"fs_main"};
-    std::string cs_entry{};
-    bool is_compute{false};
-    uint32_t bind_group_mask{0x0F}; // Groups 0..3
-    uint64_t state_hash{0};
+    bool copy_src{false};
+    bool copy_dst{false};
 };
 
 struct RhiBufferHandle {
@@ -99,9 +138,57 @@ struct RhiTextureHandle {
     explicit operator bool() const noexcept { return id != 0; }
 };
 
+struct RhiSamplerHandle {
+    uint32_t id{0};
+    explicit operator bool() const noexcept { return id != 0; }
+};
+
+struct RhiBindGroupLayoutHandle {
+    uint32_t id{0};
+    explicit operator bool() const noexcept { return id != 0; }
+};
+
+struct RhiBindGroupHandle {
+    uint32_t id{0};
+    explicit operator bool() const noexcept { return id != 0; }
+};
+
 struct RhiPipelineHandle {
     uint32_t id{0};
     explicit operator bool() const noexcept { return id != 0; }
+};
+
+struct BindGroupEntryDesc {
+    uint32_t binding{0};
+    RhiBufferHandle buffer{};
+    uint64_t offset{0};
+    uint64_t size{0}; // 0 => whole buffer
+    RhiTextureHandle texture{};
+    RhiSamplerHandle sampler{};
+};
+
+struct BindGroupDesc {
+    std::string label;
+    RhiBindGroupLayoutHandle layout{};
+    std::vector<BindGroupEntryDesc> entries;
+};
+
+struct PipelineDesc {
+    std::string label;
+    std::string wgsl_source;
+    std::string vs_entry{"vs_main"};
+    std::string fs_entry{"fs_main"};
+    std::string cs_entry{"cs_main"};
+    bool is_compute{false};
+    uint32_t bind_group_mask{0x0F}; // Groups 0..3
+    uint64_t state_hash{0};
+    std::vector<RhiBindGroupLayoutHandle> bind_group_layouts;
+    std::vector<VertexBufferLayoutDesc> vertex_layouts;
+    TextureFormat color_format{TextureFormat::RGBA8Unorm};
+    bool has_depth{false};
+    TextureFormat depth_format{TextureFormat::Depth32Float};
+    bool depth_write{true};
+    bool cull_back{false};
 };
 
 struct DrawIndexedIndirectCommand {
@@ -113,6 +200,22 @@ struct DrawIndexedIndirectCommand {
 };
 static_assert(sizeof(DrawIndexedIndirectCommand) == 20);
 
+struct RenderPassSubmitDesc {
+    RhiPipelineHandle pipeline{};
+    std::vector<RhiBindGroupHandle> bind_groups;
+    RhiBufferHandle vertex_buffer{};
+    RhiBufferHandle index_buffer{};
+    RhiBufferHandle indirect_buffer{};
+    uint64_t indirect_offset{0};
+    uint32_t index_count{0};
+    uint32_t instance_count{1};
+    RhiTextureHandle color_target{}; // empty => active WGPUSurface swapchain texture
+    RhiTextureHandle depth_target{};
+    bool clear_color{true};
+    float clear_rgba[4]{0.05f, 0.07f, 0.11f, 1.0f};
+    bool clear_depth{true};
+};
+
 struct RhiStats {
     uint32_t live_buffers{0};
     uint32_t live_textures{0};
@@ -120,26 +223,56 @@ struct RhiStats {
     uint32_t device_generation{1};
     uint32_t rebuild_count{0};
     uint64_t draw_calls_this_frame{0};
+    uint64_t compute_dispatches_this_frame{0};
+    bool webgpu_active{false};
 };
 
-// WebGPU-aligned RHI Device with CPU-side descriptor retention & transparent device.lost recovery.
+// WebGPU-aligned RHI Device backed by real webgpu.h (wgpu-native / emdawnwebgpu)
+// with CPU-side descriptor retention & transparent device.lost recovery.
 class RhiDevice : public script::ResourceHandleTarget {
 public:
     using GraphicsResetCallback = std::function<void(uint32_t new_generation)>;
 
-    explicit RhiDevice(AdapterCapabilities caps = {}) noexcept : caps_(caps) {}
+    explicit RhiDevice(AdapterCapabilities caps = {}) noexcept;
+    ~RhiDevice() noexcept override;
+
+    RhiDevice(const RhiDevice&) = delete;
+    RhiDevice& operator=(const RhiDevice&) = delete;
+
+    // Synchronous WebGPU initialization (wgpu-native headless or SDL3 surface)
+    VoidResult initialize_webgpu(const platform::NativeSurfaceDesc& surface = {}) noexcept;
+    // Non-Asyncify TaskGraph async initialization (for Emscripten rAF / Web)
+    void register_async_init(TaskGraph& tg, const platform::NativeSurfaceDesc& surface = {}) noexcept;
+    VoidResult configure_surface(uint32_t width, uint32_t height) noexcept;
+    void shutdown_webgpu() noexcept;
+    bool has_webgpu_device() const noexcept;
 
     RhiBufferHandle create_buffer(BufferDesc desc) noexcept;
     RhiTextureHandle create_texture(TextureDesc desc) noexcept;
+    RhiSamplerHandle create_sampler(std::string label = "LinearSampler") noexcept;
+    RhiBindGroupLayoutHandle create_bind_group_layout(BindGroupLayoutDesc desc) noexcept;
+    RhiBindGroupHandle create_bind_group(BindGroupDesc desc) noexcept;
     Result<RhiPipelineHandle> create_pipeline_async(PipelineDesc desc) noexcept;
 
     void destroy_buffer(RhiBufferHandle h) noexcept;
     void destroy_texture(RhiTextureHandle h) noexcept;
 
     VoidResult write_buffer(RhiBufferHandle h, uint64_t offset, std::span<const std::byte> data) noexcept;
+    VoidResult write_texture_rgba8(RhiTextureHandle h, uint32_t width, uint32_t height,
+                                   std::span<const uint8_t> rgba) noexcept;
 
-    // Simulate / handle WebGPU device.lost: rebuilds all live buffers, textures, and pipelines
-    // from retained CPU descriptors and fires onGraphicsReset.
+    VoidResult submit_compute_pass(RhiPipelineHandle compute_pipe,
+                                   std::span<const RhiBindGroupHandle> bind_groups,
+                                   uint32_t gx, uint32_t gy, uint32_t gz) noexcept;
+    VoidResult submit_render_pass(const RenderPassSubmitDesc& desc) noexcept;
+    VoidResult present_surface() noexcept;
+
+    // GPU readback (for compute verification & headless pixel assertions)
+    Result<std::vector<uint8_t>> readback_buffer(RhiBufferHandle h, uint64_t offset, uint64_t size) noexcept;
+    Result<std::vector<uint8_t>> readback_texture_rgba8(RhiTextureHandle h) noexcept;
+
+    // Simulate / handle WebGPU device.lost: rebuilds all live buffers, textures, bind groups,
+    // and pipelines from retained CPU descriptors and fires onGraphicsReset.
     VoidResult handle_device_lost() noexcept;
     void set_on_graphics_reset(GraphicsResetCallback cb) noexcept { on_reset_ = std::move(cb); }
 
@@ -150,12 +283,18 @@ public:
 
     const AdapterCapabilities& capabilities() const noexcept { return caps_; }
     const RhiStats& stats() const noexcept { return stats_; }
+    void reset_frame_counters() noexcept {
+        stats_.draw_calls_this_frame = 0;
+        stats_.compute_dispatches_this_frame = 0;
+    }
 
-    // script::ResourceHandleTarget (for texture/mesh handles exposed to Luau)
+    // script::ResourceHandleTarget
     void add_script_ref(uint32_t resource_id) noexcept override;
     void release_script_ref(uint32_t resource_id) noexcept override;
     void explicit_destroy(uint32_t resource_id) noexcept override;
     bool is_alive(uint32_t resource_id) const noexcept override;
+
+    struct WebGpuBackend;
 
 private:
     struct BufferSlot {
@@ -170,18 +309,44 @@ private:
         uint32_t device_gen{0};
         uint32_t script_refs{0};
     };
+    struct SamplerSlot {
+        std::string label;
+        bool alive{false};
+        uint32_t device_gen{0};
+    };
+    struct BindGroupLayoutSlot {
+        BindGroupLayoutDesc desc;
+        bool alive{false};
+        uint32_t device_gen{0};
+    };
+    struct BindGroupSlot {
+        BindGroupDesc desc;
+        bool alive{false};
+        uint32_t device_gen{0};
+    };
     struct PipelineSlot {
         PipelineDesc desc;
         bool ready{false};
         uint32_t device_gen{0};
     };
 
+    void create_backend_buffer(uint32_t slot_idx) noexcept;
+    void create_backend_texture(uint32_t slot_idx) noexcept;
+    void create_backend_sampler(uint32_t slot_idx) noexcept;
+    void create_backend_bgl(uint32_t slot_idx) noexcept;
+    void create_backend_bg(uint32_t slot_idx) noexcept;
+    void create_backend_pipeline(uint32_t slot_idx) noexcept;
+
     AdapterCapabilities caps_;
     std::vector<BufferSlot> buffers_{BufferSlot{}};
     std::vector<TextureSlot> textures_{TextureSlot{}};
+    std::vector<SamplerSlot> samplers_{SamplerSlot{}};
+    std::vector<BindGroupLayoutSlot> bgls_{BindGroupLayoutSlot{}};
+    std::vector<BindGroupSlot> bgs_{BindGroupSlot{}};
     std::vector<PipelineSlot> pipelines_{PipelineSlot{}};
     GraphicsResetCallback on_reset_;
     RhiStats stats_{};
+    std::unique_ptr<WebGpuBackend> gpu_;
 };
 
 } // namespace moonlite::rhi

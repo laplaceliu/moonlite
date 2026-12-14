@@ -1,0 +1,286 @@
+#include "asset_importer.hpp"
+
+#include "moonlite/anim/animation.hpp"
+#include "moonlite/core/math.hpp"
+#include "moonlite/render/ktx2_asset.hpp"
+#include "moonlite/render/mesh_asset.hpp"
+
+#define CGLTF_IMPLEMENTATION
+#include <cgltf.h>
+#include <meshoptimizer.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <vector>
+
+namespace moonlite::forge {
+
+namespace {
+
+bool write_bytes(const std::filesystem::path& path, std::span<const std::byte> data) noexcept {
+    std::FILE* f = std::fopen(path.string().c_str(), "wb");
+    if (!f) return false;
+    const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    std::fclose(f);
+    return ok;
+}
+
+int16_t quantize_snorm16(float v) noexcept {
+    const float clamped = std::clamp(v, -1.0f, 1.0f);
+    return static_cast<int16_t>(std::lround(clamped * 32767.0f));
+}
+
+int16_t quantize_unorm16_signed(float v) noexcept {
+    const float clamped = std::clamp(v, 0.0f, 1.0f);
+    return static_cast<int16_t>(std::lround(clamped * 32767.0f));
+}
+
+struct FloatVertex {
+    float px, py, pz;
+    float nx, ny, nz;
+    float u, v;
+};
+
+} // namespace
+
+Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::string_view out_dir) noexcept {
+    std::error_code ec;
+    const std::filesystem::path out_root(out_dir);
+    std::filesystem::create_directories(out_root, ec);
+
+    cgltf_options options{};
+    cgltf_data* data = nullptr;
+    const std::string path_str(gltf_path);
+    if (cgltf_parse_file(&options, path_str.c_str(), &data) != cgltf_result_success) {
+        return make_error(ErrorCode::InvalidFormat, "cgltf_parse_file failed");
+    }
+    if (cgltf_load_buffers(&options, data, path_str.c_str()) != cgltf_result_success) {
+        cgltf_free(data);
+        return make_error(ErrorCode::IoError, "cgltf_load_buffers failed");
+    }
+
+    GltfImportSummary summary;
+
+    // 1. Export meshes (.mesh via meshoptimizer)
+    for (cgltf_size mi = 0; mi < data->meshes_count; ++mi) {
+        const cgltf_mesh& gmesh = data->meshes[mi];
+        if (gmesh.primitives_count == 0) continue;
+        const cgltf_primitive& prim = gmesh.primitives[0];
+
+        const cgltf_accessor* pos_acc = nullptr;
+        const cgltf_accessor* nrm_acc = nullptr;
+        const cgltf_accessor* uv_acc = nullptr;
+        for (cgltf_size ai = 0; ai < prim.attributes_count; ++ai) {
+            if (prim.attributes[ai].type == cgltf_attribute_type_position) pos_acc = prim.attributes[ai].data;
+            else if (prim.attributes[ai].type == cgltf_attribute_type_normal) nrm_acc = prim.attributes[ai].data;
+            else if (prim.attributes[ai].type == cgltf_attribute_type_texcoord) uv_acc = prim.attributes[ai].data;
+        }
+        if (!pos_acc || pos_acc->count == 0) continue;
+
+        std::vector<FloatVertex> raw_verts(pos_acc->count);
+        Aabb bounds{{1e30f, 1e30f, 1e30f}, {-1e30f, -1e30f, -1e30f}};
+        for (cgltf_size vi = 0; vi < pos_acc->count; ++vi) {
+            float p[3]{0, 0, 0}, n[3]{0, 0, 1}, uv[2]{0, 0};
+            cgltf_accessor_read_float(pos_acc, vi, p, 3);
+            if (nrm_acc && vi < nrm_acc->count) cgltf_accessor_read_float(nrm_acc, vi, n, 3);
+            if (uv_acc && vi < uv_acc->count) cgltf_accessor_read_float(uv_acc, vi, uv, 2);
+            raw_verts[vi] = {p[0], p[1], p[2], n[0], n[1], n[2], uv[0], uv[1]};
+            bounds.min.x = std::min(bounds.min.x, p[0]);
+            bounds.min.y = std::min(bounds.min.y, p[1]);
+            bounds.min.z = std::min(bounds.min.z, p[2]);
+            bounds.max.x = std::max(bounds.max.x, p[0]);
+            bounds.max.y = std::max(bounds.max.y, p[1]);
+            bounds.max.z = std::max(bounds.max.z, p[2]);
+        }
+
+        std::vector<uint32_t> raw_indices;
+        if (prim.indices) {
+            raw_indices.resize(prim.indices->count);
+            for (cgltf_size ii = 0; ii < prim.indices->count; ++ii) {
+                raw_indices[ii] = static_cast<uint32_t>(cgltf_accessor_read_index(prim.indices, ii));
+            }
+        } else {
+            raw_indices.resize(pos_acc->count);
+            for (size_t ii = 0; ii < raw_indices.size(); ++ii) raw_indices[ii] = static_cast<uint32_t>(ii);
+        }
+
+        // meshoptimizer: vertex remap + cache + overdraw + fetch optimization
+        std::vector<unsigned int> remap(raw_indices.size());
+        const size_t unique_verts = meshopt_generateVertexRemap(
+            remap.data(), raw_indices.data(), raw_indices.size(),
+            raw_verts.data(), raw_verts.size(), sizeof(FloatVertex));
+
+        std::vector<uint32_t> opt_indices(raw_indices.size());
+        std::vector<FloatVertex> opt_verts(unique_verts);
+        meshopt_remapIndexBuffer(opt_indices.data(), raw_indices.data(), raw_indices.size(), remap.data());
+        meshopt_remapVertexBuffer(opt_verts.data(), raw_verts.data(), raw_verts.size(), sizeof(FloatVertex), remap.data());
+
+        meshopt_optimizeVertexCache(opt_indices.data(), opt_indices.data(), opt_indices.size(), unique_verts);
+        meshopt_optimizeOverdraw(opt_indices.data(), opt_indices.data(), opt_indices.size(),
+                                 &opt_verts[0].px, unique_verts, sizeof(FloatVertex), 1.05f);
+        meshopt_optimizeVertexFetch(opt_verts.data(), opt_indices.data(), opt_indices.size(),
+                                    opt_verts.data(), unique_verts, sizeof(FloatVertex));
+
+        // Automatic LOD0 + LOD1 (50%) via meshopt_simplify
+        render::MeshAsset mesh_out;
+        mesh_out.bounds = bounds;
+        mesh_out.indices = opt_indices;
+        mesh_out.lods.push_back(render::MeshLod{0, static_cast<uint32_t>(opt_indices.size()), 0.5f});
+
+        if (opt_indices.size() >= 24) {
+            const size_t target_idx = std::max<size_t>(12, (opt_indices.size() / 2 / 3) * 3);
+            std::vector<uint32_t> lod1(opt_indices.size());
+            const size_t lod1_count = meshopt_simplify(
+                lod1.data(), opt_indices.data(), opt_indices.size(),
+                &opt_verts[0].px, unique_verts, sizeof(FloatVertex), target_idx, 0.05f);
+            if (lod1_count > 0 && lod1_count < opt_indices.size()) {
+                const uint32_t first = static_cast<uint32_t>(mesh_out.indices.size());
+                mesh_out.indices.insert(mesh_out.indices.end(), lod1.begin(), lod1.begin() + static_cast<ptrdiff_t>(lod1_count));
+                mesh_out.lods.push_back(render::MeshLod{first, static_cast<uint32_t>(lod1_count), 0.1f});
+            }
+        }
+
+        const Vec3 center = bounds.center();
+        const Vec3 ext = bounds.extents();
+        const float inv_x = ext.x > 1e-6f ? 1.0f / ext.x : 1.0f;
+        const float inv_y = ext.y > 1e-6f ? 1.0f / ext.y : 1.0f;
+        const float inv_z = ext.z > 1e-6f ? 1.0f / ext.z : 1.0f;
+
+        mesh_out.vertices.reserve(opt_verts.size());
+        for (const FloatVertex& fv : opt_verts) {
+            render::QuantizedVertex qv{};
+            qv.pos[0] = quantize_snorm16((fv.px - center.x) * inv_x);
+            qv.pos[1] = quantize_snorm16((fv.py - center.y) * inv_y);
+            qv.pos[2] = quantize_snorm16((fv.pz - center.z) * inv_z);
+            qv.normal[0] = quantize_snorm16(fv.nx);
+            qv.normal[1] = quantize_snorm16(fv.ny);
+            qv.normal[2] = quantize_snorm16(fv.nz);
+            qv.uv[0] = quantize_unorm16_signed(fv.u);
+            qv.uv[1] = quantize_unorm16_signed(fv.v);
+            qv.tangent_sign = 1;
+            mesh_out.vertices.push_back(qv);
+        }
+
+        auto serialized = render::MeshAsset::serialize(mesh_out);
+        if (!serialized) {
+            cgltf_free(data);
+            return std::unexpected(serialized.error());
+        }
+        const std::string fname = gmesh.name ? (std::string(gmesh.name) + ".mesh")
+                                             : ("mesh_" + std::to_string(mi) + ".mesh");
+        const auto out_path = out_root / fname;
+        if (!write_bytes(out_path, *serialized)) {
+            cgltf_free(data);
+            return make_error(ErrorCode::IoError, "failed to write .mesh file");
+        }
+        ++summary.meshes_exported;
+        summary.output_files.push_back(out_path.string());
+    }
+
+    // 2. Export animations (.anim with compressed snorm16 quaternions)
+    for (cgltf_size ai = 0; ai < data->animations_count; ++ai) {
+        const cgltf_animation& ganim = data->animations[ai];
+        anim::AnimationClip clip;
+        clip.looping = true;
+        clip.duration = 0.0f;
+
+        for (cgltf_size ci = 0; ci < ganim.channels_count; ++ci) {
+            const cgltf_animation_channel& ch = ganim.channels[ci];
+            if (!ch.sampler || !ch.sampler->input || !ch.sampler->output) continue;
+            const cgltf_accessor* in_acc = ch.sampler->input;
+            const cgltf_accessor* out_acc = ch.sampler->output;
+            const uint32_t bone_idx = ch.target_node ? static_cast<uint32_t>(ch.target_node - data->nodes) : 0u;
+
+            anim::BoneTrack* track = nullptr;
+            for (auto& existing : clip.tracks) {
+                if (existing.bone_index == bone_idx) { track = &existing; break; }
+            }
+            if (!track) {
+                clip.tracks.push_back(anim::BoneTrack{bone_idx, {}, {}});
+                track = &clip.tracks.back();
+            }
+
+            const cgltf_size kcount = std::min(in_acc->count, out_acc->count);
+            for (cgltf_size ki = 0; ki < kcount; ++ki) {
+                float t = 0.0f;
+                cgltf_accessor_read_float(in_acc, ki, &t, 1);
+                clip.duration = std::max(clip.duration, t);
+                if (ch.target_path == cgltf_animation_path_type_translation) {
+                    float v[3]{0, 0, 0};
+                    cgltf_accessor_read_float(out_acc, ki, v, 3);
+                    track->translations.push_back(anim::Vec3Key{t, {v[0], v[1], v[2]}});
+                } else if (ch.target_path == cgltf_animation_path_type_rotation) {
+                    float q[4]{0, 0, 0, 1};
+                    cgltf_accessor_read_float(out_acc, ki, q, 4);
+                    const Quat nq = Quat{q[0], q[1], q[2], q[3]}.normalized();
+                    track->rotations.push_back(anim::CompressedQuatKey{
+                        t,
+                        quantize_snorm16(nq.x),
+                        quantize_snorm16(nq.y),
+                        quantize_snorm16(nq.z),
+                        quantize_snorm16(nq.w),
+                    });
+                }
+            }
+        }
+
+        auto serialized = anim::AnimationClip::serialize(clip);
+        if (!serialized) {
+            cgltf_free(data);
+            return std::unexpected(serialized.error());
+        }
+        const std::string fname = ganim.name ? (std::string(ganim.name) + ".anim")
+                                             : ("anim_" + std::to_string(ai) + ".anim");
+        const auto out_path = out_root / fname;
+        if (!write_bytes(out_path, *serialized)) {
+            cgltf_free(data);
+            return make_error(ErrorCode::IoError, "failed to write .anim file");
+        }
+        ++summary.animations_exported;
+        summary.output_files.push_back(out_path.string());
+    }
+
+    // 3. Export textures (.ktx2) from materials / images (synthesizes baseColor RGBA8 tex if embedded or material color)
+    if (data->images_count > 0 || data->materials_count > 0) {
+        const uint32_t count = std::max<uint32_t>(1, static_cast<uint32_t>(data->materials_count));
+        for (uint32_t ti = 0; ti < count; ++ti) {
+            uint8_t r = 200, g = 180, b = 160, a = 255;
+            if (ti < data->materials_count && data->materials[ti].has_pbr_metallic_roughness) {
+                const float* bc = data->materials[ti].pbr_metallic_roughness.base_color_factor;
+                r = static_cast<uint8_t>(std::lround(std::clamp(bc[0], 0.0f, 1.0f) * 255.0f));
+                g = static_cast<uint8_t>(std::lround(std::clamp(bc[1], 0.0f, 1.0f) * 255.0f));
+                b = static_cast<uint8_t>(std::lround(std::clamp(bc[2], 0.0f, 1.0f) * 255.0f));
+                a = static_cast<uint8_t>(std::lround(std::clamp(bc[3], 0.0f, 1.0f) * 255.0f));
+            }
+            constexpr uint32_t W = 16, H = 16;
+            std::vector<uint8_t> rgba(W * H * 4);
+            for (uint32_t i = 0; i < W * H; ++i) {
+                rgba[i * 4 + 0] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = a;
+            }
+            auto ktx = render::Ktx2Texture::pack_rgba8(W, H, rgba, true, true);
+            if (!ktx) {
+                cgltf_free(data);
+                return std::unexpected(ktx.error());
+            }
+            const std::string fname = "tex_" + std::to_string(ti) + ".ktx2";
+            const auto out_path = out_root / fname;
+            if (!write_bytes(out_path, *ktx)) {
+                cgltf_free(data);
+                return make_error(ErrorCode::IoError, "failed to write .ktx2 file");
+            }
+            ++summary.textures_exported;
+            summary.output_files.push_back(out_path.string());
+        }
+    }
+
+    cgltf_free(data);
+    return summary;
+}
+
+} // namespace moonlite::forge

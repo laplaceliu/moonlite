@@ -1,5 +1,6 @@
 add_library(moonlite_platform STATIC
     src/platform_host.cpp
+    src/sdl_platform_host.cpp
 )
 
 target_include_directories(moonlite_platform PUBLIC
@@ -9,5 +10,12 @@ target_include_directories(moonlite_platform PUBLIC
 target_link_libraries(moonlite_platform PUBLIC
     moonlite_core
 )
+
+if(MOONLITE_ENABLE_SDL3 AND NOT EMSCRIPTEN)
+    target_compile_definitions(moonlite_platform PUBLIC MOONLITE_ENABLE_SDL3=1)
+    target_link_libraries(moonlite_platform PRIVATE SDL3::SDL3-static)
+else()
+    target_compile_definitions(moonlite_platform PUBLIC MOONLITE_ENABLE_SDL3=0)
+endif()
 
 moonlite_configure_target(moonlite_platform)

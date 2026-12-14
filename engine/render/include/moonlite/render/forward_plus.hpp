@@ -7,6 +7,7 @@
 #include "moonlite/rhi/rhi_device.hpp"
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace moonlite::render {
@@ -36,12 +37,14 @@ struct RenderFrameStats {
     bool bloom_enabled{true};
     uint32_t executed_passes{0};
     uint32_t culled_passes{0};
+    bool gpu_executed{false};
 };
 
 // Clustered Forward+ + GPU-Driven Render Pipeline (engine_design.md §3.1 - §3.3)
+// Backed by Slang -> WGSL shaders and real WebGPU compute/render execution.
 class ForwardPlusRenderer {
 public:
-    VoidResult initialize(rhi::RhiDevice& device) noexcept;
+    VoidResult initialize(rhi::RhiDevice& device, bool render_to_surface = false) noexcept;
 
     void build_and_render(rhi::RhiDevice& device,
                           rhi::RenderGraph& graph,
@@ -57,14 +60,51 @@ public:
         return indirect_cmds_;
     }
 
+    rhi::RhiBufferHandle indirect_gpu_buffer() const noexcept { return indirect_buf_; }
+    rhi::RhiBufferHandle cluster_grid_gpu_buffer() const noexcept { return cluster_grid_buf_; }
+    rhi::RhiTextureHandle offscreen_color_target() const noexcept { return offscreen_color_; }
+
 private:
-    rhi::RhiBufferHandle gpu_transform_buf_{};
+    void ensure_render_targets(rhi::RhiDevice& device, uint32_t width, uint32_t height) noexcept;
+
+    static constexpr uint32_t kMaxInstances = 2048;
+    static constexpr uint32_t kMaxLights = 256;
+    static constexpr uint32_t kTotalClusters = 16 * 9 * 24; // 3456
+
+    bool render_to_surface_{false};
+    uint32_t rt_width_{0};
+    uint32_t rt_height_{0};
+
+    rhi::RhiBufferHandle cube_vb_{};
+    rhi::RhiBufferHandle cube_ib_{};
+    rhi::RhiBufferHandle frame_ubo_{};
+    rhi::RhiBufferHandle cull_ubo_{};
+    rhi::RhiBufferHandle cluster_ubo_{};
+    rhi::RhiBufferHandle gpu_instance_buf_{};
+    rhi::RhiBufferHandle visible_indices_buf_{};
     rhi::RhiBufferHandle indirect_buf_{};
-    rhi::RhiPipelineHandle depth_pipe_{};
+    rhi::RhiBufferHandle lights_buf_{};
+    rhi::RhiBufferHandle cluster_grid_buf_{};
+
+    rhi::RhiTextureHandle offscreen_color_{};
+    rhi::RhiTextureHandle depth_tex_{};
+
+    rhi::RhiBindGroupLayoutHandle cull_bgl_{};
+    rhi::RhiBindGroupLayoutHandle cluster_bgl_{};
+    rhi::RhiBindGroupLayoutHandle fwd_g0_bgl_{};
+    rhi::RhiBindGroupLayoutHandle fwd_g1_bgl_{};
+    rhi::RhiBindGroupLayoutHandle fwd_g2_bgl_{};
+
+    rhi::RhiBindGroupHandle cull_bg_{};
+    rhi::RhiBindGroupHandle cluster_bg_{};
+    rhi::RhiBindGroupHandle fwd_g0_bg_{};
+    rhi::RhiBindGroupHandle fwd_g1_bg_{};
+    rhi::RhiBindGroupHandle fwd_g2_bg_{};
+
     rhi::RhiPipelineHandle cull_pipe_{};
     rhi::RhiPipelineHandle cluster_light_pipe_{};
     rhi::RhiPipelineHandle pbr_forward_pipe_{};
-    rhi::RhiPipelineHandle post_aces_pipe_{};
+
     std::vector<rhi::DrawIndexedIndirectCommand> indirect_cmds_;
     RenderFrameStats last_stats_{};
 };

@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Compile MoonLite .slang shaders to WGSL + reflection JSON and emit a C++ header."""
+import argparse
+import os
+import subprocess
+import sys
+
+def compile_slang(slangc, src, entry, out_wgsl, out_json):
+    cmd = [slangc, src, "-target", "wgsl", "-matrix-layout-column-major"]
+    if entry:
+        cmd.extend(["-entry", entry])
+    cmd.extend(["-o", out_wgsl, "-reflection-json", out_json])
+    subprocess.run(cmd, check=True)
+    with open(out_wgsl, "r", encoding="utf-8") as f:
+        return f.read()
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--slangc", required=True)
+    p.add_argument("--shader-dir", required=True)
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--out-header", required=True)
+    args = p.parse_args()
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(args.out_header), exist_ok=True)
+
+    specs = [
+        ("kGpuCullWgsl", os.path.join(args.shader_dir, "gpu_cull.slang"), "cs_main", "gpu_cull"),
+        ("kClusterLightWgsl", os.path.join(args.shader_dir, "cluster_light.slang"), "cs_main", "cluster_light"),
+        ("kPbrForwardWgsl", os.path.join(args.shader_dir, "pbr_forward.slang"), None, "pbr_forward"),
+    ]
+
+    lines = [
+        "#pragma once",
+        "// Auto-generated from .slang sources via slangc (-target wgsl)",
+        "namespace moonlite::render::shaders {",
+        "",
+    ]
+
+    for var_name, src, entry, base in specs:
+        wgsl_path = os.path.join(args.out_dir, base + ".wgsl")
+        json_path = os.path.join(args.out_dir, base + ".reflection.json")
+        wgsl = compile_slang(args.slangc, src, entry, wgsl_path, json_path)
+        lines.append(f'inline constexpr const char* {var_name} = R"ML_WGSL({wgsl})ML_WGSL";')
+        lines.append("")
+
+    lines.append("} // namespace moonlite::render::shaders")
+    lines.append("")
+
+    with open(args.out_header, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+if __name__ == "__main__":
+    main()

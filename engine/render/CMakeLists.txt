@@ -1,10 +1,38 @@
+set(MOONLITE_GENERATED_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(MOONLITE_GENERATED_SHADER_HEADER "${MOONLITE_GENERATED_SHADER_DIR}/moonlite/render/generated_shaders.hpp")
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+add_custom_command(
+    OUTPUT "${MOONLITE_GENERATED_SHADER_HEADER}"
+    COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_SOURCE_DIR}/cmake/slang_to_header.py"
+        --slangc "${MOONLITE_SLANGC}"
+        --shader-dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+        --out-dir "${MOONLITE_GENERATED_SHADER_DIR}/wgsl"
+        --out-header "${MOONLITE_GENERATED_SHADER_HEADER}"
+    DEPENDS
+        "${CMAKE_SOURCE_DIR}/cmake/slang_to_header.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gpu_cull.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cluster_light.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/pbr_forward.slang"
+    COMMENT "Compiling MoonLite Slang shaders to WGSL"
+    VERBATIM
+)
+
+add_custom_target(moonlite_shaders DEPENDS "${MOONLITE_GENERATED_SHADER_HEADER}")
+
 add_library(moonlite_render STATIC
     src/mesh_asset.cpp
+    src/ktx2_asset.cpp
     src/forward_plus.cpp
 )
 
+add_dependencies(moonlite_render moonlite_shaders)
+
 target_include_directories(moonlite_render PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${MOONLITE_GENERATED_SHADER_DIR}
 )
 
 target_link_libraries(moonlite_render PUBLIC
@@ -12,5 +40,13 @@ target_link_libraries(moonlite_render PUBLIC
     moonlite_ecs
     moonlite_rhi_webgpu
 )
+
+find_library(MOONLITE_ZSTD_LIB NAMES zstd)
+if(MOONLITE_ZSTD_LIB AND NOT EMSCRIPTEN)
+    target_compile_definitions(moonlite_render PUBLIC MOONLITE_HAS_ZSTD=1)
+    target_link_libraries(moonlite_render PUBLIC "${MOONLITE_ZSTD_LIB}")
+else()
+    target_compile_definitions(moonlite_render PUBLIC MOONLITE_HAS_ZSTD=0)
+endif()
 
 moonlite_configure_target(moonlite_render)

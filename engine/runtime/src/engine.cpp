@@ -10,6 +10,7 @@ MoonLiteEngine::MoonLiteEngine(platform::PlatformHost& host, EngineConfig cfg) n
       loop_(cfg.loop_config),
       world_(&memory_.slab()),
       rhi_(cfg.adapter_caps),
+      physics_(&jobs_),
       luau_(std::make_unique<script::LuauVm>(world_, vfs_, cfg.script_config)) {}
 
 MoonLiteEngine::~MoonLiteEngine() noexcept {
@@ -22,7 +23,17 @@ VoidResult MoonLiteEngine::initialize() noexcept {
         host_.on_graphics_reset(gen);
     });
 
-    if (auto r = renderer_.initialize(rhi_); !r) {
+    if (config_.enable_webgpu) {
+        const auto surf = host_.native_surface();
+        if (auto r = rhi_.initialize_webgpu(surf); !r) {
+            log_message(LogLevel::Warn, "WebGPU", r.error().message);
+        } else if (config_.render_to_surface && surf.kind != platform::NativeSurfaceDesc::Kind::None) {
+            const auto vp = host_.viewport();
+            (void)rhi_.configure_surface(vp.width, vp.height);
+        }
+    }
+
+    if (auto r = renderer_.initialize(rhi_, config_.render_to_surface); !r) {
         return r;
     }
 
@@ -88,6 +99,9 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
         [&](double /*alpha*/) {
             transforms_.update(world_);
             renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, {}, width, height);
+            if (config_.render_to_surface) {
+                (void)rhi_.present_surface();
+            }
             float stereo_mix[512];
             audio_.mix_and_submit(stereo_mix);
         });

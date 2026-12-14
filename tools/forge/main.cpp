@@ -1,11 +1,15 @@
+#include "asset_importer.hpp"
+#include "hot_reload_ws.hpp"
 #include "moonlite/core/hash.hpp"
 #include "moonlite/script/luau_vm.hpp"
 #include "moonlite/vfs/gpak.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -46,8 +50,10 @@ void print_usage() {
         "Usage:\n"
         "  forge gen-types <out.d.luau>\n"
         "  forge compile <in.luau> <out.luauc>\n"
+        "  forge import-gltf <in.gltf|glb> <out_dir>\n"
         "  forge pack <input_dir> <out.gpak> [entry_module]\n"
-        "  forge inspect <file.gpak>\n");
+        "  forge inspect <file.gpak>\n"
+        "  forge watch <project_dir> [port]\n");
 }
 
 } // namespace
@@ -91,6 +97,18 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "import-gltf" && argc >= 4) {
+        auto sum = moonlite::forge::import_gltf_to_dir(argv[2], argv[3]);
+        if (!sum) {
+            std::fprintf(stderr, "glTF import failed: %.*s\n",
+                         static_cast<int>(sum.error().message.size()), sum.error().message.data());
+            return 1;
+        }
+        std::printf("Imported %s -> %s (meshes=%u anims=%u textures=%u)\n",
+                    argv[2], argv[3], sum->meshes_exported, sum->animations_exported, sum->textures_exported);
+        return 0;
+    }
+
     if (cmd == "pack" && argc >= 4) {
         const std::filesystem::path root(argv[2]);
         if (!std::filesystem::exists(root)) {
@@ -125,6 +143,8 @@ int main(int argc, char** argv) {
                 bytes = std::move(*bc);
                 vpath += "c"; // .luauc
                 prio = moonlite::ChunkPriority::Bytecode;
+            } else if (entry.path().extension() == ".ktx2" || entry.path().extension() == ".mesh") {
+                prio = moonlite::ChunkPriority::Streaming;
             }
             input.chunks.push_back(moonlite::GpakInputChunk{std::move(vpath), prio, std::move(bytes)});
         }
@@ -163,6 +183,25 @@ int main(int argc, char** argv) {
         auto v = pkg->verify_all();
         std::printf("Integrity (BLAKE3-256): %s\n", v ? "OK" : "FAILED");
         return v ? 0 : 1;
+    }
+
+    if (cmd == "watch" && argc >= 3) {
+        const uint16_t port = (argc >= 4) ? static_cast<uint16_t>(std::strtoul(argv[3], nullptr, 10)) : 9455;
+        moonlite::forge::HotReloadWsServer server;
+        if (auto r = server.start(argv[2], port); !r) {
+            std::fprintf(stderr, "Failed to start WebSocket watch server\n");
+            return 1;
+        }
+        std::printf("MoonLite Forge WebSocket Hot-Reload listening on ws://127.0.0.1:%u watching %s\n",
+                    server.bound_port(), argv[2]);
+        while (server.is_running()) {
+            const uint32_t pushed = server.poll_once_and_broadcast();
+            if (pushed > 0) {
+                std::printf("Pushed %u hot-reloaded Luau module(s)\n", pushed);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return 0;
     }
 
     print_usage();

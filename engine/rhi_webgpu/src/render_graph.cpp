@@ -131,9 +131,10 @@ RgCompileResult RenderGraph::compile(RhiDevice& device) noexcept {
             aliased_slots.push_back(PoolSlot{
                 lifetimes[r].last, resources_[r].width, resources_[r].height, resources_[r].format});
             if (transient_pool_.size() < aliased_slots.size()) {
+                const bool allow_storage = (resources_[r].format == TextureFormat::R32Uint);
                 transient_pool_.push_back(device.create_texture(TextureDesc{
                     resources_[r].name, resources_[r].width, resources_[r].height, 1, 1,
-                    resources_[r].format, true, true}));
+                    resources_[r].format, true, allow_storage, false, false}));
             }
         }
     }

@@ -5,6 +5,7 @@
 #include "moonlite/ecs/world.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -28,7 +29,7 @@ struct BodyDesc {
     MotionType motion{MotionType::Dynamic};
     Vec3 position{0.0f, 0.0f, 0.0f};
     Quat rotation{Quat::identity()};
-    Vec3 half_extents{0.5f, 0.5f, 0.5f}; // For sphere: x=radius; capsule: x=radius, y=half_height
+    Vec3 half_extents{0.5f, 0.5f, 0.5f}; // Sphere: x=radius; Capsule: x=radius, y=half_height
     float mass{1.0f};
     float restitution{0.2f};
 };
@@ -59,7 +60,9 @@ struct SweepQuery {
     float max_distance{10.0f};
 };
 
-// Virtual character controller (Jolt CharacterVirtual equivalent)
+class PhysicsWorld;
+
+// Virtual character controller backed by JPH::CharacterVirtual when bound to PhysicsWorld
 struct CharacterVirtual {
     Vec3 position{0.0f, 1.0f, 0.0f};
     Vec3 velocity{0.0f, 0.0f, 0.0f};
@@ -68,11 +71,18 @@ struct CharacterVirtual {
     bool grounded{false};
 
     void update(float dt, const Vec3& desired_velocity, float gravity = -9.81f, float floor_y = 0.0f) noexcept;
+    void update_in_world(PhysicsWorld& world, float dt, const Vec3& desired_velocity, float gravity = -9.81f) noexcept;
 };
 
-// 3D Physics World with JobSystem integration and batch query APIs (engine_design.md §4.3)
+// 3D Physics World backed by JoltPhysics + JobSystem (engine_design.md §4.3)
 class PhysicsWorld {
 public:
+    explicit PhysicsWorld(JobSystem* external_jobs = nullptr) noexcept;
+    ~PhysicsWorld() noexcept;
+
+    PhysicsWorld(const PhysicsWorld&) = delete;
+    PhysicsWorld& operator=(const PhysicsWorld&) = delete;
+
     uint32_t create_body(const BodyDesc& desc) noexcept;
     void destroy_body(uint32_t body_id) noexcept;
     void set_linear_velocity(uint32_t body_id, const Vec3& v) noexcept;
@@ -86,17 +96,15 @@ public:
     uint32_t overlap_sphere(const OverlapQuery& query, std::span<uint32_t> out_body_ids) const noexcept;
     void sweep_batch(std::span<const SweepQuery> queries, std::span<RaycastHit> out_hits) const noexcept;
 
-    void set_gravity(const Vec3& g) noexcept { gravity_ = g; }
+    void set_gravity(const Vec3& g) noexcept;
     size_t body_count() const noexcept;
+    bool using_jolt() const noexcept;
+
+    struct Impl;
+    Impl* impl() noexcept { return impl_.get(); }
 
 private:
-    struct Body {
-        BodyDesc desc;
-        Vec3 linear_vel{0.0f, 0.0f, 0.0f};
-        bool alive{false};
-    };
-    Vec3 gravity_{0.0f, -9.81f, 0.0f};
-    std::vector<Body> bodies_{Body{}};
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace moonlite::physics

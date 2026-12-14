@@ -7,7 +7,7 @@
 #include <lua.h>
 #include <lualib.h>
 
-#ifdef MOONLITE_ENABLE_LUAU_COMPILER
+#if MOONLITE_ENABLE_LUAU_COMPILER
 #include <luacode.h>
 #endif
 
@@ -573,7 +573,7 @@ VoidResult LuauVm::initialize() noexcept {
 }
 
 Result<std::vector<std::byte>> LuauVm::compile_source(std::string_view source, int opt_level) noexcept {
-#ifdef MOONLITE_ENABLE_LUAU_COMPILER
+#if MOONLITE_ENABLE_LUAU_COMPILER
     lua_CompileOptions opts{};
     opts.optimizationLevel = opt_level;
     opts.debugLevel = 1;

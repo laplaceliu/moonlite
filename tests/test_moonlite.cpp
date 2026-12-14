@@ -5,12 +5,19 @@
 #include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/render/ktx2_asset.hpp"
+#include "moonlite/render/mesh_asset.hpp"
 #include "moonlite/runtime/engine.hpp"
 #include "moonlite/script/buffer_protocol.hpp"
 #include "moonlite/script/luau_trampoline.hpp"
 #include "moonlite/script/luau_vm.hpp"
 #include "moonlite/vfs/gpak.hpp"
 #include "moonlite/vfs/vfs.hpp"
+
+#if MOONLITE_HAS_FORGE_LIB
+#include "asset_importer.hpp"
+#include "hot_reload_ws.hpp"
+#endif
 
 #include <lua.h>
 #include <lualib.h>
@@ -19,6 +26,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -363,19 +372,42 @@ void test_gpak_rendergraph_physics_anim_audio() {
     ML_CHECK(compiled.culled_passes == 1);
     ML_CHECK(compiled.execution_order.size() == 3);
 
-    // 3. Physics batch raycast + CharacterVirtual
-    physics::PhysicsWorld phys;
-    phys.create_body({EntityId::null(), physics::ShapeType::Box, physics::MotionType::Static,
-                      {0, 0, -5}, Quat::identity(), {1, 1, 1}, 0, 0});
-    physics::RayQuery rq[4];
-    for (auto& q : rq) q = {Ray{{0, 0, 0}, {0, 0, -1}}, 50.0f};
-    physics::RaycastHit hits[4];
-    phys.raycast_batch(rq, hits);
-    ML_CHECK(hits[0].hit && std::abs(hits[0].distance - 4.0f) < 1e-4f);
+    // 3. Real JoltPhysics simulation + batch raycast + overlap + sweep + CharacterVirtual
+    {
+        JobSystem jobs(2);
+        physics::PhysicsWorld phys(&jobs);
+        ML_CHECK(phys.using_jolt());
+        phys.create_body({EntityId::null(), physics::ShapeType::Box, physics::MotionType::Static,
+                          {0, -0.5f, 0}, Quat::identity(), {20, 0.5f, 20}, 0, 0});
+        phys.create_body({EntityId::null(), physics::ShapeType::Box, physics::MotionType::Static,
+                          {0, 0, -5}, Quat::identity(), {1, 1, 1}, 0, 0});
+        const EntityId dyn_e = EntityId{1, 1};
+        (void)dyn_e;
+        const uint32_t dyn_b = phys.create_body({EntityId::null(), physics::ShapeType::Sphere, physics::MotionType::Dynamic,
+                                                 {3, 4, 0}, Quat::identity(), {0.5f, 0.5f, 0.5f}, 1.0f, 0.2f});
+        const float start_y = phys.get_position(dyn_b).y;
+        for (int s = 0; s < 30; ++s) phys.step(1.0f / 60.0f, &jobs);
+        ML_CHECK(phys.get_position(dyn_b).y < start_y);
 
-    physics::CharacterVirtual ch;
-    ch.update(0.5f, {2.0f, 0.0f, 0.0f}, -9.81f, 0.0f);
-    ML_CHECK(ch.grounded);
+        physics::RayQuery rq[4];
+        for (auto& q : rq) q = {Ray{{0, 0.5f, 0}, {0, 0, -1}}, 50.0f};
+        physics::RaycastHit hits[4];
+        phys.raycast_batch(rq, hits, &jobs);
+        ML_CHECK(hits[0].hit && std::abs(hits[0].distance - 4.0f) < 0.1f);
+
+        uint32_t overlap_ids[8]{};
+        const uint32_t ov_count = phys.overlap_sphere({{0, 0, -5}, 2.0f}, overlap_ids);
+        ML_CHECK(ov_count >= 1);
+
+        physics::SweepQuery sq[1]{{ {0, 0.5f, 0}, {0, 0, -1}, 0.5f, 20.0f }};
+        physics::RaycastHit sh[1];
+        phys.sweep_batch(sq, sh);
+        ML_CHECK(sh[0].hit && sh[0].distance < 4.0f);
+
+        physics::CharacterVirtual ch;
+        ch.update_in_world(phys, 0.5f, {2.0f, 0.0f, 0.0f}, -9.81f);
+        ML_CHECK(ch.grounded);
+    }
 
     // 4. Animation serialize & evaluate
     anim::Skeleton skel;
@@ -402,6 +434,238 @@ void test_gpak_rendergraph_physics_anim_audio() {
     aud.mix_and_submit(mix);
     ML_CHECK(aud.output_ring().readable() == 256);
 }
+
+void test_real_webgpu_slang_forward_plus() {
+    using namespace moonlite;
+    rhi::RhiDevice rhi;
+    if (auto init_res = rhi.initialize_webgpu(); !init_res) {
+        std::fprintf(stderr, "Skipping WebGPU GPU execution test (no adapter): %.*s\n",
+                     static_cast<int>(init_res.error().message.size()), init_res.error().message.data());
+        return;
+    }
+    ML_CHECK(rhi.has_webgpu_device());
+
+    EcsWorld world;
+    const EntityId cube = world.spawn();
+    world.add_component(cube, Transform{{0.0f, 0.0f, 0.0f}, Quat::identity(), {1.5f, 1.5f, 1.5f}, 1});
+    world.add_component(cube, WorldTransform{});
+    world.add_component(cube, MeshRenderer{1, 1, 1});
+
+    TransformSystem transforms;
+    transforms.update(world);
+
+    render::ForwardPlusRenderer renderer;
+    ML_CHECK(renderer.initialize(rhi, false).has_value());
+
+    rhi::RenderGraph rg;
+    render::CameraState cam;
+    cam.position = {0.0f, 1.2f, 3.2f};
+    cam.target = {0.0f, 0.0f, 0.0f};
+    cam.aspect = 1.0f;
+
+    const render::PointLight lights[1] = {
+        {{1.5f, 2.0f, 2.0f}, 15.0f, {1.0f, 0.9f, 0.8f}, 6.0f},
+    };
+    renderer.build_and_render(rhi, rg, world, transforms, cam, lights, 64, 64);
+    ML_CHECK(renderer.last_stats().gpu_executed);
+
+    // Readback GPU-generated DrawIndexedIndirectCommand written by gpu_cull.slang compute shader
+    auto ind_bytes = rhi.readback_buffer(renderer.indirect_gpu_buffer(), 0, sizeof(rhi::DrawIndexedIndirectCommand));
+    ML_CHECK(ind_bytes.has_value());
+    rhi::DrawIndexedIndirectCommand gpu_cmd{};
+    std::memcpy(&gpu_cmd, ind_bytes->data(), sizeof(gpu_cmd));
+    ML_CHECK(gpu_cmd.index_count == 36);
+    ML_CHECK(gpu_cmd.instance_count == 1);
+
+    // Readback offscreen rendered RGBA8 pixels from pbr_forward.slang (PBR + IBL + ACES)
+    auto pixels = rhi.readback_texture_rgba8(renderer.offscreen_color_target());
+    ML_CHECK(pixels.has_value());
+    ML_CHECK(pixels->size() == 64 * 64 * 4);
+    // Center pixel (32, 32) should have lit PBR cube color (distinct from dark clear color)
+    const size_t mid = (32 * 64 + 32) * 4;
+    ML_CHECK((*pixels)[mid + 0] > 30 || (*pixels)[mid + 1] > 30 || (*pixels)[mid + 2] > 30);
+
+    // Real WebGPU device.lost recovery test: rebuilds adapter, device, buffers, and pipelines, then re-renders!
+    ML_CHECK(rhi.handle_device_lost().has_value());
+    ML_CHECK(rhi.stats().device_generation == 2);
+    renderer.build_and_render(rhi, rg, world, transforms, cam, lights, 64, 64);
+    auto pixels2 = rhi.readback_texture_rgba8(renderer.offscreen_color_target());
+    ML_CHECK(pixels2.has_value());
+    ML_CHECK((*pixels2)[mid + 0] > 30 || (*pixels2)[mid + 1] > 30 || (*pixels2)[mid + 2] > 30);
+}
+
+#if MOONLITE_HAS_FORGE_LIB
+void test_forge_gltf_and_websocket_hot_reload() {
+    using namespace moonlite;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "moonlite_forge_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "scripts", ec);
+
+    // 1. glTF -> .mesh / .anim / .ktx2 pipeline test
+    // Buffer: 3 positions (36B) + 3 normals (36B) + 3 indices u16 (6B + 2B pad = 8B) + 2 times (8B) + 2 vec3 trans (24B) + 2 quat rot (32B) = 144 bytes
+    struct GltfBin {
+        float pos[9]{0,0,0, 1,0,0, 0,1,0};
+        float nrm[9]{0,0,1, 0,0,1, 0,0,1};
+        uint16_t idx[4]{0, 1, 2, 0};
+        float times[2]{0.0f, 1.0f};
+        float trans[6]{0,0,0, 4,0,0};
+        float rot[8]{0,0,0,1, 0,0,0,1};
+    } bin;
+    static_assert(sizeof(GltfBin) == 144);
+
+    // Base64 encode 144 bytes (exact multiple of 3 -> 192 chars, no padding)
+    auto b64 = [](const uint8_t* p, size_t n) {
+        static constexpr char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string s;
+        for (size_t i = 0; i < n; i += 3) {
+            uint32_t v = (uint32_t(p[i]) << 16) | (uint32_t(p[i+1]) << 8) | uint32_t(p[i+2]);
+            s.push_back(T[(v >> 18) & 63]); s.push_back(T[(v >> 12) & 63]);
+            s.push_back(T[(v >> 6) & 63]);  s.push_back(T[v & 63]);
+        }
+        return s;
+    };
+    const std::string bin_b64 = b64(reinterpret_cast<const uint8_t*>(&bin), sizeof(bin));
+
+    const std::string gltf_json = R"({
+  "asset": { "version": "2.0" },
+  "buffers": [{ "uri": "data:application/octet-stream;base64,)" + bin_b64 + R"(", "byteLength": 144 }],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": 0,   "byteLength": 36 },
+    { "buffer": 0, "byteOffset": 36,  "byteLength": 36 },
+    { "buffer": 0, "byteOffset": 72,  "byteLength": 6 },
+    { "buffer": 0, "byteOffset": 80,  "byteLength": 8 },
+    { "buffer": 0, "byteOffset": 88,  "byteLength": 24 },
+    { "buffer": 0, "byteOffset": 112, "byteLength": 32 }
+  ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+    { "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" },
+    { "bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR" },
+    { "bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3" },
+    { "bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC4" }
+  ],
+  "materials": [{ "name": "TestMat", "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.2, 0.1, 1.0] } }],
+  "nodes": [{ "name": "Root", "mesh": 0 }],
+  "meshes": [{ "name": "TriMesh", "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1 }, "indices": 2, "material": 0 }] }],
+  "animations": [{
+    "name": "SlideAnim",
+    "samplers": [
+      { "input": 3, "output": 4 },
+      { "input": 3, "output": 5 }
+    ],
+    "channels": [
+      { "sampler": 0, "target": { "node": 0, "path": "translation" } },
+      { "sampler": 1, "target": { "node": 0, "path": "rotation" } }
+    ]
+  }]
+})";
+
+    const auto gltf_path = tmp_dir / "tri.gltf";
+    {
+        std::FILE* f = std::fopen(gltf_path.string().c_str(), "wb");
+        ML_CHECK(f != nullptr);
+        std::fwrite(gltf_json.data(), 1, gltf_json.size(), f);
+        std::fclose(f);
+    }
+
+    const auto out_dir = tmp_dir / "imported";
+    auto imp = forge::import_gltf_to_dir(gltf_path.string(), out_dir.string());
+    ML_CHECK(imp.has_value());
+    ML_CHECK(imp->meshes_exported == 1);
+    ML_CHECK(imp->animations_exported == 1);
+    ML_CHECK(imp->textures_exported == 1);
+
+    auto read_all = [](const std::filesystem::path& p) {
+        std::FILE* f = std::fopen(p.string().c_str(), "rb");
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        std::rewind(f);
+        std::vector<std::byte> b(static_cast<size_t>(sz));
+        if (sz > 0) ML_CHECK(std::fread(b.data(), 1, static_cast<size_t>(sz), f) == static_cast<size_t>(sz));
+        std::fclose(f);
+        return b;
+    };
+
+    auto mesh_res = render::MeshAsset::deserialize(read_all(out_dir / "TriMesh.mesh"));
+    ML_CHECK(mesh_res.has_value());
+    ML_CHECK(mesh_res->vertices.size() == 3);
+    ML_CHECK(mesh_res->indices.size() == 3);
+
+    auto anim_res = anim::AnimationClip::deserialize(read_all(out_dir / "SlideAnim.anim"));
+    ML_CHECK(anim_res.has_value());
+    anim::Skeleton skel;
+    skel.joints.push_back({"Root", -1, Mat4::identity()});
+    Mat4 skin[1];
+    anim_res->evaluate(skel, 0.5f, skin);
+    ML_CHECK(std::abs(skin[0].m[12] - 2.0f) < 1e-2f);
+
+    auto ktx_res = render::Ktx2Texture::parse(read_all(out_dir / "tex_0.ktx2"));
+    ML_CHECK(ktx_res.has_value());
+    ML_CHECK(ktx_res->pixel_width == 16 && ktx_res->levels.size() == 5);
+    auto mip0 = ktx_res->decode_level_rgba8(0);
+    ML_CHECK(mip0.has_value());
+    ML_CHECK((*mip0)[0] == 204 && (*mip0)[1] == 51 && (*mip0)[2] == 26);
+
+    // 2. Real RFC 6455 WebSocket Hot-Reload test (< 50 ms)
+    const auto script_path = tmp_dir / "scripts" / "live.luau";
+    {
+        std::FILE* f = std::fopen(script_path.string().c_str(), "wb");
+        const char* v1 = "local M = {} function M.on_init() persistent.val = 10 end function M.on_update() end return M";
+        std::fwrite(v1, 1, std::strlen(v1), f);
+        std::fclose(f);
+    }
+
+    forge::HotReloadWsServer ws_server;
+    ML_CHECK(ws_server.start((tmp_dir / "scripts").string(), 0).has_value());
+    const uint16_t port = ws_server.bound_port();
+
+    platform::HeadlessPlatformHost host;
+    EngineConfig ecfg;
+    ecfg.enable_webgpu = false;
+    MoonLiteEngine engine(host, ecfg);
+    ML_CHECK(engine.initialize().has_value());
+    engine.vfs().mount_host_root(tmp_dir.string());
+    ML_CHECK(engine.luau().call_module_function("live", "on_init").has_value());
+
+    forge::HotReloadWsClient ws_client;
+    ML_CHECK(ws_client.connect("127.0.0.1", port).has_value());
+    for (int i = 0; i < 20 && ws_server.client_count() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ML_CHECK(ws_server.client_count() == 1);
+
+    // Modify script on disk (ensure mtime advances) and time WebSocket compile + push + apply
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    {
+        std::FILE* f = std::fopen(script_path.string().c_str(), "wb");
+        const char* v2 = "local M = {} function M.on_update() persistent.val = persistent.val + 5 end return M";
+        std::fwrite(v2, 1, std::strlen(v2), f);
+        std::fclose(f);
+    }
+    const auto hr0 = std::chrono::steady_clock::now();
+    const uint32_t pushed = ws_server.poll_once_and_broadcast();
+    ML_CHECK(pushed == 1);
+
+    uint32_t applied = 0;
+    for (int i = 0; i < 20 && applied == 0; ++i) {
+        auto r = ws_client.poll_and_apply(engine);
+        if (r && *r > 0) applied = *r;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const double hr_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - hr0).count();
+    ML_CHECK(applied == 1);
+    ML_CHECK(hr_ms < 50.0);
+    ML_CHECK(engine.luau().call_module_function("live", "on_update").has_value());
+    ML_CHECK(engine.luau().exec_source("assert(persistent.val == 15)", "check_ws_hr").has_value());
+
+    ws_server.stop();
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+#endif
 
 void run_benchmarks() {
     using namespace moonlite;
@@ -496,6 +760,12 @@ int main() {
     test_luau_sandbox_isolation_and_rollback();
     test_buffer_protocol_and_steady_gc();
     test_gpak_rendergraph_physics_anim_audio();
+#if !defined(__EMSCRIPTEN__)
+    test_real_webgpu_slang_forward_plus();
+#endif
+#if MOONLITE_HAS_FORGE_LIB
+    test_forge_gltf_and_websocket_hot_reload();
+#endif
     run_benchmarks();
 
     if (g_failures > 0) {

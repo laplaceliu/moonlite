@@ -1,15 +1,686 @@
 #include "moonlite/rhi/rhi_device.hpp"
 #include "moonlite/core/hash.hpp"
+#include "moonlite/core/log.hpp"
 
 #include <algorithm>
 #include <cstring>
 
+#if MOONLITE_HAS_WEBGPU
+#include <webgpu/webgpu.h>
+#if MOONLITE_WEBGPU_WGPU_NATIVE
+#include <webgpu/wgpu.h>
+#endif
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+#endif
+#endif
+
 namespace moonlite::rhi {
+
+#if MOONLITE_HAS_WEBGPU
+
+namespace {
+
+inline WGPUStringView wgpu_str(std::string_view sv) noexcept {
+    if (sv.empty()) return WGPUStringView{nullptr, 0};
+    return WGPUStringView{sv.data(), sv.size()};
+}
+
+WGPUTextureFormat to_wgpu_format(TextureFormat fmt) noexcept {
+    switch (fmt) {
+    case TextureFormat::RGBA8Unorm: return WGPUTextureFormat_RGBA8Unorm;
+    case TextureFormat::RGBA16Float: return WGPUTextureFormat_RGBA16Float;
+    case TextureFormat::BGRA8Unorm: return WGPUTextureFormat_BGRA8Unorm;
+    case TextureFormat::Depth32Float: return WGPUTextureFormat_Depth32Float;
+    case TextureFormat::R32Uint: return WGPUTextureFormat_R32Uint;
+    }
+    return WGPUTextureFormat_RGBA8Unorm;
+}
+
+WGPUBufferUsage to_wgpu_buffer_usage(uint32_t u) noexcept {
+    WGPUBufferUsage out = WGPUBufferUsage_None;
+    if (u & static_cast<uint32_t>(BufferUsage::Vertex)) out |= WGPUBufferUsage_Vertex;
+    if (u & static_cast<uint32_t>(BufferUsage::Index)) out |= WGPUBufferUsage_Index;
+    if (u & static_cast<uint32_t>(BufferUsage::Uniform)) out |= WGPUBufferUsage_Uniform;
+    if (u & static_cast<uint32_t>(BufferUsage::Storage)) out |= WGPUBufferUsage_Storage;
+    if (u & static_cast<uint32_t>(BufferUsage::Indirect)) out |= WGPUBufferUsage_Indirect;
+    if (u & static_cast<uint32_t>(BufferUsage::CopyDst)) out |= WGPUBufferUsage_CopyDst;
+    if (u & static_cast<uint32_t>(BufferUsage::CopySrc)) out |= WGPUBufferUsage_CopySrc;
+    return out;
+}
+
+WGPUShaderStage to_wgpu_visibility(uint32_t v) noexcept {
+    WGPUShaderStage out = WGPUShaderStage_None;
+    if (v & static_cast<uint32_t>(ShaderVisibility::Vertex)) out |= WGPUShaderStage_Vertex;
+    if (v & static_cast<uint32_t>(ShaderVisibility::Fragment)) out |= WGPUShaderStage_Fragment;
+    if (v & static_cast<uint32_t>(ShaderVisibility::Compute)) out |= WGPUShaderStage_Compute;
+    return out;
+}
+
+WGPUVertexFormat to_wgpu_vertex_fmt(VertexAttribFormat f) noexcept {
+    switch (f) {
+    case VertexAttribFormat::Float32x2: return WGPUVertexFormat_Float32x2;
+    case VertexAttribFormat::Float32x3: return WGPUVertexFormat_Float32x3;
+    case VertexAttribFormat::Float32x4: return WGPUVertexFormat_Float32x4;
+    }
+    return WGPUVertexFormat_Float32x3;
+}
+
+} // namespace
+
+struct RhiDevice::WebGpuBackend {
+    WGPUInstance instance{nullptr};
+    WGPUSurface surface{nullptr};
+    WGPUAdapter adapter{nullptr};
+    WGPUDevice device{nullptr};
+    WGPUQueue queue{nullptr};
+    WGPUTextureFormat surface_format{WGPUTextureFormat_BGRA8Unorm};
+    WGPUTexture current_surface_texture{nullptr};
+    bool surface_configured{false};
+    bool adapter_done{false};
+    bool device_done{false};
+    bool device_lost_flag{false};
+    platform::NativeSurfaceDesc last_surface_desc{};
+
+    std::vector<WGPUBuffer> buffers{nullptr};
+    std::vector<WGPUTexture> textures{nullptr};
+    std::vector<WGPUTextureView> texture_views{nullptr};
+    std::vector<WGPUSampler> samplers{nullptr};
+    std::vector<WGPUBindGroupLayout> bgls{nullptr};
+    std::vector<WGPUBindGroup> bgs{nullptr};
+    std::vector<WGPURenderPipeline> render_pipes{nullptr};
+    std::vector<WGPUComputePipeline> compute_pipes{nullptr};
+
+    void release_device_objects() noexcept {
+        for (auto p : render_pipes) if (p) wgpuRenderPipelineRelease(p);
+        for (auto p : compute_pipes) if (p) wgpuComputePipelineRelease(p);
+        for (auto bg : bgs) if (bg) wgpuBindGroupRelease(bg);
+        for (auto bgl : bgls) if (bgl) wgpuBindGroupLayoutRelease(bgl);
+        for (auto s : samplers) if (s) wgpuSamplerRelease(s);
+        for (auto tv : texture_views) if (tv) wgpuTextureViewRelease(tv);
+        for (auto t : textures) if (t) { wgpuTextureDestroy(t); wgpuTextureRelease(t); }
+        for (auto b : buffers) if (b) { wgpuBufferDestroy(b); wgpuBufferRelease(b); }
+
+        std::fill(render_pipes.begin(), render_pipes.end(), nullptr);
+        std::fill(compute_pipes.begin(), compute_pipes.end(), nullptr);
+        std::fill(bgs.begin(), bgs.end(), nullptr);
+        std::fill(bgls.begin(), bgls.end(), nullptr);
+        std::fill(samplers.begin(), samplers.end(), nullptr);
+        std::fill(texture_views.begin(), texture_views.end(), nullptr);
+        std::fill(textures.begin(), textures.end(), nullptr);
+        std::fill(buffers.begin(), buffers.end(), nullptr);
+        if (current_surface_texture) {
+            wgpuTextureRelease(current_surface_texture);
+            current_surface_texture = nullptr;
+        }
+        surface_configured = false;
+    }
+
+    ~WebGpuBackend() noexcept {
+        release_device_objects();
+        if (queue) wgpuQueueRelease(queue);
+        if (device) wgpuDeviceRelease(device);
+        if (adapter) wgpuAdapterRelease(adapter);
+        if (surface) wgpuSurfaceRelease(surface);
+        if (instance) wgpuInstanceRelease(instance);
+    }
+};
+
+namespace {
+
+WGPUSurface create_surface_from_desc(WGPUInstance instance, const platform::NativeSurfaceDesc& desc) noexcept {
+    if (!instance || desc.kind == platform::NativeSurfaceDesc::Kind::None) return nullptr;
+#if defined(__EMSCRIPTEN__)
+    if (desc.kind == platform::NativeSurfaceDesc::Kind::EmscriptenCanvas) {
+        if (EM_ASM_INT({ return typeof document !== 'undefined' ? 1 : 0; }) == 0) {
+            return nullptr;
+        }
+        WGPUEmscriptenSurfaceSourceCanvasHTMLSelector canvas_src = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
+        canvas_src.selector = wgpu_str(desc.canvas_selector);
+        WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
+        sdesc.nextInChain = &canvas_src.chain;
+        return wgpuInstanceCreateSurface(instance, &sdesc);
+    }
+#elif defined(__linux__)
+    if (desc.kind == platform::NativeSurfaceDesc::Kind::X11 && desc.display && desc.window_id != 0) {
+        WGPUSurfaceSourceXlibWindow x11 = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;
+        x11.display = desc.display;
+        x11.window = static_cast<uint64_t>(desc.window_id);
+        WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
+        sdesc.nextInChain = &x11.chain;
+        return wgpuInstanceCreateSurface(instance, &sdesc);
+    }
+    if (desc.kind == platform::NativeSurfaceDesc::Kind::Wayland && desc.display && desc.surface) {
+        WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+        wl.display = desc.display;
+        wl.surface = desc.surface;
+        WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
+        sdesc.nextInChain = &wl.chain;
+        return wgpuInstanceCreateSurface(instance, &sdesc);
+    }
+#endif
+    return nullptr;
+}
+
+void on_adapter_callback(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView msg,
+                         void* userdata1, void* /*userdata2*/) noexcept {
+    auto* gpu = static_cast<RhiDevice::WebGpuBackend*>(userdata1);
+    if (status == WGPURequestAdapterStatus_Success && adapter) {
+        gpu->adapter = adapter;
+    } else if (msg.data && msg.length > 0) {
+        log_message(LogLevel::Error, "WebGPU", std::string_view(msg.data, msg.length));
+    }
+    gpu->adapter_done = true;
+}
+
+void on_device_callback(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView msg,
+                        void* userdata1, void* /*userdata2*/) noexcept {
+    auto* gpu = static_cast<RhiDevice::WebGpuBackend*>(userdata1);
+    if (status == WGPURequestDeviceStatus_Success && device) {
+        gpu->device = device;
+        gpu->queue = wgpuDeviceGetQueue(device);
+    } else if (msg.data && msg.length > 0) {
+        log_message(LogLevel::Error, "WebGPU", std::string_view(msg.data, msg.length));
+    }
+    gpu->device_done = true;
+}
+
+void on_device_lost_cb(WGPUDevice const* /*device*/, WGPUDeviceLostReason reason, WGPUStringView msg,
+                       void* userdata1, void* /*userdata2*/) noexcept {
+    if (reason == WGPUDeviceLostReason_Destroyed) return;
+    auto* gpu = static_cast<RhiDevice::WebGpuBackend*>(userdata1);
+    if (gpu) {
+        gpu->device_lost_flag = true;
+    }
+    if (msg.data && msg.length > 0) {
+        log_message(LogLevel::Warn, "WebGPU", std::string_view(msg.data, msg.length));
+    }
+}
+
+void on_uncaptured_error_cb(WGPUDevice const* /*device*/, WGPUErrorType /*type*/, WGPUStringView msg,
+                            void* /*ud1*/, void* /*ud2*/) noexcept {
+    if (msg.data && msg.length > 0) {
+        log_message(LogLevel::Error, "WebGPU", std::string_view(msg.data, msg.length));
+    }
+}
+
+void query_adapter_caps(WGPUAdapter adapter, AdapterCapabilities& caps) noexcept {
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    if (wgpuAdapterGetLimits(adapter, &limits) == WGPUStatus_Success) {
+        caps.max_bind_groups = std::min<uint32_t>(4, limits.maxBindGroups);
+        caps.max_texture_dimension_2d = limits.maxTextureDimension2D;
+        caps.max_storage_buffer_binding_size = limits.maxStorageBufferBindingSize;
+    }
+    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+    if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
+        if (info.device.data && info.device.length > 0) {
+            caps.adapter_name.assign(info.device.data, info.device.length);
+        }
+        if (info.adapterType == WGPUAdapterType_DiscreteGPU) {
+            caps.recommended_tier = QualityTier::High;
+        } else if (info.adapterType == WGPUAdapterType_IntegratedGPU) {
+            caps.recommended_tier = QualityTier::Medium;
+        } else {
+            caps.recommended_tier = QualityTier::Medium;
+        }
+        wgpuAdapterInfoFreeMembers(info);
+    }
+    caps.supports_bc7 = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureCompressionBC) != 0;
+    caps.supports_etc2 = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureCompressionETC2) != 0;
+    caps.supports_astc = wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureCompressionASTC) != 0;
+}
+
+} // namespace
+
+RhiDevice::RhiDevice(AdapterCapabilities caps) noexcept
+    : caps_(caps), gpu_(std::make_unique<WebGpuBackend>()) {}
+
+RhiDevice::~RhiDevice() noexcept = default;
+
+VoidResult RhiDevice::initialize_webgpu(const platform::NativeSurfaceDesc& surface_desc) noexcept {
+    if (stats_.webgpu_active && gpu_->device) return {};
+
+    gpu_->last_surface_desc = surface_desc;
+    if (!gpu_->instance) {
+        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        gpu_->instance = wgpuCreateInstance(&idesc);
+        if (!gpu_->instance) {
+            return make_error(ErrorCode::InternalError, "wgpuCreateInstance failed");
+        }
+    }
+
+    if (!gpu_->surface && surface_desc.kind != platform::NativeSurfaceDesc::Kind::None) {
+        gpu_->surface = create_surface_from_desc(gpu_->instance, surface_desc);
+    }
+
+    gpu_->adapter_done = false;
+    WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+    aopts.compatibleSurface = gpu_->surface;
+    aopts.powerPreference = WGPUPowerPreference_HighPerformance;
+    WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+    acb.mode = WGPUCallbackMode_AllowSpontaneous;
+    acb.callback = &on_adapter_callback;
+    acb.userdata1 = gpu_.get();
+
+    WGPUFuture afut = wgpuInstanceRequestAdapter(gpu_->instance, &aopts, acb);
+#if MOONLITE_WEBGPU_WGPU_NATIVE
+    (void)afut;
+    while (!gpu_->adapter_done) {
+        wgpuInstanceProcessEvents(gpu_->instance);
+    }
+#else
+    WGPUFutureWaitInfo await{afut, 0};
+    wgpuInstanceWaitAny(gpu_->instance, 1, &await, UINT64_MAX);
+#endif
+    if (!gpu_->adapter) {
+        return make_error(ErrorCode::NotFound, "no WebGPU adapter available");
+    }
+
+    query_adapter_caps(gpu_->adapter, caps_);
+
+    gpu_->device_done = false;
+    WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+    ddesc.label = wgpu_str("MoonLiteDevice");
+    ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+    ddesc.deviceLostCallbackInfo.callback = &on_device_lost_cb;
+    ddesc.deviceLostCallbackInfo.userdata1 = gpu_.get();
+    ddesc.uncapturedErrorCallbackInfo.callback = &on_uncaptured_error_cb;
+
+    WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+    dcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    dcb.callback = &on_device_callback;
+    dcb.userdata1 = gpu_.get();
+
+    WGPUFuture dfut = wgpuAdapterRequestDevice(gpu_->adapter, &ddesc, dcb);
+#if MOONLITE_WEBGPU_WGPU_NATIVE
+    (void)dfut;
+    while (!gpu_->device_done) {
+        wgpuInstanceProcessEvents(gpu_->instance);
+    }
+#else
+    WGPUFutureWaitInfo dwait{dfut, 0};
+    wgpuInstanceWaitAny(gpu_->instance, 1, &dwait, UINT64_MAX);
+#endif
+    if (!gpu_->device || !gpu_->queue) {
+        return make_error(ErrorCode::InternalError, "wgpuAdapterRequestDevice failed");
+    }
+
+    stats_.webgpu_active = true;
+    log_message(LogLevel::Info, "WebGPU", caps_.adapter_name);
+
+    // Upload any resources created prior to device init
+    for (uint32_t i = 1; i < buffers_.size(); ++i) if (buffers_[i].alive) create_backend_buffer(i);
+    for (uint32_t i = 1; i < textures_.size(); ++i) if (textures_[i].alive) create_backend_texture(i);
+    for (uint32_t i = 1; i < samplers_.size(); ++i) if (samplers_[i].alive) create_backend_sampler(i);
+    for (uint32_t i = 1; i < bgls_.size(); ++i) if (bgls_[i].alive) create_backend_bgl(i);
+    for (uint32_t i = 1; i < bgs_.size(); ++i) if (bgs_[i].alive) create_backend_bg(i);
+    for (uint32_t i = 1; i < pipelines_.size(); ++i) if (pipelines_[i].ready) create_backend_pipeline(i);
+
+    return {};
+}
+
+void RhiDevice::register_async_init(TaskGraph& tg, const platform::NativeSurfaceDesc& surface) noexcept {
+    gpu_->last_surface_desc = surface;
+    const TaskId t_inst = tg.add_task("WebGPU.CreateInstance", [this, surface]() -> Result<TaskState> {
+        if (!gpu_->instance) {
+            WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+            gpu_->instance = wgpuCreateInstance(&idesc);
+            if (!gpu_->instance) return make_error(ErrorCode::InternalError, "wgpuCreateInstance failed");
+        }
+        if (!gpu_->surface && surface.kind != platform::NativeSurfaceDesc::Kind::None) {
+            gpu_->surface = create_surface_from_desc(gpu_->instance, surface);
+        }
+        gpu_->adapter_done = false;
+        WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+        aopts.compatibleSurface = gpu_->surface;
+        WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+        acb.mode = WGPUCallbackMode_AllowSpontaneous;
+        acb.callback = &on_adapter_callback;
+        acb.userdata1 = gpu_.get();
+        wgpuInstanceRequestAdapter(gpu_->instance, &aopts, acb);
+        return TaskState::Completed;
+    });
+
+    const TaskId t_adapter = tg.add_task("WebGPU.PollAdapter", [this]() -> Result<TaskState> {
+        wgpuInstanceProcessEvents(gpu_->instance);
+        if (!gpu_->adapter_done) return TaskState::Running;
+        if (!gpu_->adapter) return make_error(ErrorCode::NotFound, "WebGPU adapter unavailable");
+        query_adapter_caps(gpu_->adapter, caps_);
+
+        gpu_->device_done = false;
+        WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+        ddesc.label = wgpu_str("MoonLiteDevice");
+        ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+        ddesc.deviceLostCallbackInfo.callback = &on_device_lost_cb;
+        ddesc.deviceLostCallbackInfo.userdata1 = gpu_.get();
+        ddesc.uncapturedErrorCallbackInfo.callback = &on_uncaptured_error_cb;
+
+        WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+        dcb.mode = WGPUCallbackMode_AllowSpontaneous;
+        dcb.callback = &on_device_callback;
+        dcb.userdata1 = gpu_.get();
+        wgpuAdapterRequestDevice(gpu_->adapter, &ddesc, dcb);
+        return TaskState::Completed;
+    }, {t_inst});
+
+    tg.add_task("WebGPU.PollDevice", [this]() -> Result<TaskState> {
+        wgpuInstanceProcessEvents(gpu_->instance);
+        if (!gpu_->device_done) return TaskState::Running;
+        if (!gpu_->device) return make_error(ErrorCode::InternalError, "WebGPU device request failed");
+        stats_.webgpu_active = true;
+        for (uint32_t i = 1; i < buffers_.size(); ++i) if (buffers_[i].alive) create_backend_buffer(i);
+        for (uint32_t i = 1; i < textures_.size(); ++i) if (textures_[i].alive) create_backend_texture(i);
+        for (uint32_t i = 1; i < samplers_.size(); ++i) if (samplers_[i].alive) create_backend_sampler(i);
+        for (uint32_t i = 1; i < bgls_.size(); ++i) if (bgls_[i].alive) create_backend_bgl(i);
+        for (uint32_t i = 1; i < bgs_.size(); ++i) if (bgs_[i].alive) create_backend_bg(i);
+        for (uint32_t i = 1; i < pipelines_.size(); ++i) if (pipelines_[i].ready) create_backend_pipeline(i);
+        return TaskState::Completed;
+    }, {t_adapter});
+}
+
+VoidResult RhiDevice::configure_surface(uint32_t width, uint32_t height) noexcept {
+    if (!gpu_->device || !gpu_->surface || width == 0 || height == 0) {
+        return make_error(ErrorCode::InvalidArgument, "surface or device missing");
+    }
+    WGPUSurfaceCapabilities scaps = WGPU_SURFACE_CAPABILITIES_INIT;
+    if (wgpuSurfaceGetCapabilities(gpu_->surface, gpu_->adapter, &scaps) == WGPUStatus_Success &&
+        scaps.formatCount > 0) {
+        gpu_->surface_format = scaps.formats[0];
+        for (size_t i = 0; i < scaps.formatCount; ++i) {
+            if (scaps.formats[i] == WGPUTextureFormat_BGRA8Unorm) {
+                gpu_->surface_format = WGPUTextureFormat_BGRA8Unorm;
+                break;
+            }
+        }
+        wgpuSurfaceCapabilitiesFreeMembers(scaps);
+    }
+
+    WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
+    cfg.device = gpu_->device;
+    cfg.format = gpu_->surface_format;
+    cfg.usage = WGPUTextureUsage_RenderAttachment;
+    cfg.width = width;
+    cfg.height = height;
+    cfg.presentMode = WGPUPresentMode_Fifo;
+    wgpuSurfaceConfigure(gpu_->surface, &cfg);
+    gpu_->surface_configured = true;
+    return {};
+}
+
+void RhiDevice::shutdown_webgpu() noexcept {
+    gpu_->release_device_objects();
+    if (gpu_->queue) { wgpuQueueRelease(gpu_->queue); gpu_->queue = nullptr; }
+    if (gpu_->device) { wgpuDeviceRelease(gpu_->device); gpu_->device = nullptr; }
+    if (gpu_->adapter) { wgpuAdapterRelease(gpu_->adapter); gpu_->adapter = nullptr; }
+    if (gpu_->surface) { wgpuSurfaceRelease(gpu_->surface); gpu_->surface = nullptr; }
+    stats_.webgpu_active = false;
+}
+
+bool RhiDevice::has_webgpu_device() const noexcept {
+    return stats_.webgpu_active && gpu_->device != nullptr;
+}
+
+void RhiDevice::create_backend_buffer(uint32_t idx) noexcept {
+    if (gpu_->buffers.size() <= idx) gpu_->buffers.resize(idx + 1, nullptr);
+    if (!gpu_->device) return;
+    if (gpu_->buffers[idx]) {
+        wgpuBufferDestroy(gpu_->buffers[idx]);
+        wgpuBufferRelease(gpu_->buffers[idx]);
+        gpu_->buffers[idx] = nullptr;
+    }
+    const auto& desc = buffers_[idx].desc;
+    const uint64_t aligned_size = std::max<uint64_t>(4, (desc.size + 3ULL) & ~3ULL);
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.label = wgpu_str(desc.label);
+    bd.size = aligned_size;
+    bd.usage = to_wgpu_buffer_usage(desc.usage) | WGPUBufferUsage_CopyDst;
+    gpu_->buffers[idx] = wgpuDeviceCreateBuffer(gpu_->device, &bd);
+    if (gpu_->buffers[idx] && !desc.initial_data.empty()) {
+        const size_t n = std::min<size_t>(desc.initial_data.size(), static_cast<size_t>(aligned_size));
+        wgpuQueueWriteBuffer(gpu_->queue, gpu_->buffers[idx], 0, desc.initial_data.data(), n);
+    }
+}
+
+void RhiDevice::create_backend_texture(uint32_t idx) noexcept {
+    if (gpu_->textures.size() <= idx) {
+        gpu_->textures.resize(idx + 1, nullptr);
+        gpu_->texture_views.resize(idx + 1, nullptr);
+    }
+    if (!gpu_->device) return;
+    if (gpu_->texture_views[idx]) { wgpuTextureViewRelease(gpu_->texture_views[idx]); gpu_->texture_views[idx] = nullptr; }
+    if (gpu_->textures[idx]) { wgpuTextureDestroy(gpu_->textures[idx]); wgpuTextureRelease(gpu_->textures[idx]); gpu_->textures[idx] = nullptr; }
+
+    const auto& desc = textures_[idx].desc;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.label = wgpu_str(desc.label);
+    td.dimension = WGPUTextureDimension_2D;
+    td.size = {std::max(1u, desc.width), std::max(1u, desc.height), 1};
+    td.mipLevelCount = std::max(1u, desc.mip_levels);
+    td.sampleCount = std::max(1u, desc.sample_count);
+    td.format = to_wgpu_format(desc.format);
+    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
+    if (desc.render_attachment) td.usage |= WGPUTextureUsage_RenderAttachment;
+    if (desc.storage_binding) td.usage |= WGPUTextureUsage_StorageBinding;
+
+    gpu_->textures[idx] = wgpuDeviceCreateTexture(gpu_->device, &td);
+    if (gpu_->textures[idx]) {
+        gpu_->texture_views[idx] = wgpuTextureCreateView(gpu_->textures[idx], nullptr);
+    }
+}
+
+void RhiDevice::create_backend_sampler(uint32_t idx) noexcept {
+    if (gpu_->samplers.size() <= idx) gpu_->samplers.resize(idx + 1, nullptr);
+    if (!gpu_->device) return;
+    if (gpu_->samplers[idx]) { wgpuSamplerRelease(gpu_->samplers[idx]); gpu_->samplers[idx] = nullptr; }
+    WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    sd.label = wgpu_str(samplers_[idx].label);
+    sd.magFilter = WGPUFilterMode_Linear;
+    sd.minFilter = WGPUFilterMode_Linear;
+    sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
+    sd.addressModeU = WGPUAddressMode_Repeat;
+    sd.addressModeV = WGPUAddressMode_Repeat;
+    sd.addressModeW = WGPUAddressMode_Repeat;
+    sd.maxAnisotropy = 1;
+    gpu_->samplers[idx] = wgpuDeviceCreateSampler(gpu_->device, &sd);
+}
+
+void RhiDevice::create_backend_bgl(uint32_t idx) noexcept {
+    if (gpu_->bgls.size() <= idx) gpu_->bgls.resize(idx + 1, nullptr);
+    if (!gpu_->device) return;
+    if (gpu_->bgls[idx]) { wgpuBindGroupLayoutRelease(gpu_->bgls[idx]); gpu_->bgls[idx] = nullptr; }
+
+    const auto& desc = bgls_[idx].desc;
+    std::vector<WGPUBindGroupLayoutEntry> entries;
+    entries.reserve(desc.entries.size());
+    for (const auto& e : desc.entries) {
+        WGPUBindGroupLayoutEntry we = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        we.binding = e.binding;
+        we.visibility = to_wgpu_visibility(e.visibility);
+        switch (e.kind) {
+        case BindingKind::UniformBuffer:
+            we.buffer.type = WGPUBufferBindingType_Uniform;
+            we.buffer.minBindingSize = e.min_binding_size;
+            break;
+        case BindingKind::StorageBuffer:
+            we.buffer.type = WGPUBufferBindingType_Storage;
+            we.buffer.minBindingSize = e.min_binding_size;
+            break;
+        case BindingKind::ReadOnlyStorageBuffer:
+            we.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+            we.buffer.minBindingSize = e.min_binding_size;
+            break;
+        case BindingKind::Sampler:
+            we.sampler.type = WGPUSamplerBindingType_Filtering;
+            break;
+        case BindingKind::Texture2D:
+            we.texture.sampleType = WGPUTextureSampleType_Float;
+            we.texture.viewDimension = WGPUTextureViewDimension_2D;
+            break;
+        }
+        entries.push_back(we);
+    }
+
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.label = wgpu_str(desc.label);
+    bld.entryCount = entries.size();
+    bld.entries = entries.data();
+    gpu_->bgls[idx] = wgpuDeviceCreateBindGroupLayout(gpu_->device, &bld);
+}
+
+void RhiDevice::create_backend_bg(uint32_t idx) noexcept {
+    if (gpu_->bgs.size() <= idx) gpu_->bgs.resize(idx + 1, nullptr);
+    if (!gpu_->device) return;
+    if (gpu_->bgs[idx]) { wgpuBindGroupRelease(gpu_->bgs[idx]); gpu_->bgs[idx] = nullptr; }
+
+    const auto& desc = bgs_[idx].desc;
+    if (desc.layout.id == 0 || desc.layout.id >= gpu_->bgls.size() || !gpu_->bgls[desc.layout.id]) return;
+
+    std::vector<WGPUBindGroupEntry> entries;
+    entries.reserve(desc.entries.size());
+    for (const auto& e : desc.entries) {
+        WGPUBindGroupEntry we = WGPU_BIND_GROUP_ENTRY_INIT;
+        we.binding = e.binding;
+        if (e.buffer && e.buffer.id < gpu_->buffers.size() && gpu_->buffers[e.buffer.id]) {
+            we.buffer = gpu_->buffers[e.buffer.id];
+            we.offset = e.offset;
+            we.size = (e.size == 0) ? WGPU_WHOLE_SIZE : e.size;
+        } else if (e.texture && e.texture.id < gpu_->texture_views.size() && gpu_->texture_views[e.texture.id]) {
+            we.textureView = gpu_->texture_views[e.texture.id];
+        } else if (e.sampler && e.sampler.id < gpu_->samplers.size() && gpu_->samplers[e.sampler.id]) {
+            we.sampler = gpu_->samplers[e.sampler.id];
+        }
+        entries.push_back(we);
+    }
+
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.label = wgpu_str(desc.label);
+    bgd.layout = gpu_->bgls[desc.layout.id];
+    bgd.entryCount = entries.size();
+    bgd.entries = entries.data();
+    gpu_->bgs[idx] = wgpuDeviceCreateBindGroup(gpu_->device, &bgd);
+}
+
+void RhiDevice::create_backend_pipeline(uint32_t idx) noexcept {
+    if (gpu_->render_pipes.size() <= idx) {
+        gpu_->render_pipes.resize(idx + 1, nullptr);
+        gpu_->compute_pipes.resize(idx + 1, nullptr);
+    }
+    if (!gpu_->device) return;
+    if (gpu_->render_pipes[idx]) { wgpuRenderPipelineRelease(gpu_->render_pipes[idx]); gpu_->render_pipes[idx] = nullptr; }
+    if (gpu_->compute_pipes[idx]) { wgpuComputePipelineRelease(gpu_->compute_pipes[idx]); gpu_->compute_pipes[idx] = nullptr; }
+
+    const auto& desc = pipelines_[idx].desc;
+    if (desc.wgsl_source.empty()) return;
+
+    WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wgsl.code = wgpu_str(desc.wgsl_source);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = wgpu_str(desc.label);
+    smd.nextInChain = &wgsl.chain;
+    WGPUShaderModule sm = wgpuDeviceCreateShaderModule(gpu_->device, &smd);
+    if (!sm) return;
+
+    std::vector<WGPUBindGroupLayout> layouts;
+    for (RhiBindGroupLayoutHandle lh : desc.bind_group_layouts) {
+        if (lh && lh.id < gpu_->bgls.size() && gpu_->bgls[lh.id]) {
+            layouts.push_back(gpu_->bgls[lh.id]);
+        }
+    }
+    WGPUPipelineLayout pl = nullptr;
+    if (!layouts.empty()) {
+        WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        pld.bindGroupLayoutCount = layouts.size();
+        pld.bindGroupLayouts = layouts.data();
+        pl = wgpuDeviceCreatePipelineLayout(gpu_->device, &pld);
+    }
+
+    if (desc.is_compute) {
+        WGPUComputePipelineDescriptor cpd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+        cpd.label = wgpu_str(desc.label);
+        cpd.layout = pl;
+        cpd.compute.module = sm;
+        cpd.compute.entryPoint = wgpu_str(desc.cs_entry);
+        gpu_->compute_pipes[idx] = wgpuDeviceCreateComputePipeline(gpu_->device, &cpd);
+    } else {
+        std::vector<std::vector<WGPUVertexAttribute>> attr_storage(desc.vertex_layouts.size());
+        std::vector<WGPUVertexBufferLayout> vbl;
+        vbl.reserve(desc.vertex_layouts.size());
+        for (size_t i = 0; i < desc.vertex_layouts.size(); ++i) {
+            for (const auto& a : desc.vertex_layouts[i].attributes) {
+                WGPUVertexAttribute wa = WGPU_VERTEX_ATTRIBUTE_INIT;
+                wa.format = to_wgpu_vertex_fmt(a.format);
+                wa.offset = a.offset;
+                wa.shaderLocation = a.shader_location;
+                attr_storage[i].push_back(wa);
+            }
+            WGPUVertexBufferLayout wl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+            wl.stepMode = WGPUVertexStepMode_Vertex;
+            wl.arrayStride = desc.vertex_layouts[i].array_stride;
+            wl.attributeCount = attr_storage[i].size();
+            wl.attributes = attr_storage[i].data();
+            vbl.push_back(wl);
+        }
+
+        WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+        target.format = to_wgpu_format(desc.color_format);
+        target.writeMask = WGPUColorWriteMask_All;
+
+        WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+        frag.module = sm;
+        frag.entryPoint = wgpu_str(desc.fs_entry);
+        frag.targetCount = 1;
+        frag.targets = &target;
+
+        WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+        dss.format = to_wgpu_format(desc.depth_format);
+        dss.depthWriteEnabled = desc.depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+        dss.depthCompare = WGPUCompareFunction_Less;
+
+        WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        rpd.label = wgpu_str(desc.label);
+        rpd.layout = pl;
+        rpd.vertex.module = sm;
+        rpd.vertex.entryPoint = wgpu_str(desc.vs_entry);
+        rpd.vertex.bufferCount = vbl.size();
+        rpd.vertex.buffers = vbl.data();
+        rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        rpd.primitive.cullMode = desc.cull_back ? WGPUCullMode_Back : WGPUCullMode_None;
+        rpd.primitive.frontFace = WGPUFrontFace_CCW;
+        rpd.multisample.count = 1;
+        rpd.multisample.mask = 0xFFFFFFFFu;
+        rpd.fragment = &frag;
+        if (desc.has_depth) {
+            rpd.depthStencil = &dss;
+        }
+        gpu_->render_pipes[idx] = wgpuDeviceCreateRenderPipeline(gpu_->device, &rpd);
+    }
+
+    if (pl) wgpuPipelineLayoutRelease(pl);
+    wgpuShaderModuleRelease(sm);
+}
+
+#else
+struct RhiDevice::WebGpuBackend {};
+RhiDevice::RhiDevice(AdapterCapabilities caps) noexcept : caps_(caps) {}
+RhiDevice::~RhiDevice() noexcept = default;
+VoidResult RhiDevice::initialize_webgpu(const platform::NativeSurfaceDesc&) noexcept { return {}; }
+void RhiDevice::register_async_init(TaskGraph&, const platform::NativeSurfaceDesc&) noexcept {}
+VoidResult RhiDevice::configure_surface(uint32_t, uint32_t) noexcept { return {}; }
+void RhiDevice::shutdown_webgpu() noexcept {}
+bool RhiDevice::has_webgpu_device() const noexcept { return false; }
+void RhiDevice::create_backend_buffer(uint32_t) noexcept {}
+void RhiDevice::create_backend_texture(uint32_t) noexcept {}
+void RhiDevice::create_backend_sampler(uint32_t) noexcept {}
+void RhiDevice::create_backend_bgl(uint32_t) noexcept {}
+void RhiDevice::create_backend_bg(uint32_t) noexcept {}
+void RhiDevice::create_backend_pipeline(uint32_t) noexcept {}
+#endif
 
 RhiBufferHandle RhiDevice::create_buffer(BufferDesc desc) noexcept {
     const uint32_t id = static_cast<uint32_t>(buffers_.size());
     buffers_.push_back(BufferSlot{std::move(desc), true, stats_.device_generation, 0});
     ++stats_.live_buffers;
+    create_backend_buffer(id);
     return RhiBufferHandle{id};
 }
 
@@ -17,14 +688,37 @@ RhiTextureHandle RhiDevice::create_texture(TextureDesc desc) noexcept {
     const uint32_t id = static_cast<uint32_t>(textures_.size());
     textures_.push_back(TextureSlot{std::move(desc), true, stats_.device_generation, 0});
     ++stats_.live_textures;
+    create_backend_texture(id);
     return RhiTextureHandle{id};
+}
+
+RhiSamplerHandle RhiDevice::create_sampler(std::string label) noexcept {
+    const uint32_t id = static_cast<uint32_t>(samplers_.size());
+    samplers_.push_back(SamplerSlot{std::move(label), true, stats_.device_generation});
+    create_backend_sampler(id);
+    return RhiSamplerHandle{id};
+}
+
+RhiBindGroupLayoutHandle RhiDevice::create_bind_group_layout(BindGroupLayoutDesc desc) noexcept {
+    const uint32_t id = static_cast<uint32_t>(bgls_.size());
+    bgls_.push_back(BindGroupLayoutSlot{std::move(desc), true, stats_.device_generation});
+    create_backend_bgl(id);
+    return RhiBindGroupLayoutHandle{id};
+}
+
+RhiBindGroupHandle RhiDevice::create_bind_group(BindGroupDesc desc) noexcept {
+    const uint32_t id = static_cast<uint32_t>(bgs_.size());
+    bgs_.push_back(BindGroupSlot{std::move(desc), true, stats_.device_generation});
+    create_backend_bg(id);
+    return RhiBindGroupHandle{id};
 }
 
 Result<RhiPipelineHandle> RhiDevice::create_pipeline_async(PipelineDesc desc) noexcept {
     if (desc.state_hash == 0) {
-        desc.state_hash = fnv1a_64(desc.label) ^ fnv1a_64(desc.wgsl_source);
+        desc.state_hash = fnv1a_64(desc.label) ^ fnv1a_64(desc.wgsl_source) ^
+                          (static_cast<uint64_t>(desc.color_format) << 8) ^
+                          (desc.has_depth ? 0x10000ULL : 0ULL);
     }
-    // Check pipeline state cache
     for (uint32_t i = 1; i < pipelines_.size(); ++i) {
         if (pipelines_[i].ready && pipelines_[i].desc.state_hash == desc.state_hash) {
             return RhiPipelineHandle{i};
@@ -33,6 +727,7 @@ Result<RhiPipelineHandle> RhiDevice::create_pipeline_async(PipelineDesc desc) no
     const uint32_t id = static_cast<uint32_t>(pipelines_.size());
     pipelines_.push_back(PipelineSlot{std::move(desc), true, stats_.device_generation});
     ++stats_.live_pipelines;
+    create_backend_pipeline(id);
     return RhiPipelineHandle{id};
 }
 
@@ -42,6 +737,13 @@ void RhiDevice::destroy_buffer(RhiBufferHandle h) noexcept {
         buffers_[h.id].alive = false;
         buffers_[h.id].desc.initial_data.clear();
         if (stats_.live_buffers > 0) --stats_.live_buffers;
+#if MOONLITE_HAS_WEBGPU
+        if (h.id < gpu_->buffers.size() && gpu_->buffers[h.id]) {
+            wgpuBufferDestroy(gpu_->buffers[h.id]);
+            wgpuBufferRelease(gpu_->buffers[h.id]);
+            gpu_->buffers[h.id] = nullptr;
+        }
+#endif
     }
 }
 
@@ -50,6 +752,17 @@ void RhiDevice::destroy_texture(RhiTextureHandle h) noexcept {
     if (textures_[h.id].alive) {
         textures_[h.id].alive = false;
         if (stats_.live_textures > 0) --stats_.live_textures;
+#if MOONLITE_HAS_WEBGPU
+        if (h.id < gpu_->texture_views.size() && gpu_->texture_views[h.id]) {
+            wgpuTextureViewRelease(gpu_->texture_views[h.id]);
+            gpu_->texture_views[h.id] = nullptr;
+        }
+        if (h.id < gpu_->textures.size() && gpu_->textures[h.id]) {
+            wgpuTextureDestroy(gpu_->textures[h.id]);
+            wgpuTextureRelease(gpu_->textures[h.id]);
+            gpu_->textures[h.id] = nullptr;
+        }
+#endif
     }
 }
 
@@ -66,28 +779,336 @@ VoidResult RhiDevice::write_buffer(RhiBufferHandle h, uint64_t offset, std::span
     }
     if (!data.empty()) {
         std::memcpy(slot.desc.initial_data.data() + offset, data.data(), data.size());
+#if MOONLITE_HAS_WEBGPU
+        if (gpu_->queue && h.id < gpu_->buffers.size() && gpu_->buffers[h.id]) {
+            wgpuQueueWriteBuffer(gpu_->queue, gpu_->buffers[h.id], offset, data.data(), data.size());
+        }
+#endif
     }
     return {};
+}
+
+VoidResult RhiDevice::write_texture_rgba8(RhiTextureHandle h, uint32_t width, uint32_t height,
+                                          std::span<const uint8_t> rgba) noexcept {
+    if (!is_texture_alive(h)) return make_error(ErrorCode::ResourceDestroyed, "texture invalid");
+    if (rgba.size() < size_t(width) * height * 4) {
+        return make_error(ErrorCode::OutOfBounds, "rgba data smaller than texture");
+    }
+#if MOONLITE_HAS_WEBGPU
+    if (gpu_->queue && h.id < gpu_->textures.size() && gpu_->textures[h.id]) {
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = gpu_->textures[h.id];
+        WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        layout.bytesPerRow = width * 4;
+        layout.rowsPerImage = height;
+        WGPUExtent3D extent{width, height, 1};
+        wgpuQueueWriteTexture(gpu_->queue, &dst, rgba.data(), rgba.size(), &layout, &extent);
+    }
+#endif
+    return {};
+}
+
+VoidResult RhiDevice::submit_compute_pass(RhiPipelineHandle compute_pipe,
+                                          std::span<const RhiBindGroupHandle> bind_groups,
+                                          uint32_t gx, uint32_t gy, uint32_t gz) noexcept {
+    if (!is_pipeline_ready(compute_pipe)) {
+        return make_error(ErrorCode::InvalidArgument, "compute pipeline not ready");
+    }
+    ++stats_.compute_dispatches_this_frame;
+#if MOONLITE_HAS_WEBGPU
+    if (gpu_->device && gpu_->queue &&
+        compute_pipe.id < gpu_->compute_pipes.size() && gpu_->compute_pipes[compute_pipe.id]) {
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+        WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, nullptr);
+        wgpuComputePassEncoderSetPipeline(cp, gpu_->compute_pipes[compute_pipe.id]);
+        for (uint32_t gi = 0; gi < bind_groups.size(); ++gi) {
+            const uint32_t bg_id = bind_groups[gi].id;
+            if (bg_id != 0 && bg_id < gpu_->bgs.size() && gpu_->bgs[bg_id]) {
+                wgpuComputePassEncoderSetBindGroup(cp, gi, gpu_->bgs[bg_id], 0, nullptr);
+            }
+        }
+        wgpuComputePassEncoderDispatchWorkgroups(cp, gx, gy, gz);
+        wgpuComputePassEncoderEnd(cp);
+        wgpuComputePassEncoderRelease(cp);
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuCommandEncoderRelease(enc);
+        wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+        wgpuCommandBufferRelease(cmd);
+    }
+#endif
+    return {};
+}
+
+VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexcept {
+    if (!is_pipeline_ready(desc.pipeline)) {
+        return make_error(ErrorCode::InvalidArgument, "render pipeline not ready");
+    }
+    ++stats_.draw_calls_this_frame;
+#if MOONLITE_HAS_WEBGPU
+    if (!gpu_->device || !gpu_->queue ||
+        desc.pipeline.id >= gpu_->render_pipes.size() || !gpu_->render_pipes[desc.pipeline.id]) {
+        return {};
+    }
+
+    WGPUTextureView color_view = nullptr;
+    bool owns_color_view = false;
+    if (desc.color_target) {
+        if (desc.color_target.id < gpu_->texture_views.size()) {
+            color_view = gpu_->texture_views[desc.color_target.id];
+        }
+    } else if (gpu_->surface && gpu_->surface_configured) {
+        WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+        wgpuSurfaceGetCurrentTexture(gpu_->surface, &st);
+        if (st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+            st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+            if (gpu_->current_surface_texture) {
+                wgpuTextureRelease(gpu_->current_surface_texture);
+            }
+            gpu_->current_surface_texture = st.texture;
+            color_view = wgpuTextureCreateView(st.texture, nullptr);
+            owns_color_view = true;
+        } else if (st.texture) {
+            wgpuTextureRelease(st.texture);
+        }
+    }
+    if (!color_view) return {};
+
+    WGPURenderPassColorAttachment color_att = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    color_att.view = color_view;
+    color_att.loadOp = desc.clear_color ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    color_att.storeOp = WGPUStoreOp_Store;
+    color_att.clearValue = WGPUColor{desc.clear_rgba[0], desc.clear_rgba[1], desc.clear_rgba[2], desc.clear_rgba[3]};
+
+    WGPURenderPassDepthStencilAttachment depth_att = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    const bool has_depth = desc.depth_target && desc.depth_target.id < gpu_->texture_views.size() &&
+                           gpu_->texture_views[desc.depth_target.id] != nullptr;
+    if (has_depth) {
+        depth_att.view = gpu_->texture_views[desc.depth_target.id];
+        depth_att.depthLoadOp = desc.clear_depth ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        depth_att.depthStoreOp = WGPUStoreOp_Store;
+        depth_att.depthClearValue = 1.0f;
+    }
+
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &color_att;
+    if (has_depth) {
+        rpd.depthStencilAttachment = &depth_att;
+    }
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, gpu_->render_pipes[desc.pipeline.id]);
+
+    for (uint32_t gi = 0; gi < desc.bind_groups.size(); ++gi) {
+        const uint32_t bg_id = desc.bind_groups[gi].id;
+        if (bg_id != 0 && bg_id < gpu_->bgs.size() && gpu_->bgs[bg_id]) {
+            wgpuRenderPassEncoderSetBindGroup(rp, gi, gpu_->bgs[bg_id], 0, nullptr);
+        }
+    }
+    if (desc.vertex_buffer && desc.vertex_buffer.id < gpu_->buffers.size() && gpu_->buffers[desc.vertex_buffer.id]) {
+        wgpuRenderPassEncoderSetVertexBuffer(rp, 0, gpu_->buffers[desc.vertex_buffer.id], 0, WGPU_WHOLE_SIZE);
+    }
+    if (desc.index_buffer && desc.index_buffer.id < gpu_->buffers.size() && gpu_->buffers[desc.index_buffer.id]) {
+        wgpuRenderPassEncoderSetIndexBuffer(rp, gpu_->buffers[desc.index_buffer.id], WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+        if (desc.indirect_buffer && desc.indirect_buffer.id < gpu_->buffers.size() && gpu_->buffers[desc.indirect_buffer.id]) {
+            wgpuRenderPassEncoderDrawIndexedIndirect(rp, gpu_->buffers[desc.indirect_buffer.id], desc.indirect_offset);
+        } else if (desc.index_count > 0) {
+            wgpuRenderPassEncoderDrawIndexed(rp, desc.index_count, desc.instance_count, 0, 0, 0);
+        }
+    }
+    wgpuRenderPassEncoderEnd(rp);
+    wgpuRenderPassEncoderRelease(rp);
+
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+
+    if (owns_color_view) wgpuTextureViewRelease(color_view);
+#endif
+    return {};
+}
+
+VoidResult RhiDevice::present_surface() noexcept {
+#if MOONLITE_HAS_WEBGPU && !defined(__EMSCRIPTEN__)
+    if (gpu_->surface && gpu_->surface_configured) {
+        wgpuSurfacePresent(gpu_->surface);
+    }
+    if (gpu_->current_surface_texture) {
+        wgpuTextureRelease(gpu_->current_surface_texture);
+        gpu_->current_surface_texture = nullptr;
+    }
+#endif
+    return {};
+}
+
+Result<std::vector<uint8_t>> RhiDevice::readback_buffer(RhiBufferHandle h, uint64_t offset, uint64_t size) noexcept {
+#if MOONLITE_HAS_WEBGPU && !defined(__EMSCRIPTEN__)
+    if (!gpu_->device || !gpu_->queue || !is_buffer_alive(h) ||
+        h.id >= gpu_->buffers.size() || !gpu_->buffers[h.id]) {
+        return make_error(ErrorCode::InvalidArgument, "cannot readback buffer without active WebGPU device");
+    }
+    const uint64_t aligned_sz = (size + 3ULL) & ~3ULL;
+    WGPUBufferDescriptor sbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    sbd.size = aligned_sz;
+    sbd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    WGPUBuffer staging = wgpuDeviceCreateBuffer(gpu_->device, &sbd);
+    if (!staging) return make_error(ErrorCode::InternalError, "staging buffer creation failed");
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, gpu_->buffers[h.id], offset, staging, 0, aligned_sz);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+
+    struct MapCtx { bool done{false}; WGPUMapAsyncStatus status{WGPUMapAsyncStatus_Error}; } ctx;
+    WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    mcb.userdata1 = &ctx;
+    mcb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void* ud1, void*) {
+        auto* c = static_cast<MapCtx*>(ud1);
+        c->status = status;
+        c->done = true;
+    };
+    WGPUFuture fut = wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, aligned_sz, mcb);
+#if MOONLITE_WEBGPU_WGPU_NATIVE
+    (void)fut;
+    while (!ctx.done) {
+        wgpuDevicePoll(gpu_->device, 1, nullptr);
+        wgpuInstanceProcessEvents(gpu_->instance);
+    }
+#else
+    WGPUFutureWaitInfo w{fut, 0};
+    wgpuInstanceWaitAny(gpu_->instance, 1, &w, UINT64_MAX);
+    while (!ctx.done) wgpuInstanceProcessEvents(gpu_->instance);
+#endif
+
+    std::vector<uint8_t> out(static_cast<size_t>(size));
+    if (ctx.status == WGPUMapAsyncStatus_Success) {
+        const void* mapped = wgpuBufferGetConstMappedRange(staging, 0, aligned_sz);
+        if (mapped) std::memcpy(out.data(), mapped, static_cast<size_t>(size));
+        wgpuBufferUnmap(staging);
+    }
+    wgpuBufferDestroy(staging);
+    wgpuBufferRelease(staging);
+    return out;
+#else
+    (void)h; (void)offset; (void)size;
+    return make_error(ErrorCode::UnsupportedVersion, "buffer readback requires native WebGPU");
+#endif
+}
+
+Result<std::vector<uint8_t>> RhiDevice::readback_texture_rgba8(RhiTextureHandle h) noexcept {
+#if MOONLITE_HAS_WEBGPU && !defined(__EMSCRIPTEN__)
+    if (!gpu_->device || !gpu_->queue || !is_texture_alive(h) ||
+        h.id >= gpu_->textures.size() || !gpu_->textures[h.id]) {
+        return make_error(ErrorCode::InvalidArgument, "cannot readback texture without active WebGPU device");
+    }
+    const auto& desc = textures_[h.id].desc;
+    const uint32_t unpadded_bpr = desc.width * 4u;
+    const uint32_t padded_bpr = (unpadded_bpr + 255u) & ~255u;
+    const uint64_t total_sz = static_cast<uint64_t>(padded_bpr) * desc.height;
+
+    WGPUBufferDescriptor sbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    sbd.size = total_sz;
+    sbd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    WGPUBuffer staging = wgpuDeviceCreateBuffer(gpu_->device, &sbd);
+    if (!staging) return make_error(ErrorCode::InternalError, "staging buffer creation failed");
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = gpu_->textures[h.id];
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = staging;
+    dst.layout.bytesPerRow = padded_bpr;
+    dst.layout.rowsPerImage = desc.height;
+    WGPUExtent3D extent{desc.width, desc.height, 1};
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+
+    struct MapCtx { bool done{false}; WGPUMapAsyncStatus status{WGPUMapAsyncStatus_Error}; } ctx;
+    WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    mcb.userdata1 = &ctx;
+    mcb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void* ud1, void*) {
+        auto* c = static_cast<MapCtx*>(ud1);
+        c->status = status;
+        c->done = true;
+    };
+    WGPUFuture fut = wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, total_sz, mcb);
+#if MOONLITE_WEBGPU_WGPU_NATIVE
+    (void)fut;
+    while (!ctx.done) {
+        wgpuDevicePoll(gpu_->device, 1, nullptr);
+        wgpuInstanceProcessEvents(gpu_->instance);
+    }
+#else
+    WGPUFutureWaitInfo w{fut, 0};
+    wgpuInstanceWaitAny(gpu_->instance, 1, &w, UINT64_MAX);
+    while (!ctx.done) wgpuInstanceProcessEvents(gpu_->instance);
+#endif
+
+    std::vector<uint8_t> out(static_cast<size_t>(unpadded_bpr) * desc.height);
+    if (ctx.status == WGPUMapAsyncStatus_Success) {
+        const auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(staging, 0, total_sz));
+        if (mapped) {
+            for (uint32_t row = 0; row < desc.height; ++row) {
+                std::memcpy(out.data() + size_t(row) * unpadded_bpr,
+                            mapped + size_t(row) * padded_bpr,
+                            unpadded_bpr);
+            }
+        }
+        wgpuBufferUnmap(staging);
+    }
+    wgpuBufferDestroy(staging);
+    wgpuBufferRelease(staging);
+    return out;
+#else
+    (void)h;
+    return make_error(ErrorCode::UnsupportedVersion, "texture readback requires native WebGPU");
+#endif
 }
 
 VoidResult RhiDevice::handle_device_lost() noexcept {
     ++stats_.device_generation;
     ++stats_.rebuild_count;
 
-    for (size_t i = 1; i < buffers_.size(); ++i) {
-        if (buffers_[i].alive) {
-            buffers_[i].device_gen = stats_.device_generation;
+#if MOONLITE_HAS_WEBGPU
+    if (stats_.webgpu_active && gpu_->instance) {
+        const auto saved_surface = gpu_->last_surface_desc;
+        gpu_->release_device_objects();
+        if (gpu_->queue) { wgpuQueueRelease(gpu_->queue); gpu_->queue = nullptr; }
+        if (gpu_->device) { wgpuDeviceRelease(gpu_->device); gpu_->device = nullptr; }
+        if (gpu_->adapter) { wgpuAdapterRelease(gpu_->adapter); gpu_->adapter = nullptr; }
+        stats_.webgpu_active = false;
+        if (auto r = initialize_webgpu(saved_surface); !r) {
+            return r;
         }
+    }
+#endif
+
+    for (size_t i = 1; i < buffers_.size(); ++i) {
+        if (buffers_[i].alive) buffers_[i].device_gen = stats_.device_generation;
     }
     for (size_t i = 1; i < textures_.size(); ++i) {
-        if (textures_[i].alive) {
-            textures_[i].device_gen = stats_.device_generation;
-        }
+        if (textures_[i].alive) textures_[i].device_gen = stats_.device_generation;
+    }
+    for (size_t i = 1; i < samplers_.size(); ++i) {
+        if (samplers_[i].alive) samplers_[i].device_gen = stats_.device_generation;
+    }
+    for (size_t i = 1; i < bgls_.size(); ++i) {
+        if (bgls_[i].alive) bgls_[i].device_gen = stats_.device_generation;
+    }
+    for (size_t i = 1; i < bgs_.size(); ++i) {
+        if (bgs_[i].alive) bgs_[i].device_gen = stats_.device_generation;
     }
     for (size_t i = 1; i < pipelines_.size(); ++i) {
-        if (pipelines_[i].ready) {
-            pipelines_[i].device_gen = stats_.device_generation;
-        }
+        if (pipelines_[i].ready) pipelines_[i].device_gen = stats_.device_generation;
     }
 
     if (on_reset_) {
@@ -114,9 +1135,7 @@ uint32_t RhiDevice::resource_generation(RhiBufferHandle h) const noexcept {
 }
 
 void RhiDevice::add_script_ref(uint32_t resource_id) noexcept {
-    if (resource_id != 0 && resource_id < textures_.size()) {
-        ++textures_[resource_id].script_refs;
-    }
+    if (resource_id != 0 && resource_id < textures_.size()) ++textures_[resource_id].script_refs;
 }
 
 void RhiDevice::release_script_ref(uint32_t resource_id) noexcept {
