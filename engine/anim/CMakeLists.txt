@@ -1,5 +1,6 @@
 add_library(moonlite_anim STATIC
     src/animation.cpp
+    src/animator.cpp
 )
 
 target_include_directories(moonlite_anim PUBLIC

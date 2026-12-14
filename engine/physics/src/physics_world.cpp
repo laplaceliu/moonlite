@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include <unordered_map>
 
 #if MOONLITE_ENABLE_JOLT
 #include <Jolt/Jolt.h>
@@ -18,10 +19,13 @@
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/PhysicsSettings.h>
@@ -220,6 +224,49 @@ JPH::ShapeRefC make_jph_shape(const BodyDesc& desc) noexcept {
     case ShapeType::Capsule:
         return new JPH::CapsuleShape(std::max(0.05f, desc.half_extents.y),
                                      std::max(0.05f, desc.half_extents.x));
+    case ShapeType::Mesh:
+        if (desc.mesh_vertices.size() >= 3 && desc.mesh_indices.size() >= 3) {
+            JPH::VertexList verts;
+            verts.reserve(desc.mesh_vertices.size());
+            for (const Vec3& v : desc.mesh_vertices) {
+                verts.push_back(JPH::Float3(v.x, v.y, v.z));
+            }
+            JPH::IndexedTriangleList tris;
+            const size_t tri_count = desc.mesh_indices.size() / 3;
+            tris.reserve(tri_count);
+            for (size_t i = 0; i < tri_count; ++i) {
+                const uint32_t i0 = desc.mesh_indices[i * 3 + 0];
+                const uint32_t i1 = desc.mesh_indices[i * 3 + 1];
+                const uint32_t i2 = desc.mesh_indices[i * 3 + 2];
+                if (i0 < verts.size() && i1 < verts.size() && i2 < verts.size()) {
+                    tris.push_back(JPH::IndexedTriangle(i0, i1, i2));
+                }
+            }
+            if (!tris.empty()) {
+                JPH::MeshShapeSettings settings(verts, tris);
+                auto res = settings.Create();
+                if (res.IsValid()) return res.Get();
+            }
+        }
+        return new JPH::BoxShape(JPH::Vec3(
+            std::max(0.05f, desc.half_extents.x),
+            std::max(0.05f, desc.half_extents.y),
+            std::max(0.05f, desc.half_extents.z)));
+    case ShapeType::ConvexHull:
+        if (desc.mesh_vertices.size() >= 4) {
+            JPH::Array<JPH::Vec3> pts;
+            pts.reserve(desc.mesh_vertices.size());
+            for (const Vec3& v : desc.mesh_vertices) {
+                pts.push_back(JPH::Vec3(v.x, v.y, v.z));
+            }
+            JPH::ConvexHullShapeSettings settings(pts);
+            auto res = settings.Create();
+            if (res.IsValid()) return res.Get();
+        }
+        return new JPH::BoxShape(JPH::Vec3(
+            std::max(0.05f, desc.half_extents.x),
+            std::max(0.05f, desc.half_extents.y),
+            std::max(0.05f, desc.half_extents.z)));
     case ShapeType::Box:
     default:
         return new JPH::BoxShape(JPH::Vec3(
@@ -228,6 +275,81 @@ JPH::ShapeRefC make_jph_shape(const BodyDesc& desc) noexcept {
             std::max(0.05f, desc.half_extents.z)));
     }
 }
+
+class MoonLiteContactListener final : public JPH::ContactListener {
+public:
+    void register_body(JPH::BodyID jph_id, uint32_t slot, EntityId entity) noexcept {
+        std::lock_guard lock(mutex_);
+        id_map_[jph_id.GetIndexAndSequenceNumber()] = {slot, entity};
+    }
+
+    void unregister_body(JPH::BodyID jph_id) noexcept {
+        std::lock_guard lock(mutex_);
+        id_map_.erase(jph_id.GetIndexAndSequenceNumber());
+    }
+
+    void OnContactAdded(const JPH::Body& inBody1, const JPH::Body& inBody2,
+                        const JPH::ContactManifold& inManifold,
+                        JPH::ContactSettings& /*ioSettings*/) override {
+        push_manifold_event(inBody1, inBody2, inManifold, CollisionEventType::Enter);
+    }
+
+    void OnContactPersisted(const JPH::Body& inBody1, const JPH::Body& inBody2,
+                            const JPH::ContactManifold& inManifold,
+                            JPH::ContactSettings& /*ioSettings*/) override {
+        push_manifold_event(inBody1, inBody2, inManifold, CollisionEventType::Stay);
+    }
+
+    void OnContactRemoved(const JPH::SubShapeIDPair& inSubShapePair) override {
+        std::lock_guard lock(mutex_);
+        CollisionEvent ev{};
+        ev.type = CollisionEventType::Exit;
+        if (auto it1 = id_map_.find(inSubShapePair.GetBody1ID().GetIndexAndSequenceNumber()); it1 != id_map_.end()) {
+            ev.body_a = it1->second.first;
+            ev.entity_a = it1->second.second;
+        }
+        if (auto it2 = id_map_.find(inSubShapePair.GetBody2ID().GetIndexAndSequenceNumber()); it2 != id_map_.end()) {
+            ev.body_b = it2->second.first;
+            ev.entity_b = it2->second.second;
+        }
+        events_.push_back(ev);
+    }
+
+    std::vector<CollisionEvent> drain() noexcept {
+        std::lock_guard lock(mutex_);
+        std::vector<CollisionEvent> out;
+        out.swap(events_);
+        return out;
+    }
+
+private:
+    void push_manifold_event(const JPH::Body& b1, const JPH::Body& b2,
+                             const JPH::ContactManifold& manifold,
+                             CollisionEventType type) noexcept {
+        CollisionEvent ev{};
+        ev.type = type;
+        const uint64_t ud1 = b1.GetUserData();
+        const uint64_t ud2 = b2.GetUserData();
+        ev.body_a = static_cast<uint32_t>(ud1 >> 32);
+        ev.entity_a = EntityId::from_bits(static_cast<uint32_t>(ud1 & 0xFFFFFFFFu));
+        ev.body_b = static_cast<uint32_t>(ud2 >> 32);
+        ev.entity_b = EntityId::from_bits(static_cast<uint32_t>(ud2 & 0xFFFFFFFFu));
+        ev.is_sensor = b1.IsSensor() || b2.IsSensor();
+        const JPH::RVec3 pt = !manifold.mRelativeContactPointsOn1.empty()
+                                  ? manifold.GetWorldSpaceContactPointOn1(0)
+                                  : manifold.mBaseOffset;
+        ev.point = from_jph(pt);
+        ev.normal = {manifold.mWorldSpaceNormal.GetX(), manifold.mWorldSpaceNormal.GetY(),
+                     manifold.mWorldSpaceNormal.GetZ()};
+        ev.impulse = std::max(0.0f, manifold.mPenetrationDepth);
+        std::lock_guard lock(mutex_);
+        events_.push_back(ev);
+    }
+
+    std::mutex mutex_;
+    std::vector<CollisionEvent> events_;
+    std::unordered_map<uint32_t, std::pair<uint32_t, EntityId>> id_map_;
+};
 
 } // namespace
 
@@ -249,6 +371,7 @@ struct PhysicsWorld::Impl {
     BPLayerInterfaceImpl bp_layer_interface;
     ObjectVsBroadPhaseLayerFilterImpl obj_vs_bp_filter;
     ObjectLayerPairFilterImpl obj_pair_filter;
+    MoonLiteContactListener contact_listener;
     JPH::PhysicsSystem system;
     std::vector<BodyRecord> bodies{BodyRecord{}};
     bool initialized{false};
@@ -261,12 +384,14 @@ struct PhysicsWorld::Impl {
         constexpr uint32_t kMaxContactConstraints = 2048;
         system.Init(kMaxBodies, kNumBodyMutexes, kMaxBodyPairs, kMaxContactConstraints,
                     bp_layer_interface, obj_vs_bp_filter, obj_pair_filter);
+        system.SetContactListener(&contact_listener);
         system.SetGravity(JPH::Vec3(0.0f, -9.81f, 0.0f));
         initialized = true;
     }
 
     ~Impl() noexcept {
         if (initialized) {
+            system.SetContactListener(nullptr);
             JPH::BodyInterface& bi = system.GetBodyInterfaceNoLock();
             for (size_t i = 1; i < bodies.size(); ++i) {
                 if (bodies[i].alive) {
@@ -346,6 +471,7 @@ uint32_t PhysicsWorld::create_body(const BodyDesc& desc) noexcept {
         jph_motion = JPH::EMotionType::Kinematic;
     }
 
+    const uint32_t slot = static_cast<uint32_t>(impl_->bodies.size());
     JPH::BodyCreationSettings bcs(
         make_jph_shape(desc),
         to_jph(desc.position),
@@ -353,6 +479,11 @@ uint32_t PhysicsWorld::create_body(const BodyDesc& desc) noexcept {
         jph_motion,
         layer);
     bcs.mRestitution = desc.restitution;
+    bcs.mIsSensor = desc.is_sensor;
+    if (desc.is_sensor) {
+        bcs.mCollideKinematicVsNonDynamic = true;
+    }
+    bcs.mUserData = (static_cast<uint64_t>(slot) << 32) | static_cast<uint64_t>(desc.entity.to_bits());
     if (desc.motion == MotionType::Dynamic && desc.mass > 0.0f) {
         bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
         bcs.mMassPropertiesOverride.mMass = desc.mass;
@@ -362,8 +493,8 @@ uint32_t PhysicsWorld::create_body(const BodyDesc& desc) noexcept {
     JPH::BodyID jph_id = bi.CreateAndAddBody(bcs, desc.motion == MotionType::Static ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
     if (jph_id.IsInvalid()) return 0;
 
-    const uint32_t slot = static_cast<uint32_t>(impl_->bodies.size());
     impl_->bodies.push_back(Impl::BodyRecord{jph_id, desc.entity, true});
+    impl_->contact_listener.register_body(jph_id, slot, desc.entity);
     return slot;
 }
 
@@ -371,6 +502,7 @@ void PhysicsWorld::destroy_body(uint32_t body_id) noexcept {
     if (body_id == 0 || body_id >= impl_->bodies.size()) return;
     auto& rec = impl_->bodies[body_id];
     if (!rec.alive) return;
+    impl_->contact_listener.unregister_body(rec.jph_id);
     JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
     bi.RemoveBody(rec.jph_id);
     bi.DestroyBody(rec.jph_id);
@@ -382,9 +514,30 @@ void PhysicsWorld::set_linear_velocity(uint32_t body_id, const Vec3& v) noexcept
     impl_->system.GetBodyInterface().SetLinearVelocity(impl_->bodies[body_id].jph_id, to_jph3(v));
 }
 
+void PhysicsWorld::set_angular_velocity(uint32_t body_id, const Vec3& w) noexcept {
+    if (body_id == 0 || body_id >= impl_->bodies.size() || !impl_->bodies[body_id].alive) return;
+    impl_->system.GetBodyInterface().SetAngularVelocity(impl_->bodies[body_id].jph_id, to_jph3(w));
+}
+
+void PhysicsWorld::add_force(uint32_t body_id, const Vec3& force) noexcept {
+    if (body_id == 0 || body_id >= impl_->bodies.size() || !impl_->bodies[body_id].alive) return;
+    impl_->system.GetBodyInterface().AddForce(impl_->bodies[body_id].jph_id, to_jph3(force));
+}
+
+void PhysicsWorld::add_impulse(uint32_t body_id, const Vec3& impulse) noexcept {
+    if (body_id == 0 || body_id >= impl_->bodies.size() || !impl_->bodies[body_id].alive) return;
+    impl_->system.GetBodyInterface().AddImpulse(impl_->bodies[body_id].jph_id, to_jph3(impulse));
+}
+
 Vec3 PhysicsWorld::get_position(uint32_t body_id) const noexcept {
     if (body_id == 0 || body_id >= impl_->bodies.size() || !impl_->bodies[body_id].alive) return {};
     return from_jph(impl_->system.GetBodyInterface().GetPosition(impl_->bodies[body_id].jph_id));
+}
+
+Vec3 PhysicsWorld::get_linear_velocity(uint32_t body_id) const noexcept {
+    if (body_id == 0 || body_id >= impl_->bodies.size() || !impl_->bodies[body_id].alive) return {};
+    const JPH::Vec3 v = impl_->system.GetBodyInterface().GetLinearVelocity(impl_->bodies[body_id].jph_id);
+    return Vec3{v.GetX(), v.GetY(), v.GetZ()};
 }
 
 void PhysicsWorld::step(float dt, JobSystem* /*jobs*/) noexcept {
@@ -407,6 +560,10 @@ void PhysicsWorld::sync_to_ecs(EcsWorld& world) noexcept {
             t->dirty = 1;
         }
     }
+}
+
+std::vector<CollisionEvent> PhysicsWorld::drain_collision_events() noexcept {
+    return impl_->contact_listener.drain();
 }
 
 void PhysicsWorld::raycast_batch(std::span<const RayQuery> queries, std::span<RaycastHit> out_hits, JobSystem* jobs) const noexcept {
@@ -523,9 +680,14 @@ PhysicsWorld::~PhysicsWorld() noexcept = default;
 uint32_t PhysicsWorld::create_body(const BodyDesc&) noexcept { return 0; }
 void PhysicsWorld::destroy_body(uint32_t) noexcept {}
 void PhysicsWorld::set_linear_velocity(uint32_t, const Vec3&) noexcept {}
+void PhysicsWorld::set_angular_velocity(uint32_t, const Vec3&) noexcept {}
+void PhysicsWorld::add_force(uint32_t, const Vec3&) noexcept {}
+void PhysicsWorld::add_impulse(uint32_t, const Vec3&) noexcept {}
 Vec3 PhysicsWorld::get_position(uint32_t) const noexcept { return {}; }
+Vec3 PhysicsWorld::get_linear_velocity(uint32_t) const noexcept { return {}; }
 void PhysicsWorld::step(float, JobSystem*) noexcept {}
 void PhysicsWorld::sync_to_ecs(EcsWorld&) noexcept {}
+std::vector<CollisionEvent> PhysicsWorld::drain_collision_events() noexcept { return {}; }
 void PhysicsWorld::raycast_batch(std::span<const RayQuery>, std::span<RaycastHit>, JobSystem*) const noexcept {}
 uint32_t PhysicsWorld::overlap_sphere(const OverlapQuery&, std::span<uint32_t>) const noexcept { return 0; }
 void PhysicsWorld::sweep_batch(std::span<const SweepQuery>, std::span<RaycastHit>) const noexcept {}

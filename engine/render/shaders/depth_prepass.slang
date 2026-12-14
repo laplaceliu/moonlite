@@ -9,6 +9,7 @@ struct InstanceInput {
     float4 boundingSphere;
     float4 colorRoughness;
     float4 emissiveMetal;
+    float4 extraParams;
 };
 
 struct VertexInput {

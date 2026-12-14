@@ -143,6 +143,47 @@ struct MoonLiteEngine::ScriptBridge final : script::IScriptEngineBridge, script:
         return static_cast<bool>(self->host_.send_multiplayer_message(channel, data));
     }
 
+    uint32_t bridge_add_rigidbody(EntityId entity, uint8_t shape_type, uint8_t motion_type,
+                                  float hx, float hy, float hz, float mass, bool is_sensor) noexcept override {
+        physics::BodyDesc desc{};
+        desc.entity = entity;
+        desc.shape = shape_type <= 4 ? static_cast<physics::ShapeType>(shape_type) : physics::ShapeType::Box;
+        desc.motion = motion_type <= 2 ? static_cast<physics::MotionType>(motion_type) : physics::MotionType::Dynamic;
+        desc.half_extents = {hx, hy, hz};
+        desc.mass = mass;
+        desc.is_sensor = is_sensor;
+        if (const Transform* tr = self->world_.try_get<Transform>(entity)) {
+            desc.position = tr->position;
+            desc.rotation = tr->rotation;
+        }
+        return self->physics_.create_body(desc);
+    }
+
+    void bridge_apply_impulse(uint32_t body_id, float ix, float iy, float iz) noexcept override {
+        self->physics_.add_impulse(body_id, {ix, iy, iz});
+    }
+
+    void bridge_set_velocity(uint32_t body_id, float vx, float vy, float vz) noexcept override {
+        self->physics_.set_linear_velocity(body_id, {vx, vy, vz});
+    }
+
+    uint32_t bridge_poll_collisions(std::span<script::CollisionPacket> out_events) noexcept override {
+        const size_t n = std::min(out_events.size(), self->pending_script_collisions_.size());
+        for (size_t i = 0; i < n; ++i) {
+            const auto& ev = self->pending_script_collisions_[i];
+            out_events[i].entity_a_bits = static_cast<uint32_t>(ev.entity_a.to_bits());
+            out_events[i].entity_b_bits = static_cast<uint32_t>(ev.entity_b.to_bits());
+            out_events[i].body_a = ev.body_a;
+            out_events[i].body_b = ev.body_b;
+            out_events[i].point[0] = ev.point.x;
+            out_events[i].point[1] = ev.point.y;
+            out_events[i].point[2] = ev.point.z;
+            out_events[i].event_flags = static_cast<uint32_t>(ev.type) | (ev.is_sensor ? 4u : 0u);
+        }
+        self->pending_script_collisions_.clear();
+        return static_cast<uint32_t>(n);
+    }
+
     // ResourceHandleTarget for script mesh handles
     void add_script_ref(uint32_t resource_id) noexcept override {
         if (resource_id < mesh_refs_.size()) ++mesh_refs_[resource_id];
@@ -167,6 +208,7 @@ MoonLiteEngine::MoonLiteEngine(platform::PlatformHost& host, EngineConfig cfg) n
       config_(cfg),
       jobs_(0, cfg.single_threaded),
       loop_(cfg.loop_config),
+      assets_(vfs_, task_graph_),
       world_(&memory_.slab()),
       rhi_(cfg.adapter_caps),
       physics_(&jobs_),
@@ -208,6 +250,7 @@ VoidResult MoonLiteEngine::initialize() noexcept {
         return r;
     }
 
+    input_actions_.register_default_actions();
     log_message(LogLevel::Info, "MoonLite", "Engine initialized");
     return {};
 }
@@ -247,6 +290,7 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
     luau_->reset_frame_alloc_stats();
     rhi_.reset_frame_counters();
     task_graph_.tick();
+    input_actions_.update(host_.input_state());
 
     const auto vp = host_.viewport();
     const uint32_t width = vp.width > 0 ? vp.width : 1280;
@@ -258,6 +302,7 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
         [&](double fixed_dt) {
             // Synchronization point: PreUpdate
             if (phase_cb_) phase_cb_(SystemPhase::PreUpdate, fixed_dt);
+            event_bus_.dispatch_all();
             world_.flush_commands();
 
             if (has_entry_module_) {
@@ -272,7 +317,17 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
             physics_.step(static_cast<float>(fixed_dt), &jobs_);
             physics_.sync_to_ecs(world_);
 
+            // Drain Jolt ContactListener events into EventBus and script buffer queue
+            auto collisions = physics_.drain_collision_events();
+            for (const auto& ev : collisions) {
+                event_bus_.publish(ev);
+                if (pending_script_collisions_.size() < 256) {
+                    pending_script_collisions_.push_back(ev);
+                }
+            }
+
             // Synchronization point: PostPhysics
+            event_bus_.dispatch_all();
             if (phase_cb_) phase_cb_(SystemPhase::PostPhysics, fixed_dt);
             world_.flush_commands();
         },

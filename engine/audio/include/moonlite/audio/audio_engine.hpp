@@ -1,8 +1,10 @@
 #pragma once
 
+#include "moonlite/core/error.hpp"
 #include "moonlite/core/math.hpp"
 #include "moonlite/script/resource_handle.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +12,24 @@
 #include <vector>
 
 namespace moonlite::audio {
+
+enum class AudioBus : uint8_t {
+    Master = 0,
+    Sfx = 1,
+    Bgm = 2,
+    Voice = 3,
+};
+
+struct AudioClipAsset {
+    uint32_t sample_rate{48000};
+    uint16_t channels{1};
+    std::vector<float> samples; // Normalized [-1, 1] mono or interleaved stereo
+
+    static Result<AudioClipAsset> decode_wav(std::span<const std::byte> wav_bytes) noexcept;
+    static std::vector<std::byte> encode_wav(std::span<const int16_t> pcm,
+                                             uint32_t sample_rate = 48000,
+                                             uint16_t channels = 1) noexcept;
+};
 
 // Lock-free SPSC ring buffer compatible with AudioWorklet + SharedArrayBuffer (engine_design.md §4.3)
 template <size_t CapacitySamples>
@@ -90,16 +110,26 @@ struct SoundEmitterDesc {
     float outer_cone_gain{0.25f};
     float reverb_send{0.15f};
     float gain{1.0f};
-    float frequency_hz{440.0f}; // Fallback synth / test tone when streaming=false
+    float frequency_hz{440.0f}; // Fallback synth / test tone when streaming=false & clip_id=0
     bool streaming{false};
+    AudioBus bus{AudioBus::Sfx};
+    uint32_t clip_id{0};        // >0 => plays registered AudioClipAsset
+    bool loop_clip{false};
 };
 
-// Spatial 3D Audio Engine with AudioWorklet/SAB ring buffer, streaming decoder, attenuation, cone, and reverb bus
+// Spatial 3D Audio Engine with AudioWorklet ring bridge, WAV clips, IMA-ADPCM streaming, AudioBuses, cone attenuation & reverb
 class AudioEngine : public script::ResourceHandleTarget {
 public:
     explicit AudioEngine(uint32_t sample_rate = 48000) noexcept : sample_rate_(sample_rate) {}
 
     bool register_web_audioworklet() noexcept;
+
+    uint32_t register_clip(AudioClipAsset clip) noexcept;
+    uint32_t play_one_shot(uint32_t clip_id, const Vec3& position, float gain = 1.0f, AudioBus bus = AudioBus::Sfx) noexcept;
+
+    void set_bus_volume(AudioBus bus, float volume) noexcept;
+    void set_bus_muted(AudioBus bus, bool muted) noexcept;
+    float bus_volume(AudioBus bus) const noexcept;
 
     uint32_t create_emitter(const SoundEmitterDesc& desc) noexcept;
     uint32_t create_streaming_emitter(SoundEmitterDesc desc,
@@ -114,7 +144,7 @@ public:
                                       float& out_left,
                                       float& out_right) noexcept;
 
-    // Mix `frame_count` stereo frames into `out_interleaved` and push to SAB ring buffer
+    // Mix `frame_count` stereo frames into `out_interleaved` and push to SAB / WebAudio ring
     void mix_and_submit(std::span<float> out_interleaved_stereo) noexcept;
 
     SpscAudioRingBuffer<16384>& output_ring() noexcept { return ring_; }
@@ -129,13 +159,19 @@ private:
     struct EmitterSlot {
         SoundEmitterDesc desc;
         double phase{0.0};
+        size_t clip_cursor{0};
         AudioStreamDecoder stream;
         bool alive{false};
         uint32_t script_refs{0};
     };
 
+    float effective_bus_gain(AudioBus bus) const noexcept;
+
     uint32_t sample_rate_{48000};
     SpatialListener listener_{};
+    std::array<float, 4> bus_volumes_{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<bool, 4> bus_muted_{false, false, false, false};
+    std::vector<AudioClipAsset> clips_{AudioClipAsset{}}; // 0 = invalid
     std::vector<EmitterSlot> emitters_{EmitterSlot{}};
     SpscAudioRingBuffer<16384> ring_;
     float reverb_delay_[4096]{};

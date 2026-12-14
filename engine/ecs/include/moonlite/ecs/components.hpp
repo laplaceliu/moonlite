@@ -95,6 +95,8 @@ struct RenderMaterial {
     float roughness{0.42f};
     Vec3 emissive{0.0f, 0.0f, 0.0f};
     float metallic{0.25f};
+    float alpha{1.0f};
+    uint32_t bone_index{0};
 };
 
 } // namespace moonlite

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
@@ -115,51 +116,196 @@ float AudioStreamDecoder::next_sample() noexcept {
     return static_cast<float>(predictor_) / 32768.0f;
 }
 
+#if defined(__EMSCRIPTEN__)
+EM_JS(int, ml_web_init_audioworklet, (int sample_rate), {
+    if (typeof window === 'undefined' || typeof AudioContext === 'undefined' || typeof AudioWorkletNode === 'undefined') {
+        return 0;
+    }
+    if (window.__moonliteWorkletRegistered) return 1;
+    window.__moonliteWorkletRegistered = true;
+    const workletCode =
+        "class MoonLiteWorkletProcessor extends AudioWorkletProcessor {" +
+        "  constructor() { super(); this.q = []; this.off = 0; this.port.onmessage = (e) => { if (e.data) this.q.push(e.data); }; }" +
+        "  process(inputs, outputs) {" +
+        "    const out = outputs[0]; if (!out || out.length < 2) return true;" +
+        "    const L = out[0], R = out[1]; L.fill(0); R.fill(0);" +
+        "    let fi = 0;" +
+        "    while (fi < L.length && this.q.length > 0) {" +
+        "      const buf = this.q[0];" +
+        "      const avail = (buf.length - this.off) >> 1;" +
+        "      const n = Math.min(L.length - fi, avail);" +
+        "      for (let i = 0; i < n; ++i) { L[fi + i] = buf[this.off + i * 2]; R[fi + i] = buf[this.off + i * 2 + 1]; }" +
+        "      fi += n; this.off += n * 2;" +
+        "      if (this.off >= buf.length) { this.q.shift(); this.off = 0; }" +
+        "    }" +
+        "    return true;" +
+        "  }" +
+        "}" +
+        "registerProcessor('moonlite-mixer', MoonLiteWorkletProcessor);";
+    try {
+        const ctx = new AudioContext({ sampleRate: sample_rate });
+        const resumeCtx = () => { if (ctx.state === 'suspended') ctx.resume().catch(() => {}); };
+        window.addEventListener('pointerdown', resumeCtx, { passive: true });
+        window.addEventListener('keydown', resumeCtx, { passive: true });
+        const blob = new Blob([workletCode], { type: 'application/javascript' });
+        const url = URL.createObjectURL(blob);
+        ctx.audioWorklet.addModule(url).then(() => {
+            const node = new AudioWorkletNode(ctx, 'moonlite-mixer', { outputChannelCount: [2] });
+            node.connect(ctx.destination);
+            window.__moonliteAudioCtx = ctx;
+            window.__moonliteAudioNode = node;
+        }).catch(() => {});
+        return 1;
+    } catch (e) {
+        return 0;
+    }
+});
+
+EM_JS(void, ml_web_push_audio_chunk, (const float* ptr, int float_count), {
+    if (typeof window === 'undefined' || !window.__moonliteAudioNode) return;
+    const copy = new Float32Array(float_count);
+    copy.set(HEAPF32.subarray(ptr >> 2, (ptr >> 2) + float_count));
+    window.__moonliteAudioNode.port.postMessage(copy, [copy.buffer]);
+});
+#endif
+
+Result<AudioClipAsset> AudioClipAsset::decode_wav(std::span<const std::byte> wav_bytes) noexcept {
+    if (wav_bytes.size() < 44) {
+        return make_error(ErrorCode::InvalidFormat, "WAV buffer too small");
+    }
+    auto rd16 = [&](size_t off) -> uint16_t {
+        return static_cast<uint16_t>(uint8_t(wav_bytes[off]) | (uint8_t(wav_bytes[off + 1]) << 8));
+    };
+    auto rd32 = [&](size_t off) -> uint32_t {
+        return uint32_t(uint8_t(wav_bytes[off])) |
+               (uint32_t(uint8_t(wav_bytes[off + 1])) << 8) |
+               (uint32_t(uint8_t(wav_bytes[off + 2])) << 16) |
+               (uint32_t(uint8_t(wav_bytes[off + 3])) << 24);
+    };
+    if (std::memcmp(wav_bytes.data(), "RIFF", 4) != 0 || std::memcmp(wav_bytes.data() + 8, "WAVE", 4) != 0) {
+        return make_error(ErrorCode::InvalidFormat, "invalid RIFF/WAVE signature");
+    }
+
+    AudioClipAsset clip;
+    uint16_t bits_per_sample = 16;
+    bool found_fmt = false;
+    bool found_data = false;
+    size_t pos = 12;
+    while (pos + 8 <= wav_bytes.size()) {
+        const uint32_t chunk_sz = rd32(pos + 4);
+        const size_t data_off = pos + 8;
+        if (data_off + chunk_sz > wav_bytes.size()) break;
+
+        if (std::memcmp(wav_bytes.data() + pos, "fmt ", 4) == 0 && chunk_sz >= 16) {
+            const uint16_t audio_fmt = rd16(data_off + 0);
+            clip.channels = rd16(data_off + 2);
+            clip.sample_rate = rd32(data_off + 4);
+            bits_per_sample = rd16(data_off + 14);
+            if (audio_fmt != 1 || bits_per_sample != 16 || (clip.channels != 1 && clip.channels != 2)) {
+                return make_error(ErrorCode::UnsupportedVersion, "only PCM16 mono/stereo WAV supported");
+            }
+            found_fmt = true;
+        } else if (std::memcmp(wav_bytes.data() + pos, "data", 4) == 0) {
+            const size_t sample_count = chunk_sz / 2;
+            clip.samples.resize(sample_count);
+            for (size_t i = 0; i < sample_count; ++i) {
+                const int16_t s = static_cast<int16_t>(rd16(data_off + i * 2));
+                clip.samples[i] = static_cast<float>(s) / 32768.0f;
+            }
+            found_data = true;
+            break;
+        }
+        pos = data_off + chunk_sz + (chunk_sz & 1u);
+    }
+    if (!found_fmt || !found_data) {
+        return make_error(ErrorCode::InvalidFormat, "WAV missing fmt or data chunk");
+    }
+    return clip;
+}
+
+std::vector<std::byte> AudioClipAsset::encode_wav(std::span<const int16_t> pcm,
+                                                  uint32_t sample_rate,
+                                                  uint16_t channels) noexcept {
+    const uint32_t data_bytes = static_cast<uint32_t>(pcm.size() * sizeof(int16_t));
+    const uint32_t riff_sz = 36u + data_bytes;
+    const uint32_t byte_rate = sample_rate * channels * 2u;
+    const uint16_t block_align = static_cast<uint16_t>(channels * 2u);
+    std::vector<std::byte> out(44 + data_bytes);
+    auto wr16 = [&](size_t off, uint16_t v) {
+        out[off] = static_cast<std::byte>(v & 0xFF);
+        out[off + 1] = static_cast<std::byte>((v >> 8) & 0xFF);
+    };
+    auto wr32 = [&](size_t off, uint32_t v) {
+        for (int i = 0; i < 4; ++i) out[off + i] = static_cast<std::byte>((v >> (i * 8)) & 0xFF);
+    };
+    std::memcpy(out.data(), "RIFF", 4);
+    wr32(4, riff_sz);
+    std::memcpy(out.data() + 8, "WAVEfmt ", 8);
+    wr32(16, 16u);
+    wr16(20, 1u);
+    wr16(22, channels);
+    wr32(24, sample_rate);
+    wr32(28, byte_rate);
+    wr16(32, block_align);
+    wr16(34, 16u);
+    std::memcpy(out.data() + 36, "data", 4);
+    wr32(40, data_bytes);
+    if (data_bytes > 0) {
+        std::memcpy(out.data() + 44, pcm.data(), data_bytes);
+    }
+    return out;
+}
+
 bool AudioEngine::register_web_audioworklet() noexcept {
 #if defined(__EMSCRIPTEN__)
-    const int ok = EM_ASM_INT({
-        if (typeof window === 'undefined' || typeof AudioContext === 'undefined' || typeof AudioWorkletNode === 'undefined') {
-            return 0;
-        }
-        if (window.__moonliteWorkletRegistered) return 1;
-        window.__moonliteWorkletRegistered = true;
-        const workletCode = `
-            class MoonLiteWorkletProcessor extends AudioWorkletProcessor {
-                process(inputs, outputs) {
-                    const out = outputs[0];
-                    if (out && out.length >= 2) {
-                        out[0].fill(0);
-                        out[1].fill(0);
-                    }
-                    return true;
-                }
-            }
-            registerProcessor('moonlite-mixer', MoonLiteWorkletProcessor);
-        `;
-        try {
-            const ctx = new AudioContext({ sampleRate: $0 });
-            const blob = new Blob([workletCode], { type: 'application/javascript' });
-            const url = URL.createObjectURL(blob);
-            ctx.audioWorklet.addModule(url).then(() => {
-                const node = new AudioWorkletNode(ctx, 'moonlite-mixer', { outputChannelCount: [2] });
-                node.connect(ctx.destination);
-                window.__moonliteAudioCtx = ctx;
-                window.__moonliteAudioNode = node;
-            }).catch(() => {});
-            return 1;
-        } catch (e) {
-            return 0;
-        }
-    }, static_cast<int>(sample_rate_));
-    return ok != 0;
+    return ml_web_init_audioworklet(static_cast<int>(sample_rate_)) != 0;
 #else
     return false;
 #endif
 }
 
+uint32_t AudioEngine::register_clip(AudioClipAsset clip) noexcept {
+    const uint32_t id = static_cast<uint32_t>(clips_.size());
+    clips_.push_back(std::move(clip));
+    return id;
+}
+
+uint32_t AudioEngine::play_one_shot(uint32_t clip_id, const Vec3& position, float gain, AudioBus bus) noexcept {
+    if (clip_id == 0 || clip_id >= clips_.size()) return 0;
+    SoundEmitterDesc desc{};
+    desc.position = position;
+    desc.gain = gain;
+    desc.bus = bus;
+    desc.clip_id = clip_id;
+    desc.loop_clip = false;
+    return create_emitter(desc);
+}
+
+void AudioEngine::set_bus_volume(AudioBus bus, float volume) noexcept {
+    const size_t idx = static_cast<size_t>(bus);
+    if (idx < bus_volumes_.size()) bus_volumes_[idx] = std::clamp(volume, 0.0f, 2.0f);
+}
+
+void AudioEngine::set_bus_muted(AudioBus bus, bool muted) noexcept {
+    const size_t idx = static_cast<size_t>(bus);
+    if (idx < bus_muted_.size()) bus_muted_[idx] = muted;
+}
+
+float AudioEngine::bus_volume(AudioBus bus) const noexcept {
+    const size_t idx = static_cast<size_t>(bus);
+    return (idx < bus_volumes_.size()) ? bus_volumes_[idx] : 1.0f;
+}
+
+float AudioEngine::effective_bus_gain(AudioBus bus) const noexcept {
+    if (bus_muted_[0]) return 0.0f;
+    const size_t idx = static_cast<size_t>(bus);
+    if (idx >= bus_volumes_.size() || bus_muted_[idx]) return 0.0f;
+    return (idx == 0) ? bus_volumes_[0] : (bus_volumes_[0] * bus_volumes_[idx]);
+}
+
 uint32_t AudioEngine::create_emitter(const SoundEmitterDesc& desc) noexcept {
     const uint32_t id = static_cast<uint32_t>(emitters_.size());
-    emitters_.push_back(EmitterSlot{desc, 0.0, {}, true, 0});
+    emitters_.push_back(EmitterSlot{desc, 0.0, 0, {}, true, 0});
     return id;
 }
 
@@ -232,12 +378,38 @@ void AudioEngine::mix_and_submit(std::span<float> out_interleaved_stereo) noexce
         for (size_t i = 1; i < emitters_.size(); ++i) {
             auto& e = emitters_[i];
             if (!e.alive) continue;
+            const float bg = effective_bus_gain(e.desc.bus);
+            if (bg <= 1e-5f) continue;
+
             float gl = 0.0f, gr = 0.0f;
             compute_spatial_gains(listener_, e.desc, gl, gr);
+            gl *= bg;
+            gr *= bg;
 
             float sample = 0.0f;
-            if (e.desc.streaming) {
+            if (e.desc.clip_id > 0 && e.desc.clip_id < clips_.size()) {
+                const auto& clip = clips_[e.desc.clip_id];
+                if (clip.samples.empty()) {
+                    e.alive = false;
+                    continue;
+                }
+                if (e.clip_cursor >= clip.samples.size()) {
+                    if (e.desc.loop_clip) {
+                        e.clip_cursor = 0;
+                    } else {
+                        e.alive = false;
+                        continue;
+                    }
+                }
+                if (clip.channels == 2 && e.clip_cursor + 1 < clip.samples.size()) {
+                    sample = 0.5f * (clip.samples[e.clip_cursor] + clip.samples[e.clip_cursor + 1]);
+                    e.clip_cursor += 2;
+                } else {
+                    sample = clip.samples[e.clip_cursor++];
+                }
+            } else if (e.desc.streaming) {
                 sample = e.stream.next_sample();
+                if (e.stream.finished()) e.alive = false;
             } else {
                 sample = static_cast<float>(std::sin(e.phase * 6.28318530718));
                 e.phase += static_cast<double>(e.desc.frequency_hz) * inv_sr;
@@ -258,6 +430,11 @@ void AudioEngine::mix_and_submit(std::span<float> out_interleaved_stereo) noexce
     }
 
     ring_.push(out_interleaved_stereo);
+#if defined(__EMSCRIPTEN__)
+    if (!out_interleaved_stereo.empty()) {
+        ml_web_push_audio_chunk(out_interleaved_stereo.data(), static_cast<int>(out_interleaved_stereo.size()));
+    }
+#endif
 }
 
 void AudioEngine::add_script_ref(uint32_t resource_id) noexcept {

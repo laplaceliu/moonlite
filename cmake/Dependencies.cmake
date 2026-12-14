@@ -203,18 +203,16 @@ else()
     target_compile_definitions(moonlite_zstd INTERFACE MOONLITE_HAS_ZSTD=1)
 endif()
 
-# ---------------- 7. stb (PNG/JPEG/TGA Image Decoding for Forge) ----------------
-if(MOONLITE_BUILD_TOOLS OR MOONLITE_BUILD_TESTS)
-    FetchContent_Declare(
-        stb
-        GIT_REPOSITORY https://github.com/nothings/stb.git
-        GIT_TAG master
-        GIT_SHALLOW TRUE
-    )
-    FetchContent_GetProperties(stb)
-    if(NOT stb_POPULATED)
-        FetchContent_Populate(stb)
-    endif()
-    add_library(moonlite_stb INTERFACE)
-    target_include_directories(moonlite_stb INTERFACE "${stb_SOURCE_DIR}")
+# ---------------- 7. stb (stb_image for Forge + stb_truetype for FontAtlas) ----------------
+FetchContent_Declare(
+    stb
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+FetchContent_GetProperties(stb)
+if(NOT stb_POPULATED)
+    FetchContent_Populate(stb)
 endif()
+add_library(moonlite_stb INTERFACE)
+target_include_directories(moonlite_stb INTERFACE "${stb_SOURCE_DIR}")

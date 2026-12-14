@@ -15,6 +15,8 @@ enum class ShapeType : uint8_t {
     Sphere = 0,
     Box = 1,
     Capsule = 2,
+    Mesh = 3,
+    ConvexHull = 4,
 };
 
 enum class MotionType : uint8_t {
@@ -32,6 +34,27 @@ struct BodyDesc {
     Vec3 half_extents{0.5f, 0.5f, 0.5f}; // Sphere: x=radius; Capsule: x=radius, y=half_height
     float mass{1.0f};
     float restitution{0.2f};
+    bool is_sensor{false};
+    std::vector<Vec3> mesh_vertices{};
+    std::vector<uint32_t> mesh_indices{};
+};
+
+enum class CollisionEventType : uint8_t {
+    Enter = 0,
+    Stay = 1,
+    Exit = 2,
+};
+
+struct CollisionEvent {
+    EntityId entity_a{EntityId::null()};
+    EntityId entity_b{EntityId::null()};
+    uint32_t body_a{0};
+    uint32_t body_b{0};
+    Vec3 point{0.0f, 0.0f, 0.0f};
+    Vec3 normal{0.0f, 1.0f, 0.0f};
+    float impulse{0.0f};
+    CollisionEventType type{CollisionEventType::Enter};
+    bool is_sensor{false};
 };
 
 struct RaycastHit {
@@ -86,10 +109,15 @@ public:
     uint32_t create_body(const BodyDesc& desc) noexcept;
     void destroy_body(uint32_t body_id) noexcept;
     void set_linear_velocity(uint32_t body_id, const Vec3& v) noexcept;
+    void set_angular_velocity(uint32_t body_id, const Vec3& w) noexcept;
+    void add_force(uint32_t body_id, const Vec3& force) noexcept;
+    void add_impulse(uint32_t body_id, const Vec3& impulse) noexcept;
     Vec3 get_position(uint32_t body_id) const noexcept;
+    Vec3 get_linear_velocity(uint32_t body_id) const noexcept;
 
     void step(float dt, JobSystem* jobs = nullptr) noexcept;
     void sync_to_ecs(EcsWorld& world) noexcept;
+    std::vector<CollisionEvent> drain_collision_events() noexcept;
 
     // Batch Query APIs (eliminates per-ray FFI overhead from Luau)
     void raycast_batch(std::span<const RayQuery> queries, std::span<RaycastHit> out_hits, JobSystem* jobs = nullptr) const noexcept;

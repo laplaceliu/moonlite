@@ -40,6 +40,7 @@ def main():
         ("kGpuSwarmRenderWgsl", os.path.join(args.shader_dir, "gpu_swarm_render.slang"), None, "gpu_swarm_render"),
         ("kGpuBulletsSimWgsl", os.path.join(args.shader_dir, "gpu_bullets_sim.slang"), "cs_main", "gpu_bullets_sim"),
         ("kGpuBulletsRenderWgsl", os.path.join(args.shader_dir, "gpu_bullets_render.slang"), None, "gpu_bullets_render"),
+        ("kSkyboxWgsl", os.path.join(args.shader_dir, "skybox.slang"), None, "skybox"),
     ]
 
     lines = [

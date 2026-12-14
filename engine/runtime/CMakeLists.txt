@@ -1,5 +1,7 @@
 add_library(moonlite_runtime STATIC
+    src/asset_manager.cpp
     src/engine.cpp
+    src/scene_manager.cpp
 )
 
 target_include_directories(moonlite_runtime PUBLIC
@@ -17,6 +19,7 @@ target_link_libraries(moonlite_runtime PUBLIC
     moonlite_anim
     moonlite_audio
     moonlite_platform
+    moonlite_ui
 )
 
 moonlite_configure_target(moonlite_runtime)

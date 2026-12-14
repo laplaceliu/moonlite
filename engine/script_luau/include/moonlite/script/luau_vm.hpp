@@ -121,6 +121,34 @@ struct IScriptEngineBridge {
         (void)data;
         return false;
     }
+    virtual uint32_t bridge_add_rigidbody(EntityId entity, uint8_t shape_type, uint8_t motion_type,
+                                          float hx, float hy, float hz, float mass, bool is_sensor) noexcept {
+        (void)entity;
+        (void)shape_type;
+        (void)motion_type;
+        (void)hx;
+        (void)hy;
+        (void)hz;
+        (void)mass;
+        (void)is_sensor;
+        return 0;
+    }
+    virtual void bridge_apply_impulse(uint32_t body_id, float ix, float iy, float iz) noexcept {
+        (void)body_id;
+        (void)ix;
+        (void)iy;
+        (void)iz;
+    }
+    virtual void bridge_set_velocity(uint32_t body_id, float vx, float vy, float vz) noexcept {
+        (void)body_id;
+        (void)vx;
+        (void)vy;
+        (void)vz;
+    }
+    virtual uint32_t bridge_poll_collisions(std::span<CollisionPacket> out_events) noexcept {
+        (void)out_events;
+        return 0;
+    }
 };
 
 struct LuauSandboxConfig {

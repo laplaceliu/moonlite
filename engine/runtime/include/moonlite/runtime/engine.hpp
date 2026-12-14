@@ -3,6 +3,7 @@
 #include "moonlite/anim/animation.hpp"
 #include "moonlite/audio/audio_engine.hpp"
 #include "moonlite/core/error.hpp"
+#include "moonlite/core/event_bus.hpp"
 #include "moonlite/core/job_system.hpp"
 #include "moonlite/core/main_loop.hpp"
 #include "moonlite/core/memory.hpp"
@@ -10,10 +11,13 @@
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
 #include "moonlite/physics/physics_world.hpp"
+#include "moonlite/platform/input_actions.hpp"
 #include "moonlite/platform/platform_host.hpp"
 #include "moonlite/render/forward_plus.hpp"
 #include "moonlite/rhi/render_graph.hpp"
 #include "moonlite/rhi/rhi_device.hpp"
+#include "moonlite/runtime/asset_manager.hpp"
+#include "moonlite/runtime/scene_manager.hpp"
 #include "moonlite/script/luau_vm.hpp"
 #include "moonlite/vfs/vfs.hpp"
 
@@ -72,7 +76,11 @@ public:
     MemorySubsystem& memory() noexcept { return memory_; }
     JobSystem& jobs() noexcept { return jobs_; }
     TaskGraph& task_graph() noexcept { return task_graph_; }
+    EventBus& event_bus() noexcept { return event_bus_; }
+    platform::InputActionMap& input_actions() noexcept { return input_actions_; }
     Vfs& vfs() noexcept { return vfs_; }
+    AssetManager& assets() noexcept { return assets_; }
+    SceneManager& scenes() noexcept { return scenes_; }
     EcsWorld& world() noexcept { return world_; }
     TransformSystem& transforms() noexcept { return transforms_; }
     rhi::RhiDevice& rhi() noexcept { return rhi_; }
@@ -101,8 +109,12 @@ private:
     MemorySubsystem memory_;
     JobSystem jobs_;
     TaskGraph task_graph_;
+    EventBus event_bus_;
+    platform::InputActionMap input_actions_;
     FixedStepLoop loop_;
     Vfs vfs_;
+    AssetManager assets_;
+    SceneManager scenes_;
     EcsWorld world_;
     TransformSystem transforms_;
     rhi::RhiDevice rhi_;
@@ -118,6 +130,7 @@ private:
     bool has_entry_module_{false};
     render::CameraState camera_{};
     std::vector<render::PointLight> frame_lights_;
+    std::vector<physics::CollisionEvent> pending_script_collisions_;
     float time_scale_{1.0f};
 };
 

@@ -544,6 +544,14 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
         "PbrIblForwardPlus", shaders::kPbrForwardWgsl, "vs_main", "fs_main", "", false, 0x07, 0,
         {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, rhi::TextureFormat::RGBA16Float, true,
         rhi::TextureFormat::Depth32Float, false, true, false, false, false});
+    auto r_trans = device.create_pipeline_async(rhi::PipelineDesc{
+        "PbrTransparentPipe", shaders::kPbrForwardWgsl, "vs_main", "fs_main", "", false, 0x07, 0,
+        {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, rhi::TextureFormat::RGBA16Float, true,
+        rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+    auto r_skybox = device.create_pipeline_async(rhi::PipelineDesc{
+        "IblSkyboxPipe", shaders::kSkyboxWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
+        {fwd_g0_bgl_}, {}, rhi::TextureFormat::RGBA16Float, true,
+        rhi::TextureFormat::Depth32Float, false, false, false, false, false});
     auto r_post = device.create_pipeline_async(rhi::PipelineDesc{
         "PostFxTonemapPipe", shaders::kPostFxWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
         {post_fx_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false});
@@ -555,7 +563,7 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
         {depth_g0_bgl_, pick_g1_bgl_}, {vlayout}, rhi::TextureFormat::R32Uint, true,
         rhi::TextureFormat::Depth32Float, true, true, false, false, false});
 
-    if (!r_cull || !r_cluster || !r_hiz || !r_depth || !r_shadow || !r_fwd || !r_post || !r_ui || !r_pick) {
+    if (!r_cull || !r_cluster || !r_hiz || !r_depth || !r_shadow || !r_fwd || !r_trans || !r_skybox || !r_post || !r_ui || !r_pick) {
         return make_error(ErrorCode::InternalError, "failed to create Slang-WGSL Forward+ pipelines");
     }
     cull_pipe_ = *r_cull;
@@ -564,6 +572,8 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
     depth_prepass_pipe_ = *r_depth;
     shadow_depth_pipe_ = *r_shadow;
     pbr_forward_pipe_ = *r_fwd;
+    pbr_transparent_pipe_ = *r_trans;
+    skybox_pipe_ = *r_skybox;
     post_fx_pipe_ = *r_post;
     ui_overlay_pipe_ = *r_ui;
     pick_pipe_ = *r_pick;
@@ -808,6 +818,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     scratch_mat_ids_.clear();
     indirect_cmds_.clear();
     scratch_custom_buckets_.clear();
+    scratch_transparent_buckets_.clear();
 
     const Vec3 cam_dir = (camera.target - camera.position).normalized();
     uint32_t idx = 0;
@@ -828,6 +839,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         inst_in.bounding_sphere[1] = 0.0f;
         inst_in.bounding_sphere[2] = 0.0f;
         inst_in.bounding_sphere[3] = r;
+        float alpha_val = 1.0f;
         if (const auto* rm = world.try_get<RenderMaterial>(id)) {
             inst_in.color_roughness[0] = rm->base_color.x;
             inst_in.color_roughness[1] = rm->base_color.y;
@@ -837,6 +849,9 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
             inst_in.emissive_metal[1] = rm->emissive.y;
             inst_in.emissive_metal[2] = rm->emissive.z;
             inst_in.emissive_metal[3] = rm->metallic;
+            alpha_val = std::clamp(rm->alpha, 0.0f, 1.0f);
+            inst_in.extra_params[0] = alpha_val;
+            inst_in.extra_params[1] = static_cast<float>(rm->bone_index);
         }
         scratch_instances_.push_back(inst_in);
         scratch_entity_ids_.push_back(static_cast<uint32_t>(id.to_bits()));
@@ -844,7 +859,11 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         scratch_mat_ids_.push_back(mr.material_id);
 
         const Vec3 to_obj = t.position - camera.position;
-        if (Vec3::dot(to_obj, cam_dir) < -10.0f) {
+        if (alpha_val < 0.99f) {
+            scratch_transparent_buckets_.push_back(TransparentBucket{
+                mid, mr.material_id, idx, meshes_[mid].lods[0].index_count, to_obj.length_sq()});
+            ++last_stats_.transparent_instances;
+        } else if (Vec3::dot(to_obj, cam_dir) < -10.0f) {
             ++last_stats_.culled_instances;
         } else {
             indirect_cmds_.push_back(rhi::DrawIndexedIndirectCommand{
@@ -853,6 +872,12 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         }
         ++idx;
     });
+
+    // Sort transparent buckets back-to-front by distance squared to camera
+    if (scratch_transparent_buckets_.size() > 1) {
+        std::sort(scratch_transparent_buckets_.begin(), scratch_transparent_buckets_.end(),
+                  [](const TransparentBucket& a, const TransparentBucket& b) { return a.dist_sq > b.dist_sq; });
+    }
 
     const uint32_t inst_count = static_cast<uint32_t>(scratch_instances_.size());
     last_inst_count_ = inst_count;
@@ -867,9 +892,10 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
                                   std::as_bytes(std::span{scratch_entity_ids_.data(), inst_count}));
     }
 
-    // Group non-primary mesh buckets for multi-mesh rendering
+    // Group non-primary opaque mesh buckets for multi-mesh rendering
     for (uint32_t i = 0; i < inst_count; ++i) {
         if (scratch_mesh_ids_[i] == primary_mesh_id) continue;
+        if (scratch_instances_[i].extra_params[0] < 0.99f) continue;
         const uint32_t mid = scratch_mesh_ids_[i];
         const uint32_t ic = meshes_[mid].lods[0].index_count;
         scratch_custom_buckets_.push_back(CustomBucket{mid, scratch_mat_ids_[i], i, 1u, ic});
@@ -1106,7 +1132,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         rpd.clear_depth = false; // DepthPrePass already cleared & populated depth_tex_
         (void)device.submit_render_pass(rpd);
 
-        // Draw additional registered .mesh buckets
+        // Draw additional registered .mesh opaque buckets
         for (const auto& b : scratch_custom_buckets_) {
             rhi::RenderPassSubmitDesc brpd;
             brpd.pipeline = pbr_forward_pipe_;
@@ -1119,12 +1145,47 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
             brpd.index_buffer = meshes_[b.mesh_id].ib;
             brpd.index_count = b.index_count;
             brpd.instance_count = b.instance_count;
-            brpd.first_instance = b.first_instance;
+            brpd.first_instance = kMaxInstances + b.first_instance;
             brpd.color_target = hdr_color_;
             brpd.depth_target = depth_tex_;
             brpd.clear_color = false;
             brpd.clear_depth = false;
             (void)device.submit_render_pass(brpd);
+        }
+
+        // Optional equirectangular IBL Skybox pass (renders at far plane depth = 1.0)
+        if (scene_fx_.skybox_enabled && skybox_pipe_) {
+            rhi::RenderPassSubmitDesc skyd;
+            skyd.pipeline = skybox_pipe_;
+            skyd.bind_groups = {fwd_g0_bg_};
+            skyd.index_count = 3;
+            skyd.instance_count = 1;
+            skyd.color_target = hdr_color_;
+            skyd.depth_target = depth_tex_;
+            skyd.clear_color = false;
+            skyd.clear_depth = false;
+            (void)device.submit_render_pass(skyd);
+        }
+
+        // Back-to-front sorted alpha-blended transparent PBR meshes (depth-read, no depth-write)
+        for (const auto& tb : scratch_transparent_buckets_) {
+            rhi::RenderPassSubmitDesc trpd;
+            trpd.pipeline = pbr_transparent_pipe_;
+            const rhi::RhiBindGroupHandle mbg =
+                (tb.material_id < textures_.size() && textures_[tb.material_id].mat_bg)
+                    ? textures_[tb.material_id].mat_bg
+                    : active_mat_bg;
+            trpd.bind_groups = {fwd_g0_bg_, mbg, fwd_g2_bg_};
+            trpd.vertex_buffer = meshes_[tb.mesh_id].vb;
+            trpd.index_buffer = meshes_[tb.mesh_id].ib;
+            trpd.index_count = tb.index_count;
+            trpd.instance_count = 1u;
+            trpd.first_instance = kMaxInstances + tb.instance_idx;
+            trpd.color_target = hdr_color_;
+            trpd.depth_target = depth_tex_;
+            trpd.clear_color = false;
+            trpd.clear_depth = false;
+            (void)device.submit_render_pass(trpd);
         }
 
         // GPU Compute Swarm, Particles, and Bullet-Hell HDR overlay (reflected by SSR & bloomed by PostFX!)

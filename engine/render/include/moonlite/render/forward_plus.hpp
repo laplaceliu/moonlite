@@ -52,6 +52,7 @@ struct SceneFxState {
     float time_sec{0.0f};
     float clear_rgba[4]{0.04f, 0.06f, 0.10f, 1.0f};
     RenderDebugView debug_view{RenderDebugView::Final};
+    bool skybox_enabled{false};
 };
 
 struct PointLight {
@@ -88,6 +89,7 @@ struct UiQuadCmd {
 struct RenderFrameStats {
     uint32_t visible_instances{0};
     uint32_t culled_instances{0};
+    uint32_t transparent_instances{0};
     uint32_t active_lights{0};
     uint32_t csm_cascades{3};
     uint32_t scaled_width{0};
@@ -279,6 +281,8 @@ private:
     rhi::RhiPipelineHandle shadow_depth_pipe_{};
     rhi::RhiPipelineHandle hiz_pipe_{};
     rhi::RhiPipelineHandle pbr_forward_pipe_{};
+    rhi::RhiPipelineHandle pbr_transparent_pipe_{};
+    rhi::RhiPipelineHandle skybox_pipe_{};
     rhi::RhiPipelineHandle post_fx_pipe_{};
     rhi::RhiPipelineHandle ui_overlay_pipe_{};
     rhi::RhiPipelineHandle pick_pipe_{};
@@ -295,6 +299,14 @@ private:
         float bounding_sphere[4]{0.0f, 0.0f, 0.0f, 1.0f};
         float color_roughness[4]{0.0f, 0.0f, 0.0f, -1.0f}; // a <= 0 => fallback to uMat
         float emissive_metal[4]{0.0f, 0.0f, 0.0f, -1.0f};  // a < 0  => fallback to uMat
+        float extra_params[4]{1.0f, 0.0f, 0.0f, 0.0f};     // x = alpha, y = boneIndex
+    };
+    struct TransparentBucket {
+        uint32_t mesh_id{0};
+        uint32_t material_id{0};
+        uint32_t instance_idx{0};
+        uint32_t index_count{0};
+        float dist_sq{0.0f};
     };
     struct GpuPointLight {
         float pos_radius[4]{0.0f, 0.0f, 0.0f, 1.0f};
@@ -317,6 +329,7 @@ private:
     std::vector<uint32_t> scratch_ui_indices_;
     std::vector<rhi::DrawIndexedIndirectCommand> indirect_cmds_;
     std::vector<CustomBucket> scratch_custom_buckets_;
+    std::vector<TransparentBucket> scratch_transparent_buckets_;
 
     GpuParticleSystem particles_;
     GpuSwarmSystem swarm_;

@@ -9,6 +9,7 @@ struct InstanceInput {
     float4 boundingSphere; // w = radius; entity_bits packed in uint via instanceEntityIds
     float4 colorRoughness;
     float4 emissiveMetal;
+    float4 extraParams;
 };
 
 struct PickVarying {

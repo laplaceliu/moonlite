@@ -1,3 +1,4 @@
+#include "moonlite/anim/animator.hpp"
 #include "moonlite/core/hash.hpp"
 #include "moonlite/core/job_system.hpp"
 #include "moonlite/core/main_loop.hpp"
@@ -5,12 +6,14 @@
 #include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/render/font_atlas.hpp"
 #include "moonlite/render/ktx2_asset.hpp"
 #include "moonlite/render/mesh_asset.hpp"
 #include "moonlite/runtime/engine.hpp"
 #include "moonlite/script/buffer_protocol.hpp"
 #include "moonlite/script/luau_trampoline.hpp"
 #include "moonlite/script/luau_vm.hpp"
+#include "moonlite/ui/ui_context.hpp"
 #include "moonlite/vfs/gpak.hpp"
 #include "moonlite/vfs/vfs.hpp"
 
@@ -1062,6 +1065,312 @@ return M
     std::printf("  1000-entity C++ commit : %.3f ms (target < 0.15 ms)\n", std::max(0.0, both_ms - fill_ms));
 }
 
+void test_p0_p1_production_features() {
+    using namespace moonlite;
+    std::printf("[Test] P0/P1 Production Features (EventBus, InputActions, AudioBus/WAV, PhysicsEvents, AssetMgr, SceneMgr, Font/UI, Animator, Skybox/Transparent)...\n");
+
+    // 1. EventBus
+    struct DamageEvent { int amount; };
+    EventBus bus;
+    int total_dmg = 0;
+    const auto sub = bus.subscribe<DamageEvent>([&](const DamageEvent& e) { total_dmg += e.amount; });
+    bus.publish(DamageEvent{15});
+    bus.publish(DamageEvent{25});
+    ML_CHECK(total_dmg == 0); // buffered until dispatch_all
+    bus.dispatch_all();
+    ML_CHECK(total_dmg == 40);
+    bus.unsubscribe<DamageEvent>(sub);
+    bus.publish(DamageEvent{10});
+    bus.dispatch_all();
+    ML_CHECK(total_dmg == 40);
+
+    // 2. InputActionMap (keyboard + gamepad + deadzone + rebind)
+    platform::InputActionMap actions;
+    actions.register_default_actions();
+    platform::InputSnapshot snap{};
+    snap.move_x = 0.8f;
+    snap.buttons_mask = 1u; // Fire
+    platform::RawGamepadState pad{};
+    pad.connected = true;
+    pad.axes[0] = 0.05f; // inside deadzone -> ignored
+    pad.buttons = 0u;
+    actions.update(snap, pad);
+    ML_CHECK(std::fabs(actions.axis("MoveX") - 0.8f) < 1e-3f);
+    ML_CHECK(actions.down("Fire"));
+    ML_CHECK(actions.pressed("Fire"));
+    snap.buttons_mask = 0u;
+    actions.update(snap, pad);
+    ML_CHECK(actions.released("Fire"));
+    ML_CHECK(!actions.down("Fire"));
+    actions.rebind_action("Fire", platform::InputBinding{platform::InputSourceKind::GamepadButton, (1u << 2u), 1.0f, 0.1f});
+    pad.buttons = (1u << 2u);
+    actions.update(snap, pad);
+    ML_CHECK(actions.pressed("Fire"));
+
+    // 3. AudioClipAsset WAV codec + AudioBuses + play_one_shot
+    std::vector<int16_t> pcm(480, 16000);
+    auto wav_bytes = audio::AudioClipAsset::encode_wav(pcm, 48000, 1);
+    auto decoded = audio::AudioClipAsset::decode_wav(wav_bytes);
+    ML_CHECK(decoded.has_value());
+    ML_CHECK(decoded->sample_rate == 48000 && decoded->channels == 1 && decoded->samples.size() == 480);
+
+    audio::AudioEngine audio_eng;
+    const uint32_t clip_id = audio_eng.register_clip(std::move(*decoded));
+    ML_CHECK(clip_id > 0);
+    audio_eng.play_one_shot(clip_id, {0.0f, 0.0f, 0.0f}, 1.0f, audio::AudioBus::Sfx);
+    float mix_buf[256]{};
+    audio_eng.mix_and_submit(mix_buf);
+    float peak_unmuted = 0.0f;
+    for (float s : mix_buf) peak_unmuted = std::max(peak_unmuted, std::fabs(s));
+    ML_CHECK(peak_unmuted > 0.01f);
+
+    audio_eng.set_bus_muted(audio::AudioBus::Sfx, true);
+    audio_eng.play_one_shot(clip_id, {0.0f, 0.0f, 0.0f}, 1.0f, audio::AudioBus::Sfx);
+    audio_eng.mix_and_submit(mix_buf);
+    float peak_muted = 0.0f;
+    for (float s : mix_buf) peak_muted = std::max(peak_muted, std::fabs(s));
+    ML_CHECK(peak_muted < 1e-4f);
+
+    // 4. Physics ContactListener + MeshShape + ConvexHull + Sensor + Impulse + Luau RigidBody
+    {
+        physics::PhysicsWorld pw;
+        physics::BodyDesc floor_desc{};
+        floor_desc.shape = physics::ShapeType::Mesh;
+        floor_desc.motion = physics::MotionType::Static;
+        floor_desc.mesh_vertices = {{-10, 0, -10}, {10, 0, -10}, {10, 0, 10}, {-10, 0, 10}};
+        floor_desc.mesh_indices = {0, 1, 2, 0, 2, 3};
+        const uint32_t floor_id = pw.create_body(floor_desc);
+        ML_CHECK(floor_id > 0);
+
+        physics::BodyDesc hull_desc{};
+        hull_desc.shape = physics::ShapeType::ConvexHull;
+        hull_desc.motion = physics::MotionType::Dynamic;
+        hull_desc.position = {0.0f, 1.2f, 0.0f};
+        hull_desc.mesh_vertices = {{-0.5f,-0.5f,-0.5f},{0.5f,-0.5f,-0.5f},{0.5f,0.5f,-0.5f},{-0.5f,0.5f,-0.5f},
+                                   {-0.5f,-0.5f,0.5f},{0.5f,-0.5f,0.5f},{0.5f,0.5f,0.5f},{-0.5f,0.5f,0.5f}};
+        const uint32_t hull_id = pw.create_body(hull_desc);
+        ML_CHECK(hull_id > 0);
+        pw.add_impulse(hull_id, {2.0f, 0.0f, 0.0f});
+        ML_CHECK(pw.get_linear_velocity(hull_id).x > 0.1f);
+
+        bool got_enter = false;
+        for (int i = 0; i < 60; ++i) {
+            pw.step(1.0f / 60.0f);
+            for (const auto& ev : pw.drain_collision_events()) {
+                if (ev.type == physics::CollisionEventType::Enter) got_enter = true;
+            }
+        }
+        ML_CHECK(got_enter);
+    }
+
+    // 5. AssetManager async load + refcount + LRU evict + invalidate
+    {
+        Vfs vfs;
+        TaskGraph tg;
+        AssetManager am(vfs, tg);
+        auto mesh_bytes = render::MeshAsset::serialize(render::MeshAsset::make_unit_cube());
+        ML_CHECK(mesh_bytes.has_value());
+        vfs.put_overlay_file("meshes/box.mesh", *mesh_bytes);
+        vfs.put_overlay_file("audio/beep.wav", wav_bytes);
+
+        auto h_mesh = am.load_mesh("meshes/box.mesh", true);
+        auto h_aud = am.load_audio("audio/beep.wav", true);
+        ML_CHECK(h_mesh.valid() && h_aud.valid());
+        ML_CHECK(am.get_mesh(h_mesh) != nullptr); // placeholder available while Loading
+        tg.tick();
+        ML_CHECK(am.state(h_mesh) == AssetState::Ready);
+        ML_CHECK(am.state(h_aud) == AssetState::Ready);
+        ML_CHECK(am.get_audio(h_aud) != nullptr);
+        ML_CHECK(am.invalidate_path("meshes/box.mesh"));
+        ML_CHECK(am.state(h_mesh) == AssetState::Ready);
+        am.release(h_mesh);
+        ML_CHECK(am.evict_unused() >= 1);
+        ML_CHECK(am.state(h_mesh) == AssetState::Unloaded);
+    }
+
+    // 6. SceneManager & Prefab + Binary .scene round-trip
+    {
+        EcsWorld world;
+        SceneManager sm;
+        SceneAsset s1{};
+        s1.name = "Level1";
+        SceneEntityTemplate root_e{};
+        root_e.name = "Root";
+        root_e.transform.position = {1.0f, 2.0f, 3.0f};
+        root_e.has_mesh = true;
+        root_e.has_material = true;
+        SceneEntityTemplate child_e{};
+        child_e.name = "Child";
+        child_e.parent_index = 0;
+        child_e.transform.position = {0.0f, 1.0f, 0.0f};
+        s1.entities = {root_e, child_e};
+
+        auto bin = s1.serialize_binary();
+        auto parsed = SceneAsset::deserialize_binary(bin);
+        ML_CHECK(parsed.has_value());
+        ML_CHECK(parsed->name == "Level1" && parsed->entities.size() == 2);
+
+        auto ents1 = sm.switch_scene(world, *parsed);
+        ML_CHECK(ents1.size() == 2 && world.alive_count() == 2);
+        ML_CHECK(world.try_get<Parent>(ents1[1]) != nullptr);
+
+        Prefab pf{"Turret", {root_e, child_e}};
+        auto pf_ents = sm.instantiate_prefab(world, pf, {5.0f, 0.0f, 0.0f});
+        ML_CHECK(pf_ents.size() == 2 && world.alive_count() == 4);
+
+        SceneAsset s2{"Level2", {root_e}};
+        auto ents2 = sm.switch_scene(world, s2);
+        ML_CHECK(ents2.size() == 1 && sm.active_scene() == "Level2");
+        ML_CHECK(!world.is_alive(ents1[0]));
+    }
+
+    // 7. FontAtlas + Interactive UiContext
+    {
+        auto bmp_font = render::FontAtlas::make_builtin_bitmap(16.0f);
+        ML_CHECK(bmp_font.width() > 0 && bmp_font.measure_text("MOONLITE").x > 20.0f);
+
+        const std::filesystem::path sys_ttf = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+        if (std::filesystem::exists(sys_ttf)) {
+            std::FILE* f = std::fopen(sys_ttf.c_str(), "rb");
+            if (f) {
+                std::fseek(f, 0, SEEK_END);
+                const long sz = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                std::vector<std::byte> ttf_buf(static_cast<size_t>(sz));
+                const size_t nread = std::fread(ttf_buf.data(), 1, ttf_buf.size(), f);
+                std::fclose(f);
+                ML_CHECK(nread == ttf_buf.size());
+                auto ttf_atlas = render::FontAtlas::load_ttf(ttf_buf, 24.0f, 512, 512);
+                ML_CHECK(ttf_atlas.has_value());
+                ML_CHECK(ttf_atlas->is_truetype() && ttf_atlas->measure_text("Hello").x > 10.0f);
+            }
+        }
+
+        ui::UiContext ui_ctx;
+        bool check_val = false;
+        float slider_val = 0.25f;
+        // Frame 1: mouse down inside button rect (panel TopLeft 10,10, header 26 + pad 10 => item y=46..72)
+        ui_ctx.begin_frame(1280.0f, 720.0f, 60.0f, 56.0f, true);
+        ui_ctx.begin_panel("Inspector", ui::UiAnchor::TopLeft, 10.0f, 10.0f, 220.0f, 200.0f);
+        ML_CHECK(!ui_ctx.button("Trigger"));
+        (void)ui_ctx.checkbox("Bloom", check_val);
+        (void)ui_ctx.slider("Gain", slider_val, 0.0f, 1.0f);
+        ui_ctx.progress_bar("HP", 0.75f);
+        ui_ctx.end_panel();
+        ML_CHECK(ui_ctx.wants_mouse_capture());
+
+        // Frame 2: mouse release inside button rect -> triggers click!
+        ui_ctx.begin_frame(1280.0f, 720.0f, 60.0f, 56.0f, false);
+        ui_ctx.begin_panel("Inspector", ui::UiAnchor::TopLeft, 10.0f, 10.0f, 220.0f, 200.0f);
+        ML_CHECK(ui_ctx.button("Trigger"));
+        ui_ctx.end_panel();
+        ML_CHECK(ui_ctx.widget_count() == 1);
+    }
+
+    // 8. AnimatorStateMachine (crossfade + root motion + events)
+    {
+        anim::Skeleton skel{};
+        skel.joints.push_back(anim::JointDesc{"Root", -1, Mat4::identity()});
+        skel.joints.push_back(anim::JointDesc{"Spine", 0, Mat4::identity()});
+
+        anim::AnimState idle{};
+        idle.name = "Idle";
+        idle.clip.duration = 1.0f;
+        idle.clip.tracks.push_back(anim::BoneTrack{0, {{0.0f, {0, 0, 0}}, {1.0f, {0, 0, 0}}}, {}});
+
+        anim::AnimState run{};
+        run.name = "Run";
+        run.clip.duration = 1.0f;
+        run.clip.tracks.push_back(anim::BoneTrack{0, {{0.0f, {0, 0, 0}}, {1.0f, {0, 0, 4.0f}}}, {}});
+        run.events.push_back(anim::AnimEvent{0.25f, "footstep_l"});
+
+        anim::AnimatorStateMachine asm_ctrl;
+        asm_ctrl.add_state(std::move(idle));
+        asm_ctrl.add_state(std::move(run));
+        int footstep_hits = 0;
+        asm_ctrl.set_event_callback([&](std::string_view ev) {
+            if (ev == "footstep_l") ++footstep_hits;
+        });
+
+        Mat4 skins[2]{};
+        (void)asm_ctrl.update(skel, 0.1f, skins);
+        ML_CHECK(asm_ctrl.crossfade_to("Run", 0.2f));
+        ML_CHECK(asm_ctrl.is_blending());
+        Vec3 total_root{0, 0, 0};
+        for (int i = 0; i < 6; ++i) {
+            total_root += asm_ctrl.update(skel, 0.05f, skins);
+        }
+        ML_CHECK(!asm_ctrl.is_blending());
+        ML_CHECK(asm_ctrl.current_state() == "Run");
+        ML_CHECK(footstep_hits >= 1);
+        ML_CHECK(total_root.z > 0.5f);
+    }
+
+    // 9. MoonLiteEngine integration: Luau add_rigidbody + poll_collisions + Transparent + Skybox WebGPU pass
+    {
+        platform::HeadlessPlatformHost host;
+        EngineConfig cfg{};
+        cfg.single_threaded = true;
+        cfg.enable_webgpu = true;
+        MoonLiteEngine engine(host, cfg);
+        ML_CHECK(engine.initialize().has_value());
+
+        const char* kPhysScript = R"(
+local M = {}
+local colBuf = buffer.create(16 + 32 * 8)
+local bodyId = 0
+function M.on_init()
+    local floor = moonlite.spawn()
+    moonlite.add_transform(floor, vector.create(0, -1, 0))
+    moonlite.add_rigidbody(floor, 1, 0, 10, 0.5, 10, 0, false)
+
+    local ball = moonlite.spawn()
+    moonlite.add_transform(ball, vector.create(0, 1.0, 0))
+    bodyId = moonlite.add_rigidbody(ball, 0, 1, 0.5, 0.5, 0.5, 1.0, false)
+    moonlite.apply_impulse(bodyId, 0, -5, 0)
+end
+function M.on_update(dt)
+    local n = moonlite.poll_collisions(colBuf)
+    if n > 0 then
+        moonlite.set_velocity(bodyId, 0, 0, 0)
+    end
+end
+return M
+)";
+        engine.vfs().put_overlay_file(
+            "scripts/phys_test.luau",
+            std::vector<std::byte>(reinterpret_cast<const std::byte*>(kPhysScript),
+                                   reinterpret_cast<const std::byte*>(kPhysScript) + std::strlen(kPhysScript)));
+        ML_CHECK(engine.luau().call_module_function("phys_test", "on_init", 0.0).has_value());
+        engine.world().flush_commands();
+
+        // Add one transparent entity & enable Skybox + bone skinning
+        const EntityId glass = engine.world().spawn();
+        engine.world().add_component(glass, Transform{{0.0f, 1.0f, 0.0f}, Quat::identity(), {1.0f, 1.0f, 1.0f}});
+        engine.world().add_component(glass, MeshRenderer{0, 0, 1});
+        engine.world().add_component(glass, RenderMaterial{{0.2f, 0.8f, 1.0f}, 0.1f, {0, 0, 0}, 0.0f, 0.45f, 1u});
+        engine.world().flush_commands();
+
+        auto fx = engine.renderer().scene_fx();
+        fx.skybox_enabled = true;
+        engine.renderer().set_scene_fx(fx);
+
+        int bus_collisions = 0;
+        (void)engine.event_bus().subscribe<physics::CollisionEvent>([&](const physics::CollisionEvent&) {
+            ++bus_collisions;
+        });
+
+        for (int i = 0; i < 20; ++i) {
+            (void)engine.tick(1.0 / 60.0);
+        }
+        ML_CHECK(bus_collisions > 0);
+        ML_CHECK(engine.renderer().last_stats().transparent_instances >= 1);
+#if !defined(__EMSCRIPTEN__)
+        ML_CHECK(engine.renderer().last_stats().gpu_executed);
+#endif
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1078,6 +1387,7 @@ int main() {
     test_forge_gltf_and_websocket_hot_reload();
 #endif
     test_extended_subsystems_and_security();
+    test_p0_p1_production_features();
     run_benchmarks();
 
     if (g_failures > 0) {

@@ -18,6 +18,7 @@ struct InstanceInput {
     float4 boundingSphere; // xyz = center offset, w = radius
     float4 colorRoughness; // rgb = baseColor, a = roughness
     float4 emissiveMetal;  // rgb = HDR emissive, a = metallic
+    float4 extraParams;    // x = alpha, y = boneIndex
 };
 
 struct DrawIndexedIndirectArgs {
@@ -43,6 +44,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 
     InstanceInput inst = instances[idx];
+    if (inst.extraParams.x < 0.99) {
+        return;
+    }
     float3 worldCenter = mul(inst.worldMatrix, float4(inst.boundingSphere.xyz, 1.0)).xyz;
     float radius = inst.boundingSphere.w;
 

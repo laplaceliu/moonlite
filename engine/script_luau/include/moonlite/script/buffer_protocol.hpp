@@ -19,6 +19,7 @@ struct BufferFrameHeader {
     static constexpr uint32_t kLayoutRaycastReq32 = 2u;
     static constexpr uint32_t kLayoutRaycastHit32 = 3u;
     static constexpr uint32_t kLayoutInput32 = 4u;
+    static constexpr uint32_t kLayoutCollision32 = 5u;
     static constexpr uint32_t kFlagTruncated = 1u << 0;
 };
 static_assert(sizeof(BufferFrameHeader) == 16);
@@ -65,6 +66,17 @@ struct InputPacket {
     uint32_t pad[3]{0, 0, 0};
 };
 static_assert(sizeof(InputPacket) == 32);
+
+// 32-byte Collision Event packet written into script buffer
+struct CollisionPacket {
+    uint32_t entity_a_bits{0};
+    uint32_t entity_b_bits{0};
+    uint32_t body_a{0};
+    uint32_t body_b{0};
+    float point[3]{0.0f, 0.0f, 0.0f};
+    uint32_t event_flags{0}; // bits 0..1: 0=Enter, 1=Stay, 2=Exit; bit 2: is_sensor
+};
+static_assert(sizeof(CollisionPacket) == 32);
 
 inline bool all_finite(const TransformPacket& p) noexcept {
     return std::isfinite(p.pos[0]) && std::isfinite(p.pos[1]) && std::isfinite(p.pos[2]) &&

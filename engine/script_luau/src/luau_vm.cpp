@@ -597,6 +597,73 @@ BindResult impl_play_animation(lua_State* L) noexcept {
     return 0;
 }
 
+BindResult impl_add_rigidbody(lua_State* L) noexcept {
+    void* raw = lua_tolightuserdatatagged(L, 1, kTagEntity);
+    if (!raw) return std::unexpected("arg #1 must be an Entity handle");
+    const EntityId id = EntityId::from_bits(reinterpret_cast<uintptr_t>(raw));
+    const uint8_t shape_type = lua_isnumber(L, 2) ? static_cast<uint8_t>(lua_tonumber(L, 2)) : 1u;
+    const uint8_t motion_type = lua_isnumber(L, 3) ? static_cast<uint8_t>(lua_tonumber(L, 3)) : 1u;
+    const float hx = lua_isnumber(L, 4) ? static_cast<float>(lua_tonumber(L, 4)) : 0.5f;
+    const float hy = lua_isnumber(L, 5) ? static_cast<float>(lua_tonumber(L, 5)) : 0.5f;
+    const float hz = lua_isnumber(L, 6) ? static_cast<float>(lua_tonumber(L, 6)) : 0.5f;
+    const float mass = lua_isnumber(L, 7) ? static_cast<float>(lua_tonumber(L, 7)) : 1.0f;
+    const bool is_sensor = lua_isboolean(L, 8) && lua_toboolean(L, 8) != 0;
+    uint32_t body_id = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        body_id = bridge->bridge_add_rigidbody(id, shape_type, motion_type, hx, hy, hz, mass, is_sensor);
+    }
+    lua_pushnumber(L, static_cast<double>(body_id));
+    return 1;
+}
+
+BindResult impl_apply_impulse(lua_State* L) noexcept {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3) || !lua_isnumber(L, 4)) {
+        return std::unexpected("apply_impulse expects (bodyId, ix, iy, iz)");
+    }
+    const uint32_t body_id = static_cast<uint32_t>(lua_tonumber(L, 1));
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_apply_impulse(body_id,
+                                     static_cast<float>(lua_tonumber(L, 2)),
+                                     static_cast<float>(lua_tonumber(L, 3)),
+                                     static_cast<float>(lua_tonumber(L, 4)));
+    }
+    return 0;
+}
+
+BindResult impl_set_velocity(lua_State* L) noexcept {
+    if (!lua_isnumber(L, 1) || !lua_isnumber(L, 2) || !lua_isnumber(L, 3) || !lua_isnumber(L, 4)) {
+        return std::unexpected("set_velocity expects (bodyId, vx, vy, vz)");
+    }
+    const uint32_t body_id = static_cast<uint32_t>(lua_tonumber(L, 1));
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_set_velocity(body_id,
+                                    static_cast<float>(lua_tonumber(L, 2)),
+                                    static_cast<float>(lua_tonumber(L, 3)),
+                                    static_cast<float>(lua_tonumber(L, 4)));
+    }
+    return 0;
+}
+
+BindResult impl_poll_collisions(lua_State* L) noexcept {
+    size_t out_len = 0;
+    void* out_raw = lua_tobuffer(L, 1, &out_len);
+    if (!out_raw || out_len < sizeof(BufferFrameHeader)) {
+        return std::unexpected("poll_collisions expects buffer with at least 16 bytes");
+    }
+    const size_t max_pkts = (out_len - sizeof(BufferFrameHeader)) / sizeof(CollisionPacket);
+    auto* pkts = reinterpret_cast<CollisionPacket*>(static_cast<std::byte*>(out_raw) + sizeof(BufferFrameHeader));
+    uint32_t written = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge(); bridge && max_pkts > 0) {
+        written = bridge->bridge_poll_collisions(std::span<CollisionPacket>(pkts, max_pkts));
+    }
+    BufferFrameHeader hdr{};
+    hdr.count = written;
+    hdr.layout_id = BufferFrameHeader::kLayoutCollision32;
+    write_buffer_header(out_raw, hdr);
+    lua_pushnumber(L, static_cast<double>(written));
+    return 1;
+}
+
 // Capability Object callbacks (only injected when capability is granted in manifest)
 BindResult impl_cap_cloud_write(lua_State* L) noexcept {
     LuauVm* vm = get_vm(L);
@@ -895,6 +962,10 @@ constexpr ApiRegEntry kMoonliteApiRegistry[] = {
     {"draw_ui_rect", luau_trampoline<impl_draw_ui_rect>, "draw_ui_rect: (x: number, y: number, w: number, h: number, r: number?, g: number?, b: number?, a: number?) -> ()"},
     {"draw_text", luau_trampoline<impl_draw_text>, "draw_text: (x: number, y: number, scale: number, text: string, r: number?, g: number?, b: number?, a: number?) -> ()"},
     {"play_animation", luau_trampoline<impl_play_animation>, "play_animation: (entity: Entity, clip: string, timeSec: number?) -> ()"},
+    {"add_rigidbody", luau_trampoline<impl_add_rigidbody>, "add_rigidbody: (entity: Entity, shapeType: number?, motionType: number?, hx: number?, hy: number?, hz: number?, mass: number?, isSensor: boolean?) -> number"},
+    {"apply_impulse", luau_trampoline<impl_apply_impulse>, "apply_impulse: (bodyId: number, ix: number, iy: number, iz: number) -> ()"},
+    {"set_velocity", luau_trampoline<impl_set_velocity>, "set_velocity: (bodyId: number, vx: number, vy: number, vz: number) -> ()"},
+    {"poll_collisions", luau_trampoline<impl_poll_collisions>, "poll_collisions: (outBuf: buffer) -> number"},
 };
 
 void install_stdlib_guards(lua_State* L) noexcept {

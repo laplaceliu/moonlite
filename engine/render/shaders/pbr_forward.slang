@@ -22,6 +22,7 @@ struct InstanceInput {
     float4 boundingSphere; // w = radius
     float4 colorRoughness; // rgb = albedo, a = roughness (<=0 uses uMat)
     float4 emissiveMetal;  // rgb = HDR emissive, a = metallic (<0 uses uMat)
+    float4 extraParams;    // x = alpha, y = boneIndex (0 => unskinned)
 };
 
 struct PointLightData {
@@ -49,6 +50,7 @@ struct VertexOutput {
     float2 uv             : TEXCOORD3;
     float4 colorRoughness : TEXCOORD4;
     float4 emissiveMetal  : TEXCOORD5;
+    float  alpha          : TEXCOORD6;
 };
 
 // Aligned to WebGPU maxBindGroups = 4:
@@ -75,9 +77,13 @@ struct VertexOutput {
 [shader("vertex")]
 VertexOutput vs_main(VertexInput input) {
     VertexOutput out;
-    uint realIdx = visibleIndices[input.instanceId];
+    uint realIdx = (input.instanceId < 2048u) ? visibleIndices[input.instanceId] : (input.instanceId - 2048u);
     InstanceInput inst = instances[realIdx];
     float4x4 model = inst.worldMatrix;
+    if (inst.extraParams.y > 0.5) {
+        uint boneIdx = min(255u, uint(inst.extraParams.y));
+        model = mul(model, boneMatrices[boneIdx]);
+    }
     float4 wp = mul(model, float4(input.position, 1.0));
     float3 wn = mul((float3x3)model, input.normal);
     out.worldPos = wp.xyz;
@@ -87,6 +93,7 @@ VertexOutput vs_main(VertexInput input) {
     out.uv = input.uv;
     out.colorRoughness = inst.colorRoughness;
     out.emissiveMetal = inst.emissiveMetal;
+    out.alpha = clamp(inst.extraParams.x, 0.0, 1.0);
     return out;
 }
 
@@ -251,5 +258,5 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
     // Preserve boneMatrices reference so WGSL layout matches BindGroupLayout
     float skinRef = boneMatrices[0][0][0] * 0.0;
     float3 finalEmissive = (dbg == 4u) ? float3(0.0, 0.0, 0.0) : emissive;
-    return float4(direct + ibl + finalEmissive + float3(skinRef, skinRef, skinRef), 1.0);
+    return float4(direct + ibl + finalEmissive + float3(skinRef, skinRef, skinRef), input.alpha);
 }
