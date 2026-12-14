@@ -41,6 +41,13 @@ def main():
         ("kGpuBulletsSimWgsl", os.path.join(args.shader_dir, "gpu_bullets_sim.slang"), "cs_main", "gpu_bullets_sim"),
         ("kGpuBulletsRenderWgsl", os.path.join(args.shader_dir, "gpu_bullets_render.slang"), None, "gpu_bullets_render"),
         ("kSkyboxWgsl", os.path.join(args.shader_dir, "skybox.slang"), None, "skybox"),
+        ("kGpuTerrainWgsl", os.path.join(args.shader_dir, "gpu_terrain.slang"), None, "gpu_terrain"),
+        ("kGpuWaterWgsl", os.path.join(args.shader_dir, "gpu_water.slang"), None, "gpu_water"),
+        ("kGpuFoliageCullWgsl", os.path.join(args.shader_dir, "gpu_foliage_cull.slang"), "cs_main", "gpu_foliage_cull"),
+        ("kGpuFoliageRenderWgsl", os.path.join(args.shader_dir, "gpu_foliage_render.slang"), None, "gpu_foliage_render"),
+        ("kGpuAtmosphereCloudsWgsl", os.path.join(args.shader_dir, "gpu_atmosphere_clouds.slang"), None, "gpu_atmosphere_clouds"),
+        ("kGpuClothSimWgsl", os.path.join(args.shader_dir, "gpu_cloth_sim.slang"), "cs_main", "gpu_cloth_sim"),
+        ("kGpuClothRenderWgsl", os.path.join(args.shader_dir, "gpu_cloth_render.slang"), None, "gpu_cloth_render"),
     ]
 
     lines = [

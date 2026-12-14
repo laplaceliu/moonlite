@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MoonLite WebGPU — 《逐风之屿 / Windborne Isle》</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0b1628; overflow: hidden; font-family: system-ui, sans-serif; color: #eef5ff; }
+    #canvas { width: 100vw; height: 100vh; display: block; outline: none; }
+    #hud-bar { position: fixed; left: 16px; bottom: 16px; padding: 10px 14px; background: rgba(10, 20, 38, 0.72); border: 1px solid rgba(120, 200, 255, 0.28); border-radius: 8px; font-size: 13px; backdrop-filter: blur(6px); }
+    #hud-bar kbd { background: rgba(255,255,255,0.14); padding: 2px 6px; border-radius: 4px; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" width="1280" height="720"></canvas>
+  <div id="hud-bar">
+    <strong>《逐风之屿 / Windborne Isle》</strong> ·
+    <kbd>WASD</kbd> 奔跑/转向 · <kbd>Space</kbd> 跳跃/滑翔 · <kbd>Shift</kbd> 俯冲加速 ·
+    <kbd>Tab</kbd> 世界控制台 · <kbd>T</kbd> 切换昼夜 · <kbd>G</kbd> 切换风力 · <kbd>F</kbd> 冻结 GPU 剔除视角
+  </div>
+  <script>
+    var Module = { canvas: document.getElementById('canvas') };
+  </script>
+  <script src="moonlite_windborne_isle.js"></script>
+</body>
+</html>

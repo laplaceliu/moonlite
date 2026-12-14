@@ -25,3 +25,15 @@ target_link_libraries(moonlite_core_breach PRIVATE
 
 moonlite_configure_target(moonlite_core_breach)
 moonlite_optimize_wasm(moonlite_core_breach)
+
+add_executable(moonlite_windborne_isle
+    windborne_isle/windborne_game.cpp
+    windborne_isle/main.cpp
+)
+
+target_link_libraries(moonlite_windborne_isle PRIVATE
+    moonlite_runtime
+)
+
+moonlite_configure_target(moonlite_windborne_isle)
+moonlite_optimize_wasm(moonlite_windborne_isle)

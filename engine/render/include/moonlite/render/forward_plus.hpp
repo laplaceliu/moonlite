@@ -161,6 +161,7 @@ public:
     rhi::RhiBufferHandle cluster_grid_gpu_buffer() const noexcept { return cluster_grid_buf_; }
     rhi::RhiTextureHandle offscreen_color_target() const noexcept { return offscreen_color_; }
     rhi::RhiTextureHandle hdr_color_target() const noexcept { return hdr_color_; }
+    rhi::RhiTextureHandle depth_target() const noexcept { return depth_tex_; }
     rhi::RhiTextureHandle shadow_atlas_target() const noexcept { return shadow_atlas_; }
 
 private:

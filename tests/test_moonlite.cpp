@@ -9,6 +9,7 @@
 #include "moonlite/render/font_atlas.hpp"
 #include "moonlite/render/ktx2_asset.hpp"
 #include "moonlite/render/mesh_asset.hpp"
+#include "moonlite/render/outdoor_systems.hpp"
 #include "moonlite/runtime/engine.hpp"
 #include "moonlite/script/buffer_protocol.hpp"
 #include "moonlite/script/luau_trampoline.hpp"
@@ -1367,6 +1368,43 @@ return M
         ML_CHECK(engine.renderer().last_stats().transparent_instances >= 1);
 #if !defined(__EMSCRIPTEN__)
         ML_CHECK(engine.renderer().last_stats().gpu_executed);
+#endif
+
+        // 10. OutdoorWorldRenderer (CDLOD Terrain + GPU Foliage Culling + Water + Volumetric Clouds + Cloth)
+        render::OutdoorWorldRenderer outdoor;
+        ML_CHECK(outdoor.initialize(engine.rhi(), 8192).has_value());
+        ML_CHECK(outdoor.sample_height(0.0f, -145.0f) > 20.0f); // Windbreath Meadow plateau
+        ML_CHECK(outdoor.sample_height(0.0f, -10.0f) < 0.0f);   // Shattered Mirror Bay shallow lagoon
+
+        const auto sun_noon = render::OutdoorEnvironment::compute_sun_state(12.0f);
+        const auto sun_night = render::OutdoorEnvironment::compute_sun_state(22.5f);
+        ML_CHECK(sun_noon.sun_dir.y > 0.7f && sun_night.sun_dir.y < -0.2f);
+
+        render::OutdoorEnvironment env{};
+        env.time_of_day = 17.2f; // Golden Hour
+        env.wind_strength = 2.0f;
+        outdoor.add_water_wake(0.0f, -10.0f, 1.0f);
+
+        render::CameraState cam = engine.camera();
+        cam.position = {0.0f, 42.0f, -150.0f};
+        cam.target = {0.0f, 15.0f, -10.0f};
+        outdoor.update_and_dispatch(engine.rhi(), 1.0f / 60.0f, 1.0f, env, cam,
+                                    {0.0f, 35.0f, -140.0f}, {0.0f, 0.0f, 18.0f},
+                                    {-0.35f, 36.0f, -140.0f}, {0.35f, 36.0f, -140.0f});
+        outdoor.render_hdr(engine.rhi(), engine.renderer().hdr_color_target(),
+                           engine.renderer().depth_target(), 640, 360, env, cam, 1.0f);
+        ML_CHECK(outdoor.stats().terrain_patches_visible > 0);
+        ML_CHECK(outdoor.stats().foliage_culled_percent > 50.0f);
+        ML_CHECK(outdoor.stats().draw_calls == 5);
+        // Freeze Culling Camera inspection mode
+        env.freeze_culling_camera = true;
+        cam.position = {120.0f, 180.0f, 120.0f};
+        outdoor.update_and_dispatch(engine.rhi(), 1.0f / 60.0f, 1.02f, env, cam,
+                                    {0.0f, 35.0f, -140.0f}, {0.0f, 0.0f, 18.0f},
+                                    {-0.35f, 36.0f, -140.0f}, {0.35f, 36.0f, -140.0f});
+        ML_CHECK(outdoor.stats().terrain_patches_visible > 0);
+#if !defined(__EMSCRIPTEN__)
+        ML_CHECK(outdoor.stats().gpu_executed);
 #endif
     }
 }
