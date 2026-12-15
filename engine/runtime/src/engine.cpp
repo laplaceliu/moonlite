@@ -200,7 +200,8 @@ struct MoonLiteEngine::ScriptBridge final : script::IScriptEngineBridge, script:
     void bridge_submit_light(float x, float y, float z, float radius,
                              float r, float g, float b, float intensity) noexcept override {
         if (self->frame_lights_.size() < 256) {
-            self->frame_lights_.push_back(render::PointLight{{x, y, z}, radius, {r, g, b}, intensity});
+            self->frame_lights_.push_back(render::PointLight{{x, y, z}, radius, {r, g, b}, intensity,
+                                                              {0.0f, -1.0f, 0.0f}, 0.0f, 0.0f, false});
         }
     }
     void bridge_set_dir_light(float dx, float dy, float dz, float r, float g, float b, float intensity) noexcept override {
@@ -403,6 +404,7 @@ VoidResult MoonLiteEngine::initialize() noexcept {
     if (auto r = renderer_.initialize(rhi_, config_.render_to_surface); !r) {
         return r;
     }
+    (void)renderer_.register_pipeline_prewarm(task_graph_, rhi_);
 
     luau_->set_mesh_pool(script_bridge_.get());
     luau_->set_audio_pool(&audio_);
@@ -549,7 +551,8 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
             render_lights_.clear();
             world_.each<Transform, LightComponent>([&](EntityId, Transform& t, LightComponent& light) {
                 if ((light.flags & 1u) == 0u || render_lights_.size() >= 255) return;
-                render_lights_.push_back(render::PointLight{t.position, light.radius, light.color, light.intensity});
+                render_lights_.push_back(render::PointLight{t.position, light.radius, light.color, light.intensity,
+                                                            {0.0f, -1.0f, 0.0f}, 0.0f, 0.0f, false});
             });
             for (const auto& light : frame_lights_) {
                 if (render_lights_.size() >= 256) break;

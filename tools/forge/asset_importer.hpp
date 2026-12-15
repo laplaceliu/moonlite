@@ -1,6 +1,7 @@
 #pragma once
 
 #include "moonlite/core/error.hpp"
+#include "moonlite/render/ktx2_asset.hpp"
 
 #include <cstdint>
 #include <string>
@@ -19,7 +20,9 @@ struct GltfImportSummary {
 // Imports a .gltf / .glb file via cgltf + meshoptimizer, generating:
 // - .mesh (quantized vertices, meshopt cache/overdraw/fetch optimization, auto LOD0..LOD2)
 // - .anim (snorm16 compressed quaternion + vec3 curves)
-// - .ktx2 (mipmapped Zstd-supercompressed KTX2 v2.0 textures)
-Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::string_view out_dir) noexcept;
+// - .ktx2 (mipmapped Zstd-supercompressed KTX2 v2.0 textures, optional BC7/ASTC blocks)
+Result<GltfImportSummary> import_gltf_to_dir(
+    std::string_view gltf_path, std::string_view out_dir,
+    render::Ktx2Compression compression = render::Ktx2Compression::None) noexcept;
 
 } // namespace moonlite::forge

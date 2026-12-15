@@ -564,7 +564,8 @@ void WindborneGame::step(MoonLiteEngine& engine, float dt, const platform::Input
             b.position + Vec3{0.0f, 6.0f, 0.0f},
             b.activated ? 42.0f : 18.0f,
             b.activated ? Vec3{1.0f, 0.82f, 0.35f} : Vec3{0.35f, 0.72f, 1.0f},
-            b.activated ? 6.0f : 2.2f});
+            b.activated ? 6.0f : 2.2f,
+            {0.0f, -1.0f, 0.0f}, 0.0f, 0.0f, false});
     }
 
     // Dispatch GPU Foliage Culling + GPU Verlet Cloth + GPU Wind Particles

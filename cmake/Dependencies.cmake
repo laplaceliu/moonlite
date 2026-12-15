@@ -215,7 +215,7 @@ if(NOT stb_POPULATED)
     FetchContent_Populate(stb)
 endif()
 add_library(moonlite_stb INTERFACE)
-target_include_directories(moonlite_stb INTERFACE "${stb_SOURCE_DIR}")
+target_include_directories(moonlite_stb SYSTEM INTERFACE "${stb_SOURCE_DIR}")
 
 # ---------------- 8. Opus (Ogg/Opus streaming decode) ----------------
 set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)

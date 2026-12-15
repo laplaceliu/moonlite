@@ -308,11 +308,16 @@ public:
     VoidResult write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_level,
                                        uint32_t width, uint32_t height,
                                        std::span<const uint8_t> rgba) noexcept;
+    // Uploads hardware-compressed block data (BC7/ETC2/ASTC 4x4, 16 bytes per block).
+    VoidResult write_texture_mip_compressed(RhiTextureHandle h, uint32_t mip_level,
+                                            uint32_t width, uint32_t height, TextureFormat format,
+                                            std::span<const uint8_t> blocks) noexcept;
 
     VoidResult submit_compute_pass(RhiPipelineHandle compute_pipe,
                                    std::span<const RhiBindGroupHandle> bind_groups,
                                    uint32_t gx, uint32_t gy, uint32_t gz) noexcept;
     VoidResult submit_render_pass(const RenderPassSubmitDesc& desc) noexcept;
+    VoidResult copy_texture(RhiTextureHandle dst, RhiTextureHandle src) noexcept;
     VoidResult present_surface() noexcept;
 
     // GPU readback (for compute verification & headless pixel/picking assertions)
@@ -364,6 +369,8 @@ private:
         uint32_t mip_level{0};
         uint32_t width{0};
         uint32_t height{0};
+        uint32_t bytes_per_row{0};
+        uint32_t rows_per_image{0};
         std::vector<uint8_t> rgba;
     };
     struct TextureSlot {

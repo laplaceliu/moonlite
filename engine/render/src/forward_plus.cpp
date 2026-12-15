@@ -51,6 +51,7 @@ struct alignas(16) GpuFrameGlobals {
     Mat4 view_proj{Mat4::identity()};
     Mat4 view_mat{Mat4::identity()};
     Mat4 shadow_view_proj[4]{};
+    Mat4 spot_view_proj[8]{};
     float cascade_splits[4]{12.0f, 35.0f, 90.0f, 250.0f};
     float camera_pos_time[4]{0.0f, 0.0f, 0.0f, 0.0f};
     float light_dir_int[4]{0.577f, 0.577f, 0.577f, 3.0f};
@@ -58,13 +59,15 @@ struct alignas(16) GpuFrameGlobals {
     uint32_t screen_cluster[4]{1280, 720, 50000, 4}; // w = shadow cascade count
     float clip_near_far[4]{0.1f, 500.0f, 1.0f, 0.0025f}; // z = useCluster, w = shadowBias
 };
-static_assert(sizeof(GpuFrameGlobals) == 480);
+static_assert(sizeof(GpuFrameGlobals) == 992);
 
 struct alignas(16) GpuMaterialParams {
     float base_color_factor[4]{0.82f, 0.35f, 0.22f, 1.0f};
     float pbr_params[4]{0.35f, 0.25f, 1.0f, 0.0f}; // roughness, metallic, ao, hasAlbedoTex
+    float tex_flags[4]{0.0f, 0.0f, 0.0f, 0.0f};    // hasAlbedo, hasNormal, hasMetallicRoughness, hasAO
+    float normal_scale_pad[4]{1.0f, 0.0f, 0.0f, 0.0f};
 };
-static_assert(sizeof(GpuMaterialParams) == 32);
+static_assert(sizeof(GpuMaterialParams) == 64);
 
 struct alignas(16) GpuPostFxUniforms {
     uint32_t width{1280};
@@ -80,8 +83,9 @@ struct alignas(16) GpuPostFxUniforms {
     float shockwave_radius{0.0f};
     uint32_t debug_view{0};
     float shockwave_center_time[4]{0.5f, 0.5f, 0.0f, 0.0f};
+    float aa_params[4]{0.15f, 1.0f, 0.0f, 0.0f}; // taaBlend, fxaaEnabled, taaEnabled, pad
 };
-static_assert(sizeof(GpuPostFxUniforms) == 64);
+static_assert(sizeof(GpuPostFxUniforms) == 80);
 
 struct alignas(16) GpuUiUniforms {
     float screen_w{1280.0f};
@@ -200,6 +204,7 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
     // Reset resource tables (meshes_[0] & meshes_[1] map to default unit cube)
     meshes_.clear();
     textures_.clear();
+    material_bgs_.clear();
     materials_.clear();
     materials_.push_back(MaterialDesc{});
     materials_.push_back(MaterialDesc{});
@@ -243,6 +248,11 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
     for (int c = 0; c < 4; ++c) {
         shadow_pass_ubos_[c] = device.create_buffer(rhi::BufferDesc{
             "ShadowCascadeUBO", sizeof(GpuDepthPassUniforms),
+            static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
+    }
+    for (uint32_t s = 0; s < kMaxSpotShadows; ++s) {
+        spot_pass_ubos_[s] = device.create_buffer(rhi::BufferDesc{
+            "SpotShadowUBO", sizeof(GpuDepthPassUniforms),
             static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
     }
     hiz_ubo_ = device.create_buffer(rhi::BufferDesc{
@@ -301,6 +311,8 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
 
     shadow_atlas_ = device.create_texture(rhi::TextureDesc{
         "CsmShadowAtlas", kShadowAtlasSize, kShadowAtlasSize, 1, 1, rhi::TextureFormat::Depth32Float, true, false, false, false});
+    spot_shadow_atlas_ = device.create_texture(rhi::TextureDesc{
+        "SpotShadowAtlas", kSpotShadowAtlasSize, kSpotShadowAtlasSize, 1, 1, rhi::TextureFormat::Depth32Float, true, false, false, false});
 
     ibl_env_tex_ = device.create_texture(rhi::TextureDesc{
         "ProceduralIblEnvMap", 128, 64, 1, 1, rhi::TextureFormat::RGBA8Unorm, false, false, false, true});
@@ -387,6 +399,10 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
         shadow_g0_bgs_[c] = device.create_bind_group({
             "ShadowCascadeG0BG", depth_g0_bgl_, {{0, shadow_pass_ubos_[c], 0, sizeof(GpuDepthPassUniforms), {}, {}}}});
     }
+    for (uint32_t s = 0; s < kMaxSpotShadows; ++s) {
+        spot_g0_bgs_[s] = device.create_bind_group({
+            "SpotShadowG0BG", depth_g0_bgl_, {{0, spot_pass_ubos_[s], 0, sizeof(GpuDepthPassUniforms), {}, {}}}});
+    }
 
     hiz_bgl_ = device.create_bind_group_layout({
         "HiZBGL",
@@ -406,6 +422,7 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
             {3, kVisVF, rhi::BindingKind::Texture2D, 0},
             {4, kVisVF, rhi::BindingKind::Sampler, 0},
             {5, kVisVF, rhi::BindingKind::Texture2D, 0},
+            {6, kVisVF, rhi::BindingKind::Texture2DDepth, 0},
         },
     });
     fwd_g0_bg_ = device.create_bind_group({
@@ -417,6 +434,7 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
             {3, {}, 0, 0, ibl_env_tex_, {}},
             {4, {}, 0, 0, {}, clamp_sampler_},
             {5, {}, 0, 0, brdf_lut_tex_, {}},
+            {6, {}, 0, 0, spot_shadow_atlas_, {}},
         },
     });
 
@@ -426,6 +444,9 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
             {0, kVisVF, rhi::BindingKind::UniformBuffer, sizeof(GpuMaterialParams)},
             {1, kVisVF, rhi::BindingKind::Texture2D, 0},
             {2, kVisVF, rhi::BindingKind::Sampler, 0},
+            {3, kVisVF, rhi::BindingKind::Texture2D, 0},
+            {4, kVisVF, rhi::BindingKind::Texture2D, 0},
+            {5, kVisVF, rhi::BindingKind::Texture2D, 0},
         },
     });
     fwd_g1_default_bg_ = device.create_bind_group({
@@ -434,6 +455,9 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
             {0, mat_ubo_, 0, sizeof(GpuMaterialParams), {}, {}},
             {1, {}, 0, 0, default_white_tex_, {}},
             {2, {}, 0, 0, {}, linear_sampler_},
+            {3, {}, 0, 0, default_white_tex_, {}},
+            {4, {}, 0, 0, default_white_tex_, {}},
+            {5, {}, 0, 0, default_white_tex_, {}},
         },
     });
     textures_[0].mat_bg = fwd_g1_default_bg_;
@@ -466,6 +490,7 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
             {1, kVisVF, rhi::BindingKind::Texture2D, 0},
             {2, kVisVF, rhi::BindingKind::Sampler, 0},
             {3, kVisVF, rhi::BindingKind::Texture2DDepth, 0},
+            {4, kVisVF, rhi::BindingKind::Texture2D, 0},
         },
     });
 
@@ -566,25 +591,59 @@ uint32_t ForwardPlusRenderer::register_mesh(rhi::RhiDevice& device, const MeshAs
 uint32_t ForwardPlusRenderer::register_ktx2_texture(rhi::RhiDevice& device, const Ktx2Texture& ktx) noexcept {
     if (ktx.levels.empty()) return 0;
     const uint32_t total_mips = static_cast<uint32_t>(ktx.levels.size());
+    const auto& caps = device.capabilities();
+    const Ktx2Compression comp = ktx.compression();
+    rhi::TextureFormat fmt = rhi::TextureFormat::RGBA8Unorm;
+    bool upload_compressed = false;
+    if (comp == Ktx2Compression::BC7 && caps.supports_bc7) {
+        fmt = rhi::TextureFormat::BC7RGBAUnorm;
+        upload_compressed = true;
+    } else if (comp == Ktx2Compression::ASTC4x4 && caps.supports_astc) {
+        fmt = rhi::TextureFormat::ASTC4x4Unorm;
+        upload_compressed = true;
+    }
     auto tex = device.create_texture(rhi::TextureDesc{
         "Ktx2AlbedoTex", ktx.pixel_width, ktx.pixel_height, total_mips, 1,
-        rhi::TextureFormat::RGBA8Unorm, false, false, false, true});
+        fmt, false, false, false, true});
 
-    // Progressive low-mip-first: decode & upload smallest mip immediately
-    const uint32_t lowest = total_mips - 1;
-    if (auto low_px = ktx.decode_level_rgba8(lowest)) {
-        (void)device.write_texture_mip_rgba8(tex, lowest, ktx.levels[lowest].width, ktx.levels[lowest].height, *low_px);
-    }
-    // Enqueue higher-resolution mips for time-sliced 2ms upload queue
-    for (uint32_t m = lowest; m-- > 0;) {
-        if (auto px = ktx.decode_level_rgba8(m)) {
-            const uint32_t mw = ktx.levels[m].width;
-            const uint32_t mh = ktx.levels[m].height;
-            auto data_ptr = std::make_shared<std::vector<uint8_t>>(std::move(*px));
-            upload_queue_.enqueue([tex, m, mw, mh, data_ptr](rhi::RhiDevice& dev) {
-                (void)dev.write_texture_mip_rgba8(tex, m, mw, mh, *data_ptr);
-            });
+    auto upload_level = [&](uint32_t m, rhi::RhiDevice& dev) {
+        const auto& lv = ktx.levels[m];
+        if (upload_compressed) {
+            if (auto blocks = ktx.decode_level_storage(m)) {
+                (void)dev.write_texture_mip_compressed(tex, m, lv.width, lv.height, fmt, *blocks);
+            }
+        } else if (auto px = ktx.decode_level_rgba8(m)) {
+            (void)dev.write_texture_mip_rgba8(tex, m, lv.width, lv.height, *px);
         }
+    };
+
+    // Progressive low-mip-first: upload smallest mip immediately
+    const uint32_t lowest = total_mips - 1;
+    upload_level(lowest, device);
+    // Enqueue higher-resolution mips for time-sliced 2ms upload queue (payloads decoded up
+    // front so the queued lambda owns all data it needs).
+    for (uint32_t m = lowest; m-- > 0;) {
+        const auto& lv = ktx.levels[m];
+        std::shared_ptr<std::vector<uint8_t>> payload;
+        if (upload_compressed) {
+            if (auto blocks = ktx.decode_level_storage(m)) {
+                payload = std::make_shared<std::vector<uint8_t>>(std::move(*blocks));
+            }
+        } else {
+            if (auto px = ktx.decode_level_rgba8(m)) {
+                payload = std::make_shared<std::vector<uint8_t>>(std::move(*px));
+            }
+        }
+        if (!payload) continue;
+        const uint32_t mw = lv.width;
+        const uint32_t mh = lv.height;
+        upload_queue_.enqueue([tex, m, mw, mh, fmt, upload_compressed, payload](rhi::RhiDevice& dev) {
+            if (upload_compressed) {
+                (void)dev.write_texture_mip_compressed(tex, m, mw, mh, fmt, *payload);
+            } else {
+                (void)dev.write_texture_mip_rgba8(tex, m, mw, mh, *payload);
+            }
+        });
     }
 
     auto bg = device.create_bind_group({
@@ -593,6 +652,9 @@ uint32_t ForwardPlusRenderer::register_ktx2_texture(rhi::RhiDevice& device, cons
             {0, mat_ubo_, 0, sizeof(GpuMaterialParams), {}, {}},
             {1, {}, 0, 0, tex, {}},
             {2, {}, 0, 0, {}, linear_sampler_},
+            {3, {}, 0, 0, default_white_tex_, {}},
+            {4, {}, 0, 0, default_white_tex_, {}},
+            {5, {}, 0, 0, default_white_tex_, {}},
         },
     });
     const uint32_t id = static_cast<uint32_t>(textures_.size());
@@ -605,6 +667,33 @@ void ForwardPlusRenderer::set_material(uint32_t material_id, const MaterialDesc&
         materials_.resize(material_id + 1);
     }
     materials_[material_id] = mat;
+}
+
+bool ForwardPlusRenderer::configure_material_textures(rhi::RhiDevice& device, uint32_t material_id,
+                                                      uint32_t albedo_tex_id, uint32_t normal_tex_id,
+                                                      uint32_t metallic_roughness_tex_id,
+                                                      uint32_t ao_tex_id) noexcept {
+    if (material_id == 0) return false;
+    if (material_id >= material_bgs_.size()) material_bgs_.resize(material_id + 1);
+    if (material_bgs_[material_id]) device.destroy_bind_group(material_bgs_[material_id]);
+    auto tex_or_default = [&](uint32_t id) -> rhi::RhiTextureHandle {
+        if (id > 0 && id < textures_.size() && textures_[id].tex) return textures_[id].tex;
+        return default_white_tex_;
+    };
+    auto bg = device.create_bind_group({
+        "ForwardG1MaterialBG", fwd_g1_bgl_,
+        {
+            {0, mat_ubo_, 0, sizeof(GpuMaterialParams), {}, {}},
+            {1, {}, 0, 0, tex_or_default(albedo_tex_id), {}},
+            {2, {}, 0, 0, {}, linear_sampler_},
+            {3, {}, 0, 0, tex_or_default(normal_tex_id), {}},
+            {4, {}, 0, 0, tex_or_default(metallic_roughness_tex_id), {}},
+            {5, {}, 0, 0, tex_or_default(ao_tex_id), {}},
+        },
+    });
+    if (!bg) return false;
+    material_bgs_[material_id] = bg;
+    return true;
 }
 
 void ForwardPlusRenderer::set_bone_matrices(std::span<const Mat4> bones) noexcept {
@@ -625,16 +714,45 @@ void ForwardPlusRenderer::queue_ui_rect(float x, float y, float w, float h, floa
 void ForwardPlusRenderer::queue_ui_text(float x, float y, float scale, std::string_view text, float r, float g, float b, float a) noexcept {
     const float gw = 8.0f * scale;
     const float gh = 10.0f * scale;
-    for (size_t i = 0; i < text.size(); ++i) {
-        const unsigned char ch = static_cast<unsigned char>(text[i]);
-        if (ch < 32 || ch > 127) continue;
-        const uint32_t idx = static_cast<uint32_t>(ch - 32);
+    float pen_x = x;
+    float pen_y = y;
+    size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char c0 = static_cast<unsigned char>(text[i]);
+        uint32_t cp = c0;
+        size_t n = 1;
+        if ((c0 & 0xE0u) == 0xC0u && i + 1 < text.size()) {
+            cp = ((c0 & 0x1Fu) << 6) | (static_cast<unsigned char>(text[i + 1]) & 0x3Fu);
+            n = 2;
+        } else if ((c0 & 0xF0u) == 0xE0u && i + 2 < text.size()) {
+            cp = ((c0 & 0x0Fu) << 12) |
+                 ((static_cast<unsigned char>(text[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(text[i + 2]) & 0x3Fu);
+            n = 3;
+        } else if ((c0 & 0xF8u) == 0xF0u && i + 3 < text.size()) {
+            cp = ((c0 & 0x07u) << 18) |
+                 ((static_cast<unsigned char>(text[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(text[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(text[i + 3]) & 0x3Fu);
+            n = 4;
+        }
+        i += n;
+        if (cp == '\n') {
+            pen_x = x;
+            pen_y += gh * 1.2f;
+            continue;
+        }
+        // Built-in 16x6 atlas covers ASCII; CJK/non-ASCII falls back to the '?' glyph cell
+        // with a double-cell advance so mixed Chinese/English HUD layout stays readable.
+        const bool ascii = (cp >= 32u && cp <= 127u);
+        const uint32_t idx = ascii ? static_cast<uint32_t>(cp - 32u) : static_cast<uint32_t>('?' - 32);
         const float u0 = float(idx % 16u) / 16.0f;
         const float v0 = float(idx / 16u) / 6.0f;
         queued_ui_quads_.push_back(UiQuadCmd{
-            x + float(i) * gw, y, gw * 0.9f, gh,
+            pen_x, pen_y, gw * 0.9f, gh,
             u0, v0, u0 + (1.0f / 16.0f), v0 + (1.0f / 6.0f),
             {r, g, b, a}, true});
+        pen_x += ascii ? gw : gw * 1.3f;
     }
 }
 
@@ -651,8 +769,10 @@ void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
 
     if (device.is_texture_alive(offscreen_color_)) device.destroy_texture(offscreen_color_);
     if (device.is_texture_alive(hdr_color_)) device.destroy_texture(hdr_color_);
+    if (device.is_texture_alive(taa_history_tex_)) device.destroy_texture(taa_history_tex_);
     if (device.is_texture_alive(depth_tex_)) device.destroy_texture(depth_tex_);
     if (device.is_texture_alive(pick_tex_)) device.destroy_texture(pick_tex_);
+    taa_history_valid_ = false;
     if (hiz_bg_) { device.destroy_bind_group(hiz_bg_); hiz_bg_ = {}; }
     if (post_fx_bg_) { device.destroy_bind_group(post_fx_bg_); post_fx_bg_ = {}; }
 
@@ -670,6 +790,8 @@ void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
     }
     hdr_color_ = device.create_texture(rhi::TextureDesc{
         "SceneHdrColor", scene_w, scene_h, 1, 1, rhi::TextureFormat::RGBA16Float, true, false, true, false});
+    taa_history_tex_ = device.create_texture(rhi::TextureDesc{
+        "TaaHistoryColor", scene_w, scene_h, 1, 1, rhi::TextureFormat::RGBA16Float, false, false, false, true});
     depth_tex_ = device.create_texture(rhi::TextureDesc{
         "MainDepth", scene_w, scene_h, 1, 1, rhi::TextureFormat::Depth32Float, true, false, false, false});
     pick_tex_ = device.create_texture(rhi::TextureDesc{
@@ -690,6 +812,7 @@ void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
             {1, {}, 0, 0, hdr_color_, {}},
             {2, {}, 0, 0, {}, clamp_sampler_},
             {3, {}, 0, 0, depth_tex_, {}},
+            {4, {}, 0, 0, taa_history_tex_, {}},
         },
     });
 }
@@ -699,6 +822,12 @@ std::string ForwardPlusRenderer::shader_source(std::string_view stem, const char
         return it->second;
     }
     return std::string(fallback);
+}
+
+TaskId ForwardPlusRenderer::register_pipeline_prewarm(TaskGraph& tg, rhi::RhiDevice& device) noexcept {
+    return tg.add_task("Render.PipelinePrewarm", [this, &device]() -> Result<TaskState> {
+        return pipelines_ready(device) ? TaskState::Completed : TaskState::Running;
+    });
 }
 
 bool ForwardPlusRenderer::pipelines_ready(rhi::RhiDevice& device) const noexcept {
@@ -882,6 +1011,8 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     last_stats_.csm_cascades = cascades;
     last_stats_.gtao_enabled = (tier != rhi::QualityTier::Low);
     last_stats_.bloom_enabled = (tier != rhi::QualityTier::Low);
+    last_stats_.fxaa_enabled = scene_fx_.fxaa_enabled;
+    last_stats_.taa_enabled = scene_fx_.taa_enabled;
 
     const uint32_t out_w = std::max(1u, width);
     const uint32_t out_h = std::max(1u, height);
@@ -1042,20 +1173,45 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         (void)device.write_buffer(shadow_pass_ubos_[c], 0, std::as_bytes(std::span{&spu, 1}));
     }
 
-    // Upload point lights in view space
+    // Upload point/spot lights in view space + build up to 8 spot shadow matrices
     scratch_lights_.clear();
     const uint32_t lcount = static_cast<uint32_t>(std::min<size_t>(lights.size(), kMaxLights));
+    uint32_t spot_shadow_count = 0;
+    const Vec3 view_origin = view.transform_point(Vec3{0.0f, 0.0f, 0.0f});
     for (uint32_t i = 0; i < lcount; ++i) {
-        const Vec3 vp = view.transform_point(lights[i].position);
+        const auto& l = lights[i];
+        const Vec3 vp = view.transform_point(l.position);
+        Vec3 vdir = view.transform_point(l.position + l.direction) - vp;
+        if (vdir.length_sq() < 1e-8f) vdir = {0.0f, 0.0f, -1.0f};
+        vdir = vdir.normalized();
+        bool cast_shadow = false;
+        uint32_t shadow_slot = 0;
+        if (l.outer_cone_cos > 0.0f && l.cast_shadow && spot_shadow_count < kMaxSpotShadows) {
+            shadow_slot = spot_shadow_count++;
+            cast_shadow = true;
+            const Vec3 wdir = l.direction.length_sq() > 1e-8f ? l.direction.normalized() : Vec3{0.0f, -1.0f, 0.0f};
+            const Vec3 up = std::fabs(wdir.y) > 0.99f ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 1.0f, 0.0f};
+            const Mat4 lview = Mat4::look_at(l.position, l.position + wdir, up);
+            const float fov = std::min(2.8f, 2.0f * std::acos(std::clamp(l.outer_cone_cos, 0.05f, 0.9999f)) + 0.06f);
+            const Mat4 lproj = Mat4::perspective_zo(fov, 1.0f, 0.1f, std::max(1.0f, l.radius));
+            fg.spot_view_proj[shadow_slot] = lproj * lview;
+            GpuDepthPassUniforms spu{fg.spot_view_proj[shadow_slot]};
+            (void)device.write_buffer(spot_pass_ubos_[shadow_slot], 0, std::as_bytes(std::span{&spu, 1}));
+        }
+        const float inner = std::max(l.inner_cone_cos, l.outer_cone_cos + 0.001f);
         scratch_lights_.push_back(GpuPointLight{
-            {vp.x, vp.y, vp.z, lights[i].radius},
-            {lights[i].color.x, lights[i].color.y, lights[i].color.z, lights[i].intensity},
+            {vp.x, vp.y, vp.z, l.radius},
+            {l.color.x, l.color.y, l.color.z, l.intensity},
+            {vdir.x, vdir.y, vdir.z, l.outer_cone_cos},
+            {inner, cast_shadow ? 1.0f : 0.0f, static_cast<float>(shadow_slot), 0.0f},
         });
     }
+    (void)view_origin;
     if (!scratch_lights_.empty()) {
         (void)device.write_buffer(lights_buf_, 0, std::as_bytes(std::span{scratch_lights_.data(), lcount}));
     }
     last_stats_.active_lights = lcount;
+    last_stats_.shadowed_lights = spot_shadow_count;
 
     GpuClusterConfig cl_cfg{};
     cl_cfg.grid_dim[0] = 16;
@@ -1092,16 +1248,30 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
                                         ? scratch_mat_ids_[0]
                                         : 0u;
     const MaterialDesc& active_mat = materials_[primary_mat_id];
-    const bool has_tex = (active_mat.albedo_tex_id > 0 && active_mat.albedo_tex_id < textures_.size() &&
-                          textures_[active_mat.albedo_tex_id].mat_bg);
+    auto tex_alive = [&](uint32_t tex_id) {
+        return tex_id > 0 && tex_id < textures_.size() && textures_[tex_id].tex;
+    };
+    auto fill_material_params = [&](const MaterialDesc& md, GpuMaterialParams& out) {
+        out = GpuMaterialParams{};
+        std::memcpy(out.base_color_factor, md.base_color, sizeof(out.base_color_factor));
+        out.pbr_params[0] = md.roughness;
+        out.pbr_params[1] = md.metallic;
+        out.pbr_params[2] = md.ao;
+        out.pbr_params[3] = tex_alive(md.albedo_tex_id) ? 1.0f : 0.0f;
+        out.tex_flags[0] = tex_alive(md.albedo_tex_id) ? 1.0f : 0.0f;
+        out.tex_flags[1] = tex_alive(md.normal_tex_id) ? 1.0f : 0.0f;
+        out.tex_flags[2] = tex_alive(md.metallic_roughness_tex_id) ? 1.0f : 0.0f;
+        out.tex_flags[3] = tex_alive(md.ao_tex_id) ? 1.0f : 0.0f;
+        out.normal_scale_pad[0] = md.normal_scale;
+    };
     GpuMaterialParams mp{};
-    std::memcpy(mp.base_color_factor, active_mat.base_color, sizeof(mp.base_color_factor));
-    mp.pbr_params[0] = active_mat.roughness;
-    mp.pbr_params[1] = active_mat.metallic;
-    mp.pbr_params[2] = active_mat.ao;
-    mp.pbr_params[3] = has_tex ? 1.0f : 0.0f;
+    fill_material_params(active_mat, mp);
     (void)device.write_buffer(mat_ubo_, 0, std::as_bytes(std::span{&mp, 1}));
-    const rhi::RhiBindGroupHandle active_mat_bg = has_tex ? textures_[active_mat.albedo_tex_id].mat_bg : fwd_g1_default_bg_;
+    const bool has_tex = tex_alive(active_mat.albedo_tex_id);
+    const rhi::RhiBindGroupHandle active_mat_bg =
+        (primary_mat_id < material_bgs_.size() && material_bgs_[primary_mat_id])
+            ? material_bgs_[primary_mat_id]
+            : (has_tex ? textures_[active_mat.albedo_tex_id].mat_bg : fwd_g1_default_bg_);
 
     GpuHizUniforms hizu{scene_w, scene_h, hiz_width_, hiz_height_};
     (void)device.write_buffer(hiz_ubo_, 0, std::as_bytes(std::span{&hizu, 1}));
@@ -1122,6 +1292,11 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     pfu.shockwave_center_time[0] = scene_fx_.shockwave_uv[0];
     pfu.shockwave_center_time[1] = scene_fx_.shockwave_uv[1];
     pfu.shockwave_center_time[2] = scene_fx_.time_sec;
+    pfu.aa_params[0] = (scene_fx_.taa_enabled && taa_history_valid_)
+                           ? std::clamp(scene_fx_.taa_blend, 0.0f, 0.95f)
+                           : 0.0f;
+    pfu.aa_params[1] = scene_fx_.fxaa_enabled ? 1.0f : 0.0f;
+    pfu.aa_params[2] = scene_fx_.taa_enabled ? 1.0f : 0.0f;
     (void)device.write_buffer(post_fx_ubo_, 0, std::as_bytes(std::span{&pfu, 1}));
 
     // Build 2D/MSDF UI vertex/index buffers if any UI quads queued
@@ -1166,6 +1341,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     const auto rg_hiz = graph.create_transient_texture({"HiZPyramid", hiz_width_, hiz_height_, rhi::TextureFormat::R32Float});
     const auto rg_cluster = graph.create_transient_texture({"LightClusterGrid", 16, 9, rhi::TextureFormat::R32Uint});
     const auto rg_shadow = graph.create_transient_texture({"CsmShadowAtlas", kShadowAtlasSize, kShadowAtlasSize, rhi::TextureFormat::Depth32Float});
+    const auto rg_spot_shadow = graph.create_transient_texture({"SpotShadowAtlas", kSpotShadowAtlasSize, kSpotShadowAtlasSize, rhi::TextureFormat::Depth32Float});
     const auto rg_hdr = graph.create_transient_texture({"HdrSceneColor", scene_w, scene_h, rhi::TextureFormat::RGBA16Float});
     const auto rg_bb = graph.import_backbuffer("SwapchainBackbuffer", out_w, out_h);
 
@@ -1221,7 +1397,28 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         }
     });
 
-    graph.add_pass("PbrIblForwardPlus", {rg_depth, rg_cull, rg_cluster, rg_shadow}, {rg_hdr}, [&] {
+    if (spot_shadow_count > 0) {
+        graph.add_pass("SpotShadowPasses", {rg_cull}, {rg_spot_shadow}, [&] {
+            for (uint32_t s = 0; s < spot_shadow_count; ++s) {
+                rhi::RenderPassSubmitDesc spd;
+                spd.pipeline = shadow_depth_pipe_;
+                spd.bind_groups = {spot_g0_bgs_[s], depth_g1_bg_};
+                spd.vertex_buffer = primary_mesh.vb;
+                spd.index_buffer = primary_mesh.ib;
+                if (inst_count > 0) spd.indirect_buffer = indirect_buf_;
+                spd.depth_target = spot_shadow_atlas_;
+                spd.depth_only = true;
+                spd.clear_depth = (s == 0u);
+                spd.viewport_x = (s & 3u) * kSpotShadowTileSize;
+                spd.viewport_y = (s >> 2u) * kSpotShadowTileSize;
+                spd.viewport_width = kSpotShadowTileSize;
+                spd.viewport_height = kSpotShadowTileSize;
+                (void)device.submit_render_pass(spd);
+            }
+        });
+    }
+
+    graph.add_pass("PbrIblForwardPlus", {rg_depth, rg_cull, rg_cluster, rg_shadow, rg_spot_shadow}, {rg_hdr}, [&] {
         rhi::RenderPassSubmitDesc rpd;
         rpd.pipeline = pbr_forward_pipe_;
         rpd.bind_groups = {fwd_g0_bg_, active_mat_bg, fwd_g2_bg_};
@@ -1242,9 +1439,14 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
             rhi::RenderPassSubmitDesc brpd;
             brpd.pipeline = pbr_forward_pipe_;
             const rhi::RhiBindGroupHandle mbg =
-                (b.material_id < textures_.size() && textures_[b.material_id].mat_bg)
-                    ? textures_[b.material_id].mat_bg
+                (b.material_id < material_bgs_.size() && material_bgs_[b.material_id])
+                    ? material_bgs_[b.material_id]
                     : active_mat_bg;
+            if (b.material_id < materials_.size()) {
+                GpuMaterialParams bmp{};
+                fill_material_params(materials_[b.material_id], bmp);
+                (void)device.write_buffer(mat_ubo_, 0, std::as_bytes(std::span{&bmp, 1}));
+            }
             brpd.bind_groups = {fwd_g0_bg_, mbg, fwd_g2_bg_};
             brpd.vertex_buffer = meshes_[b.mesh_id].vb;
             brpd.index_buffer = meshes_[b.mesh_id].ib;
@@ -1277,8 +1479,8 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
             rhi::RenderPassSubmitDesc trpd;
             trpd.pipeline = pbr_transparent_pipe_;
             const rhi::RhiBindGroupHandle mbg =
-                (tb.material_id < textures_.size() && textures_[tb.material_id].mat_bg)
-                    ? textures_[tb.material_id].mat_bg
+                (tb.material_id < material_bgs_.size() && material_bgs_[tb.material_id])
+                    ? material_bgs_[tb.material_id]
                     : active_mat_bg;
             trpd.bind_groups = {fwd_g0_bg_, mbg, fwd_g2_bg_};
             trpd.vertex_buffer = meshes_[tb.mesh_id].vb;
@@ -1325,6 +1527,11 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
 
     const auto compiled = graph.compile(device);
     graph.execute(compiled);
+    if (scene_fx_.taa_enabled && taa_history_tex_ && hdr_color_) {
+        if (device.copy_texture(taa_history_tex_, hdr_color_).has_value()) {
+            taa_history_valid_ = true;
+        }
+    }
 
     last_stats_.executed_passes = static_cast<uint32_t>(compiled.execution_order.size());
     last_stats_.culled_passes = compiled.culled_passes;

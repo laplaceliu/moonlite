@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace moonlite::render {
@@ -41,6 +42,11 @@ public:
     static FontAtlas make_builtin_bitmap(float pixel_height = 16.0f) noexcept;
 
     const GlyphMetrics* glyph(uint32_t codepoint) const noexcept;
+    // Dynamically rasterizes a Unicode codepoint (e.g. CJK) from the loaded TTF into the
+    // atlas shelf on first use. Returns nullptr when the font has no such glyph or is a
+    // built-in bitmap fallback.
+    const GlyphMetrics* ensure_glyph(uint32_t codepoint) noexcept;
+    bool ensure_glyphs(std::string_view utf8_text) noexcept;
     Vec2 measure_text(std::string_view text, float scale = 1.0f) const noexcept;
 
     uint32_t width() const noexcept { return width_; }
@@ -49,16 +55,24 @@ public:
     float line_height() const noexcept { return line_height_; }
     bool is_truetype() const noexcept { return is_truetype_; }
     const std::vector<uint8_t>& rgba8() const noexcept { return rgba8_; }
-    size_t glyph_count() const noexcept { return glyphs_.size(); }
+    size_t glyph_count() const noexcept { return kAsciiCount + dynamic_glyphs_.size(); }
+    size_t dynamic_glyph_count() const noexcept { return dynamic_glyphs_.size(); }
 
 private:
+    bool rasterize_glyph(uint32_t codepoint, GlyphMetrics& out) noexcept;
+
     uint32_t width_{0};
     uint32_t height_{0};
     float pixel_height_{16.0f};
     float line_height_{18.0f};
     bool is_truetype_{false};
     std::vector<uint8_t> rgba8_;
+    std::vector<std::byte> ttf_data_;
     std::array<GlyphMetrics, kAsciiCount> glyphs_{};
+    std::unordered_map<uint32_t, GlyphMetrics> dynamic_glyphs_;
+    uint32_t shelf_x_{1};
+    uint32_t shelf_y_{1};
+    uint32_t shelf_h_{0};
 };
 
 } // namespace moonlite::render

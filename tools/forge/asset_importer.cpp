@@ -49,7 +49,8 @@ struct FloatVertex {
 
 } // namespace
 
-Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::string_view out_dir) noexcept {
+Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::string_view out_dir,
+                                              render::Ktx2Compression compression) noexcept {
     std::error_code ec;
     const std::filesystem::path out_root(out_dir);
     std::filesystem::create_directories(out_root, ec);
@@ -266,7 +267,7 @@ Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::st
             if (decoded && w > 0 && h > 0) {
                 std::span<const uint8_t> rgba(decoded, size_t(w) * size_t(h) * 4);
                 auto ktx = render::Ktx2Texture::pack_rgba8(
-                    static_cast<uint32_t>(w), static_cast<uint32_t>(h), rgba, true, true);
+                    static_cast<uint32_t>(w), static_cast<uint32_t>(h), rgba, true, true, compression);
                 stbi_image_free(decoded);
                 if (!ktx) {
                     cgltf_free(data);
@@ -305,7 +306,7 @@ Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::st
                 rgba[i * 4 + 2] = b;
                 rgba[i * 4 + 3] = a;
             }
-            auto ktx = render::Ktx2Texture::pack_rgba8(W, H, rgba, true, true);
+            auto ktx = render::Ktx2Texture::pack_rgba8(W, H, rgba, true, true, compression);
             if (!ktx) {
                 cgltf_free(data);
                 return std::unexpected(ktx.error());

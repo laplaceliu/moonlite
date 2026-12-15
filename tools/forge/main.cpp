@@ -54,7 +54,7 @@ void print_usage() {
         "  forge gen-types <out.d.luau>\n"
         "  forge compile <in.luau> <out.luauc>\n"
         "  forge embed-luau <in.luau> <out.hpp> <namespace::symbol>\n"
-        "  forge import-gltf <in.gltf|glb> <out_dir>\n"
+        "  forge import-gltf <in.gltf|glb> <out_dir> [--compress bc7|astc]\n"
         "  forge pack <input_dir> <out.gpak> [entry_module]\n"
         "  forge publish <project_dir> <out_dir> [entry_module]\n"
         "  forge inspect <file.gpak>\n"
@@ -150,7 +150,23 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "import-gltf" && argc >= 4) {
-        auto sum = moonlite::forge::import_gltf_to_dir(argv[2], argv[3]);
+        moonlite::render::Ktx2Compression compression = moonlite::render::Ktx2Compression::None;
+        for (int i = 4; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--compress") == 0 && i + 1 < argc) {
+                const std::string mode = argv[++i];
+                if (mode == "bc7") compression = moonlite::render::Ktx2Compression::BC7;
+                else if (mode == "astc") compression = moonlite::render::Ktx2Compression::ASTC4x4;
+                else if (mode == "none" || mode == "rgba8") compression = moonlite::render::Ktx2Compression::None;
+                else {
+                    print_usage();
+                    return 1;
+                }
+            } else {
+                print_usage();
+                return 1;
+            }
+        }
+        auto sum = moonlite::forge::import_gltf_to_dir(argv[2], argv[3], compression);
         if (!sum) {
             std::fprintf(stderr, "glTF import failed: %.*s\n",
                          static_cast<int>(sum.error().message.size()), sum.error().message.data());

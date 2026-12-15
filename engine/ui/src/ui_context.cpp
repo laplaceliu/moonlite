@@ -6,7 +6,8 @@
 namespace moonlite::ui {
 
 void UiContext::begin_frame(float viewport_w, float viewport_h,
-                            float mouse_x, float mouse_y, bool mouse_down) noexcept {
+                            float mouse_x, float mouse_y, bool mouse_down,
+                            UiFrameInput input) noexcept {
     viewport_w_ = viewport_w > 1.0f ? viewport_w : 1280.0f;
     viewport_h_ = viewport_h > 1.0f ? viewport_h : 720.0f;
     mouse_x_ = mouse_x;
@@ -15,6 +16,7 @@ void UiContext::begin_frame(float viewport_w, float viewport_h,
     mouse_released_ = !mouse_down && prev_mouse_down_;
     mouse_down_ = mouse_down;
     prev_mouse_down_ = mouse_down;
+    frame_input_ = std::move(input);
 
     if (!mouse_down_ && !mouse_released_) {
         active_id_ = 0;
@@ -23,6 +25,8 @@ void UiContext::begin_frame(float viewport_w, float viewport_h,
     in_panel_ = false;
     hovered_any_ = false;
     widget_count_ = 0;
+    flex_stack_.clear();
+    scroll_stack_.clear();
     rects_.clear();
     texts_.clear();
 }
@@ -37,15 +41,78 @@ uint64_t UiContext::next_widget_id(std::string_view label) noexcept {
     return h == 0 ? 1ULL : h;
 }
 
+bool UiContext::current_clip_intersects(const UiRect& rect) const noexcept {
+    if (scroll_stack_.empty()) return true;
+    const UiRect& viewport = scroll_stack_.back().viewport;
+    return rect.intersects(viewport);
+}
+
 void UiContext::push_rect(const UiRect& rect, const float rgba[4]) noexcept {
-    rects_.push_back(DrawRectCmd{rect.x, rect.y, rect.w, rect.h, rgba[0], rgba[1], rgba[2], rgba[3]});
+    UiRect clipped = rect;
+    if (!scroll_stack_.empty()) {
+        const UiRect& viewport = scroll_stack_.back().viewport;
+        const float x0 = std::max(clipped.x, viewport.x);
+        const float y0 = std::max(clipped.y, viewport.y);
+        const float x1 = std::min(clipped.x + clipped.w, viewport.x + viewport.w);
+        const float y1 = std::min(clipped.y + clipped.h, viewport.y + viewport.h);
+        if (x1 <= x0 || y1 <= y0) return;
+        clipped = UiRect{x0, y0, x1 - x0, y1 - y0};
+    }
+    rects_.push_back(DrawRectCmd{clipped.x, clipped.y, clipped.w, clipped.h, rgba[0], rgba[1], rgba[2], rgba[3]});
 }
 
 void UiContext::push_text(float x, float y, float scale, std::string_view text, const float rgba[4]) noexcept {
+    if (font_atlas_) (void)font_atlas_->ensure_glyphs(text);
+    const UiRect approx{x, y, std::max(4.0f, static_cast<float>(text.size()) * 8.0f * scale), 12.0f * scale};
+    if (!current_clip_intersects(approx)) return;
     texts_.push_back(DrawTextCmd{x, y, scale, std::string(text), rgba[0], rgba[1], rgba[2], rgba[3]});
 }
 
 UiRect UiContext::next_item_rect(float height) noexcept {
+    if (!flex_stack_.empty()) {
+        FlexState& fl = flex_stack_.back();
+        const uint32_t count = std::max(1u, fl.child_count);
+        const uint32_t idx = std::min(fl.child_index, count - 1u);
+        ++fl.child_index;
+        UiRect r{};
+        if (fl.direction == UiFlexDirection::Row) {
+            const float total_gap = fl.gap * static_cast<float>(count > 1 ? count - 1 : 0);
+            const float child_w = std::max(20.0f, (fl.container.w - total_gap) / static_cast<float>(count));
+            float gap = fl.gap;
+            float start_x = fl.container.x;
+            const float used = child_w * count + total_gap;
+            const float free_space = std::max(0.0f, fl.container.w - used);
+            if (fl.justify == UiJustify::Center) start_x += free_space * 0.5f;
+            else if (fl.justify == UiJustify::End) start_x += free_space;
+            else if (fl.justify == UiJustify::SpaceBetween && count > 1) gap += free_space / static_cast<float>(count - 1);
+            r.x = start_x + static_cast<float>(idx) * (child_w + gap);
+            r.w = child_w;
+            r.h = height;
+            r.y = fl.container.y;
+            if (fl.align == UiAlign::Center) r.y += (fl.container.h - height) * 0.5f;
+            else if (fl.align == UiAlign::End) r.y += fl.container.h - height;
+            else if (fl.align == UiAlign::Stretch) r.h = std::max(height, fl.container.h);
+        } else {
+            const float child_h = height > 0.0f ? height : style_.item_height;
+            const float total_gap = fl.gap * static_cast<float>(count > 1 ? count - 1 : 0);
+            const float used = child_h * count + total_gap;
+            const float free_space = std::max(0.0f, fl.container.h - used);
+            float gap = fl.gap;
+            float start_y = fl.container.y;
+            if (fl.justify == UiJustify::Center) start_y += free_space * 0.5f;
+            else if (fl.justify == UiJustify::End) start_y += free_space;
+            else if (fl.justify == UiJustify::SpaceBetween && count > 1) gap += free_space / static_cast<float>(count - 1);
+            r.x = fl.container.x;
+            r.w = fl.container.w;
+            r.y = start_y + static_cast<float>(idx) * (child_h + gap);
+            r.h = child_h;
+            if (fl.align == UiAlign::Center) r.w = std::max(20.0f, fl.container.w * 0.75f), r.x += (fl.container.w - r.w) * 0.5f;
+        }
+        ++widget_count_;
+        last_item_rect_ = r;
+        return r;
+    }
+
     UiRect r{};
     r.x = panel_rect_.x + style_.padding;
     r.y = cursor_y_;
@@ -53,7 +120,59 @@ UiRect UiContext::next_item_rect(float height) noexcept {
     r.h = height;
     cursor_y_ += height + style_.item_spacing;
     ++widget_count_;
+    last_item_rect_ = r;
     return r;
+}
+
+void UiContext::begin_flex(std::string_view /*id*/, const UiFlexStyle& flex, uint32_t child_count,
+                           float height) noexcept {
+    if (!in_panel_) return;
+    const float flex_h = height > 0.0f ? height
+                                       : (flex.direction == UiFlexDirection::Row
+                                              ? style_.item_height + 6.0f
+                                              : std::max(1u, child_count) * (style_.item_height + flex.gap));
+    const UiRect container = next_item_rect(flex_h);
+    FlexState st{};
+    st.container = container;
+    st.direction = flex.direction;
+    st.align = flex.align;
+    st.justify = flex.justify;
+    st.gap = flex.gap;
+    st.child_count = std::max(1u, child_count);
+    flex_stack_.push_back(st);
+}
+
+void UiContext::end_flex() noexcept {
+    if (!flex_stack_.empty()) flex_stack_.pop_back();
+}
+
+void UiContext::begin_scroll(std::string_view /*id*/, float height, float& scroll_y) noexcept {
+    if (!in_panel_) return;
+    const UiRect viewport = next_item_rect(height);
+    scroll_y = std::max(0.0f, scroll_y);
+    if (viewport.contains(mouse_x_, mouse_y_)) {
+        hovered_any_ = true;
+        scroll_y = std::max(0.0f, scroll_y + frame_input_.scroll_delta);
+    }
+    ScrollState st{};
+    st.viewport = viewport;
+    st.scroll_y = scroll_y;
+    st.restore_cursor_y = cursor_y_;
+    st.scroll_ref = &scroll_y;
+    scroll_stack_.push_back(st);
+    cursor_y_ = viewport.y - scroll_y;
+}
+
+void UiContext::end_scroll() noexcept {
+    if (scroll_stack_.empty()) return;
+    ScrollState st = scroll_stack_.back();
+    scroll_stack_.pop_back();
+    const float content_bottom = cursor_y_ - style_.item_spacing;
+    const float content_top = st.viewport.y - st.scroll_y;
+    const float content_height = std::max(0.0f, content_bottom - content_top);
+    const float max_scroll = std::max(0.0f, content_height - st.viewport.h);
+    if (st.scroll_ref) *st.scroll_ref = std::clamp(st.scroll_y, 0.0f, max_scroll);
+    cursor_y_ = st.restore_cursor_y;
 }
 
 void UiContext::begin_panel(std::string_view title, UiAnchor anchor,
@@ -199,6 +318,54 @@ void UiContext::progress_bar(std::string_view text, float fraction, float r, flo
     if (!text.empty()) {
         push_text(rect.x + 6.0f, rect.y + 4.0f, style_.text_scale * 0.9f, text, style_.text_color);
     }
+}
+
+bool UiContext::text_input(std::string_view label, std::string& value) noexcept {
+    if (!in_panel_) return false;
+    const uint64_t id = next_widget_id(label);
+    const UiRect rect = next_item_rect(style_.item_height + 6.0f);
+    const bool hovered = rect.contains(mouse_x_, mouse_y_);
+    if (hovered) hovered_any_ = true;
+
+    bool changed = false;
+    if (mouse_pressed_) {
+        if (hovered) {
+            active_text_id_ = id;
+            active_id_ = id;
+        } else if (active_text_id_ == id) {
+            active_text_id_ = 0;
+        }
+    }
+    if (active_text_id_ == id) {
+        if (!frame_input_.text.empty()) {
+            value += frame_input_.text;
+            if (font_atlas_) (void)font_atlas_->ensure_glyphs(frame_input_.text);
+            changed = true;
+        }
+        if (frame_input_.backspace && !value.empty()) {
+            size_t cut = value.size() - 1;
+            while (cut > 0 && (static_cast<unsigned char>(value[cut]) & 0xC0u) == 0x80u) --cut;
+            value.resize(cut);
+            changed = true;
+        }
+        if (frame_input_.submit) {
+            active_text_id_ = 0;
+            active_id_ = 0;
+        }
+    }
+
+    const float bg_color[4]{0.03f, 0.05f, 0.09f, 0.96f};
+    push_rect(rect, bg_color);
+    push_rect(UiRect{rect.x, rect.y + rect.h - 2.0f, rect.w, 2.0f},
+              active_text_id_ == id ? style_.accent : style_.button_normal);
+    std::string display;
+    display.reserve(label.size() + value.size() + 4);
+    display.append(label);
+    display.append(": ");
+    display.append(value);
+    if (active_text_id_ == id) display.push_back('|');
+    push_text(rect.x + 6.0f, rect.y + 5.0f, style_.text_scale * 0.9f, display, style_.text_color);
+    return changed;
 }
 
 void UiContext::end_panel() noexcept {

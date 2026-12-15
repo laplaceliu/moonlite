@@ -14,6 +14,7 @@ struct PostFxUniforms {
     float shockwaveRadius;
     uint debugView; // 0=Final, 1=Albedo, 2=Normal, 3=Roughness, 4=LightingOnly, 5=Wireframe
     float4 shockwaveCenterTime; // xy = screen UV center, z = time, w = pad
+    float4 aaParams; // x = taaBlend, y = fxaaEnabled, z = taaEnabled, w = pad
 };
 
 struct VsOut {
@@ -25,6 +26,7 @@ struct VsOut {
 [[vk::binding(1, 0)]] Texture2D<float4> hdrColorTex;
 [[vk::binding(2, 0)]] SamplerState linearSampler;
 [[vk::binding(3, 0)]] DepthTexture2D depthTex;
+[[vk::binding(4, 0)]] Texture2D<float4> taaHistoryTex;
 
 [shader("vertex")]
 VsOut vs_main(uint vertexId : SV_VertexID) {
@@ -46,6 +48,12 @@ float3 aces_tonemap(float3 x) {
     float d = 0.59;
     float e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+float3 tonemap_uv_to_srgb(float2 uv) {
+    float3 h = hdrColorTex.SampleLevel(linearSampler, clamp(uv, 0.0, 1.0), 0.0).rgb;
+    float3 ldr = aces_tonemap(h * uPost.exposure);
+    return pow(ldr, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
 }
 
 [shader("fragment")]
@@ -77,6 +85,12 @@ float4 fs_main(VsOut input) : SV_Target0 {
         hdr.b = hdrColorTex.SampleLevel(linearSampler, clamp(uv - offset, 0.0, 1.0), 0.0).b;
     } else {
         hdr = hdrColorTex.SampleLevel(linearSampler, uv, 0.0).rgb;
+    }
+
+    // Temporal anti-aliasing history blend (previous frame HDR color)
+    if (uPost.aaParams.x > 0.001 && uPost.aaParams.z > 0.5) {
+        float3 history = taaHistoryTex.SampleLevel(linearSampler, uv, 0.0).rgb;
+        hdr = lerp(hdr, history, clamp(uPost.aaParams.x, 0.0, 0.95));
     }
 
     int2 px = int2(int(clamp(uv.x * float(uPost.width), 0.0, float(uPost.width - 1u))),
@@ -136,5 +150,32 @@ float4 fs_main(VsOut input) : SV_Target0 {
     float3 combined = hdr * ao + ssr + bloom;
     float3 ldr = aces_tonemap(combined * uPost.exposure);
     float3 srgb = pow(ldr, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+
+    // 6. FXAA-style edge-directed anti-aliasing (5-tap luma neighborhood)
+    if (uPost.aaParams.y > 0.5) {
+        float3 rgbNW = tonemap_uv_to_srgb(uv + float2(-1.0, -1.0) * texel);
+        float3 rgbNE = tonemap_uv_to_srgb(uv + float2( 1.0, -1.0) * texel);
+        float3 rgbSW = tonemap_uv_to_srgb(uv + float2(-1.0,  1.0) * texel);
+        float3 rgbSE = tonemap_uv_to_srgb(uv + float2( 1.0,  1.0) * texel);
+        float3 lumW = float3(0.299, 0.587, 0.114);
+        float lumaM  = dot(srgb, lumW);
+        float lumaNW = dot(rgbNW, lumW);
+        float lumaNE = dot(rgbNE, lumW);
+        float lumaSW = dot(rgbSW, lumW);
+        float lumaSE = dot(rgbSE, lumW);
+        float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+        float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+        float2 dir = float2(-((lumaNW + lumaNE) - (lumaSW + lumaSE)),
+                             ((lumaNW + lumaSW) - (lumaNE + lumaSE)));
+        float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.25 * 0.125, 1.0 / 128.0);
+        float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+        dir = clamp(dir * rcpDirMin, float2(-8.0, -8.0), float2(8.0, 8.0)) * texel;
+        float3 rgbA = 0.5 * (tonemap_uv_to_srgb(uv + dir * (1.0 / 3.0 - 0.5)) +
+                             tonemap_uv_to_srgb(uv + dir * (2.0 / 3.0 - 0.5)));
+        float3 rgbB = rgbA * 0.5 + 0.25 * (tonemap_uv_to_srgb(uv - dir * 0.5) +
+                                           tonemap_uv_to_srgb(uv + dir * 0.5));
+        float lumaB = dot(rgbB, lumW);
+        srgb = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+    }
     return float4(srgb, 1.0);
 }

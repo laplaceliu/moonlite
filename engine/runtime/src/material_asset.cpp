@@ -52,7 +52,8 @@ std::string stem_of(std::string_view vfs_path) noexcept {
 
 Result<std::vector<std::byte>> MaterialAssetDoc::serialize() const noexcept {
     std::vector<std::byte> out;
-    out.reserve(64 + name.size() + albedo_ktx2_path.size());
+    out.reserve(96 + name.size() + albedo_ktx2_path.size() + normal_ktx2_path.size() +
+                metallic_roughness_ktx2_path.size() + ao_ktx2_path.size());
     append_pod(out, kMagic);
     append_pod(out, kVersion);
     append_str(out, name);
@@ -61,6 +62,10 @@ Result<std::vector<std::byte>> MaterialAssetDoc::serialize() const noexcept {
     append_pod(out, metallic);
     append_pod(out, ao);
     append_str(out, albedo_ktx2_path);
+    append_str(out, normal_ktx2_path);
+    append_str(out, metallic_roughness_ktx2_path);
+    append_str(out, ao_ktx2_path);
+    append_pod(out, normal_scale);
     return out;
 }
 
@@ -70,7 +75,7 @@ Result<MaterialAssetDoc> MaterialAssetDoc::deserialize(std::span<const std::byte
     uint32_t version = 0;
     MaterialAssetDoc mat;
     if (!read_pod(data, pos, magic) || magic != kMagic ||
-        !read_pod(data, pos, version) || version != kVersion ||
+        !read_pod(data, pos, version) || (version != 1u && version != kVersion) ||
         !read_str(data, pos, mat.name) ||
         !read_pod(data, pos, mat.base_color) ||
         !read_pod(data, pos, mat.roughness) ||
@@ -78,6 +83,14 @@ Result<MaterialAssetDoc> MaterialAssetDoc::deserialize(std::span<const std::byte
         !read_pod(data, pos, mat.ao) ||
         !read_str(data, pos, mat.albedo_ktx2_path)) {
         return make_error(ErrorCode::InvalidFormat, "invalid .mat asset");
+    }
+    if (version >= 2u) {
+        if (!read_str(data, pos, mat.normal_ktx2_path) ||
+            !read_str(data, pos, mat.metallic_roughness_ktx2_path) ||
+            !read_str(data, pos, mat.ao_ktx2_path) ||
+            !read_pod(data, pos, mat.normal_scale)) {
+            return make_error(ErrorCode::InvalidFormat, "invalid .mat v2 asset");
+        }
     }
     return mat;
 }
@@ -117,9 +130,13 @@ bool MaterialRegistry::apply(uint32_t id, const MaterialAssetDoc& doc) noexcept 
     desc.metallic = doc.metallic;
     desc.ao = doc.ao;
     desc.albedo_tex_id = 0;
+    desc.normal_tex_id = 0;
+    desc.metallic_roughness_tex_id = 0;
+    desc.ao_tex_id = 0;
+    desc.normal_scale = doc.normal_scale;
 
-    if (!doc.albedo_ktx2_path.empty()) {
-        const std::string tex_path(doc.albedo_ktx2_path);
+    auto resolve_texture = [&](const std::string& tex_path) -> uint32_t {
+        if (tex_path.empty()) return 0;
         auto tex_it = texture_ids_.find(tex_path);
         if (tex_it == texture_ids_.end()) {
             if (auto bytes = vfs_.read_file(tex_path)) {
@@ -131,12 +148,20 @@ bool MaterialRegistry::apply(uint32_t id, const MaterialAssetDoc& doc) noexcept 
                 }
             }
         }
-        if (tex_it != texture_ids_.end()) {
-            desc.albedo_tex_id = tex_it->second;
-        }
-    }
+        return (tex_it == texture_ids_.end()) ? 0u : tex_it->second;
+    };
+
+    desc.albedo_tex_id = resolve_texture(doc.albedo_ktx2_path);
+    desc.normal_tex_id = resolve_texture(doc.normal_ktx2_path);
+    desc.metallic_roughness_tex_id = resolve_texture(doc.metallic_roughness_ktx2_path);
+    desc.ao_tex_id = resolve_texture(doc.ao_ktx2_path);
 
     renderer_.set_material(id, desc);
+    if (!renderer_.configure_material_textures(rhi_, id, desc.albedo_tex_id, desc.normal_tex_id,
+                                               desc.metallic_roughness_tex_id, desc.ao_tex_id)) {
+        // Materials can still render with the default bind group if no GPU device is active.
+        return true;
+    }
     return true;
 }
 

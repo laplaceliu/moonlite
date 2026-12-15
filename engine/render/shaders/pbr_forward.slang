@@ -4,6 +4,7 @@ struct FrameGlobals {
     float4x4 viewProj;
     float4x4 viewMat;
     float4x4 shadowViewProj[4];
+    float4x4 spotViewProj[8];
     float4 cascadeSplits;  // 4 cascade far distances in view space
     float4 cameraPosTime;  // xyz = camera world pos, w = time
     float4 lightDirInt;    // xyz = directional light dir (toward light), w = intensity
@@ -15,6 +16,8 @@ struct FrameGlobals {
 struct MaterialParams {
     float4 baseColorFactor; // rgb = tint, a = alpha
     float4 pbrParams;       // x = roughness, y = metallic, z = ao, w = hasAlbedoTex
+    float4 texFlags;        // x = hasAlbedoTex, y = hasNormalTex, z = hasMetallicRoughnessTex, w = hasAOTex
+    float4 normalScalePad;  // x = normalScale
 };
 
 struct InstanceInput {
@@ -26,8 +29,10 @@ struct InstanceInput {
 };
 
 struct PointLightData {
-    float4 posRadius; // xyz = view-space position, w = radius
-    float4 colorInt;  // rgb = color, w = intensity
+    float4 posRadius;     // xyz = view-space position, w = radius
+    float4 colorInt;      // rgb = color, w = intensity
+    float4 directionCone; // xyz = view-space spot direction, w = outer cone cosine
+    float4 coneParams;    // x = inner cone cosine, y = castShadow, z = shadow slot
 };
 
 struct ClusterLightList {
@@ -61,11 +66,15 @@ struct VertexOutput {
 [[vk::binding(3, 0)]] Texture2D<float4> iblEnvMap;
 [[vk::binding(4, 0)]] SamplerState envSampler;
 [[vk::binding(5, 0)]] Texture2D<float4> brdfLut;
+[[vk::binding(6, 0)]] DepthTexture2D spotShadowAtlas;
 
-// Group 1: Material UBO + KTX2 Albedo Texture + Sampler
+// Group 1: Material UBO + KTX2 PBR texture slots + Sampler
 [[vk::binding(0, 1)]] ConstantBuffer<MaterialParams> uMat;
 [[vk::binding(1, 1)]] Texture2D<float4> albedoTex;
 [[vk::binding(2, 1)]] SamplerState matSampler;
+[[vk::binding(3, 1)]] Texture2D<float4> normalTex;
+[[vk::binding(4, 1)]] Texture2D<float4> metallicRoughnessTex;
+[[vk::binding(5, 1)]] Texture2D<float4> aoTex;
 
 // Group 2: Scene Storage Buffers (Transforms/Instances, VisibleIndices, PointLights, ClusterGrid, BonePalette)
 [[vk::binding(0, 2)]] StructuredBuffer<InstanceInput> instances;
@@ -143,6 +152,25 @@ float2 dir_to_equirect_uv(float3 d) {
     return float2(phi / (2.0 * PI) + 0.5, 0.5 - theta / PI);
 }
 
+// Tangent-space normal mapping using screen-space derivatives (no vertex tangent required).
+float3 perturb_normal_derivative(float3 N, float3 worldPos, float2 uv, float3 normalSample, float normalScale) {
+    float3 dp1 = ddx(worldPos);
+    float3 dp2 = ddy(worldPos);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+    float3 dp2perp = cross(dp2, N);
+    float3 dp1perp = cross(N, dp1);
+    float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invmax = rsqrt(max(dot(T, T), dot(B, B)) + 1e-6);
+    T *= invmax;
+    B *= invmax;
+    float3 n = normalSample * 2.0 - 1.0;
+    n.xy *= normalScale;
+    n.z = max(n.z, 0.05);
+    return normalize(T * n.x + B * n.y + N * n.z);
+}
+
 float sample_csm_shadow_pcf(float3 worldPos, float viewZ) {
     uint cascades = uFrame.screenCluster.w;
     if (cascades == 0u) return 1.0;
@@ -177,6 +205,29 @@ float sample_csm_shadow_pcf(float3 worldPos, float viewZ) {
     return sum / 9.0;
 }
 
+float sample_spot_shadow(float3 worldPos, uint slot) {
+    if (slot >= 8u) return 1.0;
+    float4 sc = mul(uFrame.spotViewProj[slot], float4(worldPos, 1.0));
+    if (sc.w <= 0.0001) return 1.0;
+    float3 ndc = sc.xyz / sc.w;
+    float2 baseUv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (baseUv.x < 0.01 || baseUv.x > 0.99 || baseUv.y < 0.01 || baseUv.y > 0.99 || ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    float2 tileOff = float2(float(slot & 3u), float(slot >> 2u)) * 0.25;
+    float2 uv = tileOff + baseUv * 0.25;
+    float bias = uFrame.clipNearFar.w;
+    float texel = 1.0 / 1024.0;
+    float sum = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float2 suv = clamp(uv + float2(float(dx), float(dy)) * texel, tileOff, tileOff + float2(0.249, 0.249));
+            sum += spotShadowAtlas.SampleCmpLevelZero(shadowSampler, suv, ndc.z - bias);
+        }
+    }
+    return sum / 9.0;
+}
+
 [shader("fragment")]
 float4 fs_main(VertexOutput input) : SV_Target0 {
     float3 N = normalize(input.worldNrm);
@@ -184,13 +235,27 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
     float3 L = normalize(uFrame.lightDirInt.xyz);
     uint dbg = uFrame.screenCluster.z;
 
-    float3 texCol = albedoTex.Sample(matSampler, input.uv).rgb;
     float3 baseTint = (input.colorRoughness.a > 0.0) ? input.colorRoughness.rgb : uMat.baseColorFactor.rgb;
-    float3 albedo = baseTint * lerp(float3(1.0, 1.0, 1.0), texCol, step(0.5, uMat.pbrParams.w));
+    float3 albedo = baseTint;
+    if (uMat.texFlags.x > 0.5) {
+        albedo *= albedoTex.Sample(matSampler, input.uv).rgb;
+    }
     float roughness = clamp((input.colorRoughness.a > 0.0) ? input.colorRoughness.a : uMat.pbrParams.x, 0.04, 1.0);
     float metallic = clamp((input.emissiveMetal.a >= 0.0) ? input.emissiveMetal.a : uMat.pbrParams.y, 0.0, 1.0);
     float3 emissive = input.emissiveMetal.rgb;
     float ao = uMat.pbrParams.z;
+    if (uMat.texFlags.z > 0.5) {
+        float4 mr = metallicRoughnessTex.Sample(matSampler, input.uv);
+        roughness = clamp(roughness * mr.g, 0.04, 1.0);
+        metallic = clamp(metallic * mr.b, 0.0, 1.0);
+    }
+    if (uMat.texFlags.w > 0.5) {
+        ao *= aoTex.Sample(matSampler, input.uv).r;
+    }
+    if (uMat.texFlags.y > 0.5) {
+        float3 normalSample = normalTex.Sample(matSampler, input.uv).xyz;
+        N = perturb_normal_derivative(N, input.worldPos, input.uv, normalSample, uMat.normalScalePad.x);
+    }
 
     // Subtle sci-fi floor panel grid & metallic wear variation on horizontal floor tiles
     if (N.y > 0.85 && abs(input.worldPos.y) < 0.25) {
@@ -237,11 +302,23 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
             PointLightData pl = lights[li];
             float3 toL = pl.posRadius.xyz - input.viewPos;
             float dist = length(toL);
-            if (dist < pl.posRadius.w && dist > 0.001) {
-                float atten = pow(clamp(1.0 - dist / pl.posRadius.w, 0.0, 1.0), 2.0);
-                direct += eval_pbr_light(N, V, toL / dist, pl.colorInt.rgb * pl.colorInt.w * atten,
-                                         evalAlbedo, roughness, metallic, f0);
+            if (dist >= pl.posRadius.w || dist <= 0.001) continue;
+            float3 Ldir = toL / dist;
+            float atten = pow(clamp(1.0 - dist / pl.posRadius.w, 0.0, 1.0), 2.0);
+            float spotAtten = 1.0;
+            if (pl.directionCone.w > 0.0) {
+                float cosAngle = dot(normalize(pl.directionCone.xyz), -Ldir);
+                float outer = pl.directionCone.w;
+                float inner = max(pl.coneParams.x, outer + 0.0001);
+                if (cosAngle < outer) continue;
+                spotAtten = smoothstep(outer, inner, cosAngle);
             }
+            float3 contrib = eval_pbr_light(N, V, Ldir, pl.colorInt.rgb * pl.colorInt.w * atten * spotAtten,
+                                            evalAlbedo, roughness, metallic, f0);
+            if (pl.coneParams.y > 0.5) {
+                contrib *= sample_spot_shadow(input.worldPos, uint(max(0.0, pl.coneParams.z)));
+            }
+            direct += contrib;
         }
     }
 

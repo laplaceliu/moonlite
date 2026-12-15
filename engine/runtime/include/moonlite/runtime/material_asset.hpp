@@ -18,7 +18,7 @@ namespace moonlite {
 // hot-reloaded material files and editor-authored documents use one on-disk model.
 struct MaterialAssetDoc {
     static constexpr uint32_t kMagic = 0x54414D4Du; // "MMAT"
-    static constexpr uint32_t kVersion = 1u;
+    static constexpr uint32_t kVersion = 2u;
 
     std::string name{"DefaultPbr"};
     float base_color[4]{0.8f, 0.8f, 0.8f, 1.0f};
@@ -26,6 +26,10 @@ struct MaterialAssetDoc {
     float metallic{0.0f};
     float ao{1.0f};
     std::string albedo_ktx2_path;
+    std::string normal_ktx2_path;
+    std::string metallic_roughness_ktx2_path;
+    std::string ao_ktx2_path;
+    float normal_scale{1.0f};
 
     Result<std::vector<std::byte>> serialize() const noexcept;
     static Result<MaterialAssetDoc> deserialize(std::span<const std::byte> data) noexcept;

@@ -10,8 +10,10 @@ struct ClusterConfig {
 };
 
 struct PointLightData {
-    float4 posRadius;    // xyz = view-space position, w = radius
-    float4 colorInt;     // rgb = color, w = intensity
+    float4 posRadius;      // xyz = view-space position, w = radius
+    float4 colorInt;       // rgb = color, w = intensity
+    float4 directionCone;  // xyz = view-space spot direction, w = outer cone cosine
+    float4 coneParams;     // x = inner cone cosine, y = castShadow, z = shadow slot
 };
 
 struct ClusterLightList {

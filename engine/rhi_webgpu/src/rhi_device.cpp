@@ -547,8 +547,8 @@ void RhiDevice::create_backend_texture(uint32_t idx) noexcept {
                 dst.texture = gpu_->textures[idx];
                 dst.mipLevel = w.mip_level;
                 WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-                layout.bytesPerRow = w.width * 4;
-                layout.rowsPerImage = w.height;
+                layout.bytesPerRow = w.bytes_per_row ? w.bytes_per_row : (w.width * 4);
+                layout.rowsPerImage = w.rows_per_image ? w.rows_per_image : w.height;
                 WGPUExtent3D extent{w.width, w.height, 1};
                 wgpuQueueWriteTexture(gpu_->queue, &dst, w.rgba.data(), w.rgba.size(), &layout, &extent);
             }
@@ -1149,7 +1149,48 @@ VoidResult RhiDevice::write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_l
         w.mip_level = mip_level;
         w.width = width;
         w.height = height;
+        w.bytes_per_row = width * 4;
+        w.rows_per_image = height;
         w.rgba.assign(rgba.begin(), rgba.end());
+        textures_[h.id].pending_writes.push_back(std::move(w));
+    }
+#endif
+    return {};
+}
+
+VoidResult RhiDevice::write_texture_mip_compressed(RhiTextureHandle h, uint32_t mip_level,
+                                                  uint32_t width, uint32_t height,
+                                                  TextureFormat format,
+                                                  std::span<const uint8_t> blocks) noexcept {
+    if (!is_texture_alive(h)) return make_error(ErrorCode::ResourceDestroyed, "texture invalid");
+    const bool is_compressed = (format == TextureFormat::BC7RGBAUnorm ||
+                                format == TextureFormat::ETC2RGBA8Unorm ||
+                                format == TextureFormat::ASTC4x4Unorm);
+    if (!is_compressed) return make_error(ErrorCode::InvalidArgument, "not a compressed format");
+    const uint32_t blocks_x = (width + 3u) / 4u;
+    const uint32_t blocks_y = (height + 3u) / 4u;
+    const size_t required = static_cast<size_t>(blocks_x) * blocks_y * 16u;
+    if (blocks.size() < required) {
+        return make_error(ErrorCode::OutOfBounds, "compressed block data smaller than texture mip");
+    }
+#if MOONLITE_HAS_WEBGPU
+    if (gpu_->queue && h.id < gpu_->textures.size() && gpu_->textures[h.id]) {
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = gpu_->textures[h.id];
+        dst.mipLevel = mip_level;
+        WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        layout.bytesPerRow = blocks_x * 16u;
+        layout.rowsPerImage = blocks_y;
+        WGPUExtent3D extent{width, height, 1};
+        wgpuQueueWriteTexture(gpu_->queue, &dst, blocks.data(), required, &layout, &extent);
+    } else {
+        PendingTextureWrite w;
+        w.mip_level = mip_level;
+        w.width = width;
+        w.height = height;
+        w.bytes_per_row = blocks_x * 16u;
+        w.rows_per_image = blocks_y;
+        w.rgba.assign(blocks.begin(), blocks.begin() + static_cast<ptrdiff_t>(required));
         textures_[h.id].pending_writes.push_back(std::move(w));
     }
 #endif
@@ -1187,6 +1228,33 @@ VoidResult RhiDevice::submit_compute_pass(RhiPipelineHandle compute_pipe,
 #endif
     stats_.compute_pass_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
+    return {};
+}
+
+VoidResult RhiDevice::copy_texture(RhiTextureHandle dst, RhiTextureHandle src) noexcept {
+    if (!is_texture_alive(dst) || !is_texture_alive(src)) {
+        return make_error(ErrorCode::ResourceDestroyed, "copy_texture handle invalid");
+    }
+#if MOONLITE_HAS_WEBGPU
+    if (!gpu_->device || !gpu_->queue || dst.id >= gpu_->textures.size() || src.id >= gpu_->textures.size()) {
+        return {};
+    }
+    WGPUTexture dst_tex = gpu_->textures[dst.id];
+    WGPUTexture src_tex = gpu_->textures[src.id];
+    if (!dst_tex || !src_tex) return {};
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+    WGPUTexelCopyTextureInfo src_info = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src_info.texture = src_tex;
+    WGPUTexelCopyTextureInfo dst_info = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst_info.texture = dst_tex;
+    const auto& sd = textures_[src.id].desc;
+    WGPUExtent3D extent{std::max(1u, sd.width), std::max(1u, sd.height), 1};
+    wgpuCommandEncoderCopyTextureToTexture(enc, &src_info, &dst_info, &extent);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+#endif
     return {};
 }
 

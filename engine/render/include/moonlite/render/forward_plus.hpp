@@ -1,6 +1,7 @@
 #pragma once
 
 #include "moonlite/core/math.hpp"
+#include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
 #include "moonlite/render/gpu_compute_systems.hpp"
@@ -56,6 +57,9 @@ struct SceneFxState {
     float clear_rgba[4]{0.04f, 0.06f, 0.10f, 1.0f};
     RenderDebugView debug_view{RenderDebugView::Final};
     bool skybox_enabled{false};
+    bool fxaa_enabled{true};
+    bool taa_enabled{false};
+    float taa_blend{0.15f};
 };
 
 struct PointLight {
@@ -63,6 +67,11 @@ struct PointLight {
     float radius{10.0f};
     Vec3 color{1.0f, 1.0f, 1.0f};
     float intensity{1.0f};
+    // Spot extension: outer_cone_cos > 0 enables a cone; <= 0 behaves as an omnidirectional point light.
+    Vec3 direction{0.0f, -1.0f, 0.0f};
+    float inner_cone_cos{0.0f};
+    float outer_cone_cos{0.0f};
+    bool cast_shadow{false};
 };
 
 struct CameraState {
@@ -79,7 +88,11 @@ struct MaterialDesc {
     float roughness{0.35f};
     float metallic{0.25f};
     float ao{1.0f};
-    uint32_t albedo_tex_id{0}; // 0 => procedural / no texture override
+    uint32_t albedo_tex_id{0};               // 0 => procedural / no texture override
+    uint32_t normal_tex_id{0};               // tangent-space normal map (RGBA8)
+    uint32_t metallic_roughness_tex_id{0};   // glTF metallicRoughness: G=roughness, B=metallic
+    uint32_t ao_tex_id{0};                   // AO map: R channel
+    float normal_scale{1.0f};
 };
 
 struct UiQuadCmd {
@@ -94,11 +107,14 @@ struct RenderFrameStats {
     uint32_t culled_instances{0};
     uint32_t transparent_instances{0};
     uint32_t active_lights{0};
+    uint32_t shadowed_lights{0};
     uint32_t csm_cascades{3};
     uint32_t scaled_width{0};
     uint32_t scaled_height{0};
     bool gtao_enabled{true};
     bool bloom_enabled{true};
+    bool fxaa_enabled{false};
+    bool taa_enabled{false};
     bool hiz_enabled{false};
     uint32_t executed_passes{0};
     uint32_t culled_passes{0};
@@ -126,9 +142,20 @@ public:
     uint32_t register_mesh(rhi::RhiDevice& device, const MeshAsset& mesh) noexcept;
     uint32_t register_ktx2_texture(rhi::RhiDevice& device, const Ktx2Texture& ktx) noexcept;
     void set_material(uint32_t material_id, const MaterialDesc& mat) noexcept;
+    // Binds all four PBR texture slots (albedo/normal/metallic-roughness/AO) for one material.
+    bool configure_material_textures(rhi::RhiDevice& device, uint32_t material_id,
+                                     uint32_t albedo_tex_id, uint32_t normal_tex_id,
+                                     uint32_t metallic_roughness_tex_id, uint32_t ao_tex_id) noexcept;
+    MaterialDesc material_desc(uint32_t material_id) const noexcept {
+        return (material_id < materials_.size()) ? materials_[material_id] : MaterialDesc{};
+    }
+    size_t material_count() const noexcept { return materials_.size(); }
+    size_t texture_count() const noexcept { return textures_.size(); }
     void set_bone_matrices(std::span<const Mat4> bones) noexcept;
     void set_scene_fx(const SceneFxState& fx) noexcept { scene_fx_ = fx; }
     const SceneFxState& scene_fx() const noexcept { return scene_fx_; }
+    // Registers a TaskGraph task that completes once all async-created pipelines are ready.
+    TaskId register_pipeline_prewarm(TaskGraph& tg, rhi::RhiDevice& device) noexcept;
     void set_hdr_overlay_callback(HdrOverlayCallback cb) noexcept { hdr_overlay_cb_ = std::move(cb); }
 
     // ---- Shader hot reload (M1-c) ----
@@ -214,6 +241,9 @@ private:
 
     static constexpr uint32_t kMaxInstances = 2048;
     static constexpr uint32_t kMaxLights = 256;
+    static constexpr uint32_t kMaxSpotShadows = 8;
+    static constexpr uint32_t kSpotShadowAtlasSize = 1024; // 4x4 grid of 256x256 spot shadow tiles
+    static constexpr uint32_t kSpotShadowTileSize = 256;
     static constexpr uint32_t kMaxBones = 256;
     static constexpr uint32_t kTotalClusters = 16 * 9 * 24; // 3456
     static constexpr uint32_t kShadowAtlasSize = 1024;     // 2x2 grid of 512x512 cascades
@@ -238,6 +268,8 @@ private:
     rhi::RhiBufferHandle cluster_ubo_{};
     rhi::RhiBufferHandle depth_pass_ubo_{};
     rhi::RhiBufferHandle shadow_pass_ubos_[4]{};
+    rhi::RhiBufferHandle spot_pass_ubos_[kMaxSpotShadows]{};
+    rhi::RhiTextureHandle spot_shadow_atlas_{};
     rhi::RhiBufferHandle hiz_ubo_{};
     rhi::RhiBufferHandle post_fx_ubo_{};
     rhi::RhiBufferHandle ui_ubo_{};
@@ -256,6 +288,8 @@ private:
     // Render targets & default IBL / Shadow / MSDF textures
     rhi::RhiTextureHandle offscreen_color_{};
     rhi::RhiTextureHandle hdr_color_{};
+    rhi::RhiTextureHandle taa_history_tex_{};
+    bool taa_history_valid_{false};
     rhi::RhiTextureHandle depth_tex_{};
     rhi::RhiTextureHandle shadow_atlas_{};
     rhi::RhiTextureHandle pick_tex_{};
@@ -286,9 +320,11 @@ private:
     rhi::RhiBindGroupHandle depth_g0_bg_{};
     rhi::RhiBindGroupHandle depth_g1_bg_{};
     rhi::RhiBindGroupHandle shadow_g0_bgs_[4]{};
+    rhi::RhiBindGroupHandle spot_g0_bgs_[kMaxSpotShadows]{};
     rhi::RhiBindGroupHandle hiz_bg_{};
     rhi::RhiBindGroupHandle fwd_g0_bg_{};
     rhi::RhiBindGroupHandle fwd_g1_default_bg_{};
+    std::vector<rhi::RhiBindGroupHandle> material_bgs_;
     rhi::RhiBindGroupHandle fwd_g2_bg_{};
     rhi::RhiBindGroupHandle post_fx_bg_{};
     rhi::RhiBindGroupHandle ui_bg_{};
@@ -331,6 +367,8 @@ private:
     struct GpuPointLight {
         float pos_radius[4]{0.0f, 0.0f, 0.0f, 1.0f};
         float color_int[4]{1.0f, 1.0f, 1.0f, 1.0f};
+        float direction_cone[4]{0.0f, -1.0f, 0.0f, 0.0f}; // xyz = view-space dir, w = outer cone cos
+        float cone_params[4]{0.0f, 0.0f, 0.0f, 0.0f};     // x=inner cos, y=castShadow, z=shadow slot
     };
     struct UiVertex {
         float pos[2];

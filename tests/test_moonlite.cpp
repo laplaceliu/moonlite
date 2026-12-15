@@ -487,7 +487,7 @@ void test_real_webgpu_slang_forward_plus() {
     cam.aspect = 1.0f;
 
     const render::PointLight lights[1] = {
-        {{1.5f, 2.0f, 2.0f}, 15.0f, {1.0f, 0.9f, 0.8f}, 6.0f},
+        {{1.5f, 2.0f, 2.0f}, 15.0f, {1.0f, 0.9f, 0.8f}, 6.0f, {0.0f, -1.0f, 0.0f}, 0.0f, 0.0f, false},
     };
     renderer.build_and_render(rhi, rg, world, transforms, cam, lights, 64, 64);
     ML_CHECK(renderer.last_stats().gpu_executed);
@@ -728,6 +728,24 @@ void test_forge_gltf_and_websocket_hot_reload() {
     auto mip0 = ktx_res->decode_level_rgba8(0);
     ML_CHECK(mip0.has_value());
     ML_CHECK((*mip0)[0] == 204 && (*mip0)[1] == 51 && (*mip0)[2] == 26);
+
+    // M3: import-gltf --compress bc7 produces block-compressed KTX2 that still decodes.
+    const auto out_bc7 = tmp_dir / "imported_bc7";
+    auto imp_bc7 = forge::import_gltf_to_dir(gltf_path.string(), out_bc7.string(),
+                                             render::Ktx2Compression::BC7);
+    ML_CHECK(imp_bc7.has_value() && imp_bc7->textures_exported == 1);
+    auto ktx_bc7_res = render::Ktx2Texture::parse(read_all(out_bc7 / "tex_0.ktx2"));
+    ML_CHECK(ktx_bc7_res.has_value());
+    if (ktx_bc7_res) {
+        ML_CHECK(ktx_bc7_res->vk_format == render::Ktx2Texture::kVkFormatBC7UnormBlock);
+        auto bc7_mip0 = ktx_bc7_res->decode_level_rgba8(0);
+        ML_CHECK(bc7_mip0.has_value());
+        if (bc7_mip0) {
+            ML_CHECK(std::abs(int((*bc7_mip0)[0]) - 204) <= 8);
+            ML_CHECK(std::abs(int((*bc7_mip0)[1]) - 51) <= 8);
+            ML_CHECK(std::abs(int((*bc7_mip0)[2]) - 26) <= 8);
+        }
+    }
 
     // 2. Real RFC 6455 WebSocket Hot-Reload test (< 50 ms)
     const auto script_path = tmp_dir / "scripts" / "live.luau";
@@ -1771,7 +1789,9 @@ void test_m1_scene_data_model() {
         render::ForwardPlusRenderer renderer;
         MaterialRegistry materials(vfs, renderer, rhi_dev);
         vfs.put_overlay_file("materials/steel.mat",
-                             *MaterialAssetDoc{"steel", {0.5f, 0.5f, 0.55f, 1.0f}, 0.35f, 0.9f, 1.0f, ""}.serialize());
+                             *MaterialAssetDoc{"steel", {0.5f, 0.5f, 0.55f, 1.0f}, 0.35f, 0.9f, 1.0f,
+                                               "", "", "", "", 1.0f}
+                                  .serialize());
 
         SceneSpawnContext ctx{&pw, &audio_eng, &animators, &materials};
         const size_t bodies_before = pw.body_count();
@@ -2619,6 +2639,389 @@ void test_m2_http_range_streaming() {
     std::printf("  Range streaming   : file:// + HTTP 206 + persisted OPFS cache verified\n");
 }
 
+// ---- M3: PBR texture slots, BC7/ASTC hardware compression, FXAA/TAA, Flex UI & CJK ----
+void test_m3_pbr_compression_and_ui() {
+    using namespace moonlite;
+    std::printf("[Test] M3 PBR maps + BC7/ASTC KTX2 + AA + Flex/Scroll/Text UI + CJK glyphs...\n");
+
+    // 1. KTX2 BC7 mode-6 / ASTC void-extent compression + decode + memory reduction
+    constexpr uint32_t kW = 64, kH = 64;
+    std::vector<uint8_t> rgba(size_t(kW) * kH * 4);
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const size_t o = (size_t(y) * kW + x) * 4;
+            rgba[o + 0] = static_cast<uint8_t>(x * 4);
+            rgba[o + 1] = static_cast<uint8_t>(y * 4);
+            rgba[o + 2] = static_cast<uint8_t>(((x ^ y) * 2) & 0xFF);
+            rgba[o + 3] = 255;
+        }
+    }
+    auto raw_ktx_bytes = render::Ktx2Texture::pack_rgba8(kW, kH, rgba, true, false,
+                                                         render::Ktx2Compression::None);
+    ML_CHECK(raw_ktx_bytes.has_value());
+    auto raw_ktx = render::Ktx2Texture::parse(*raw_ktx_bytes);
+    ML_CHECK(raw_ktx.has_value());
+    const uint64_t raw_stored = raw_ktx ? raw_ktx->stored_bytes() : 0;
+
+    auto bc7_bytes = render::Ktx2Texture::pack_rgba8(kW, kH, rgba, true, false,
+                                                     render::Ktx2Compression::BC7);
+    ML_CHECK(bc7_bytes.has_value());
+    auto bc7_ktx = render::Ktx2Texture::parse(*bc7_bytes);
+    ML_CHECK(bc7_ktx.has_value());
+    if (bc7_ktx) {
+        ML_CHECK(bc7_ktx->vk_format == render::Ktx2Texture::kVkFormatBC7UnormBlock);
+        ML_CHECK(bc7_ktx->compression() == render::Ktx2Compression::BC7);
+        ML_CHECK(bc7_ktx->stored_bytes() * 100ULL <= raw_stored * 30ULL); // >= 70% memory reduction
+        auto dec = bc7_ktx->decode_level_rgba8(0);
+        ML_CHECK(dec.has_value() && dec->size() == rgba.size());
+        if (dec) {
+            uint64_t err_sum = 0;
+            for (size_t i = 0; i < rgba.size(); ++i) {
+                err_sum += static_cast<uint64_t>(std::abs(int((*dec)[i]) - int(rgba[i])));
+            }
+            const double mean_err = double(err_sum) / double(rgba.size());
+            ML_CHECK(mean_err < 16.0);
+        }
+    }
+    // BC7 + Zstd supercompression roundtrip
+    auto bc7_zstd_bytes = render::Ktx2Texture::pack_rgba8(kW, kH, rgba, true, true,
+                                                          render::Ktx2Compression::BC7);
+    ML_CHECK(bc7_zstd_bytes.has_value());
+    auto bc7_zstd = render::Ktx2Texture::parse(*bc7_zstd_bytes);
+    ML_CHECK(bc7_zstd.has_value());
+    if (bc7_zstd) {
+        ML_CHECK(bc7_zstd->supercompression_scheme == render::Ktx2Texture::kSupercompressionZstd);
+        ML_CHECK(bc7_zstd->decode_level_rgba8(0).has_value());
+    }
+
+    // ASTC void-extent blocks: 4:1 reduction and exact constant color decode.
+    constexpr uint32_t kAw = 32, kAh = 32;
+    std::vector<uint8_t> astc_px(size_t(kAw) * kAh * 4);
+    for (size_t i = 0; i < size_t(kAw) * kAh; ++i) {
+        astc_px[i * 4 + 0] = 40;
+        astc_px[i * 4 + 1] = 120;
+        astc_px[i * 4 + 2] = 200;
+        astc_px[i * 4 + 3] = 255;
+    }
+    auto astc_bytes = render::Ktx2Texture::pack_rgba8(kAw, kAh, astc_px, false, false,
+                                                      render::Ktx2Compression::ASTC4x4);
+    ML_CHECK(astc_bytes.has_value());
+    auto astc_ktx = render::Ktx2Texture::parse(*astc_bytes);
+    ML_CHECK(astc_ktx.has_value());
+    if (astc_ktx) {
+        ML_CHECK(astc_ktx->vk_format == render::Ktx2Texture::kVkFormatAstc4x4UnormBlock);
+        ML_CHECK(astc_ktx->compression() == render::Ktx2Compression::ASTC4x4);
+        ML_CHECK(astc_ktx->stored_bytes() * 4ULL == uint64_t(kAw) * kAh * 4ULL);
+        auto dec = astc_ktx->decode_level_rgba8(0);
+        ML_CHECK(dec.has_value() && *dec == astc_px);
+    }
+
+    // RHI compressed texture upload path
+    {
+        rhi::RhiDevice rhi_dev;
+        auto rtex = rhi_dev.create_texture(rhi::TextureDesc{
+            "BC7Upload", 16, 16, 1, 1, rhi::TextureFormat::BC7RGBAUnorm, false, false, false, true});
+        std::vector<uint8_t> blocks(4 * 4 * 16, 0x40);
+        ML_CHECK(rhi_dev.write_texture_mip_compressed(rtex, 0, 16, 16,
+                                                      rhi::TextureFormat::BC7RGBAUnorm, blocks)
+                     .has_value());
+        ML_CHECK(!rhi_dev.write_texture_mip_compressed(rtex, 0, 16, 16,
+                                                       rhi::TextureFormat::BC7RGBAUnorm,
+                                                       std::span<const uint8_t>(blocks.data(), 8))
+                      .has_value());
+    }
+
+    // 2. MaterialAssetDoc v2 round-trip + v1 backwards compatibility
+    MaterialAssetDoc mat;
+    mat.name = "PbrMetal";
+    mat.base_color[0] = 0.6f;
+    mat.roughness = 0.28f;
+    mat.metallic = 0.85f;
+    mat.ao = 0.9f;
+    mat.albedo_ktx2_path = "tex/albedo.ktx2";
+    mat.normal_ktx2_path = "tex/normal.ktx2";
+    mat.metallic_roughness_ktx2_path = "tex/orm.ktx2";
+    mat.ao_ktx2_path = "tex/ao.ktx2";
+    mat.normal_scale = 0.55f;
+    auto mat_bytes = mat.serialize();
+    ML_CHECK(mat_bytes.has_value());
+    if (mat_bytes) {
+        auto rt = MaterialAssetDoc::deserialize(*mat_bytes);
+        ML_CHECK(rt.has_value());
+        if (rt) {
+            ML_CHECK(rt->name == "PbrMetal");
+            ML_CHECK(rt->normal_ktx2_path == "tex/normal.ktx2");
+            ML_CHECK(rt->metallic_roughness_ktx2_path == "tex/orm.ktx2");
+            ML_CHECK(rt->ao_ktx2_path == "tex/ao.ktx2");
+            ML_CHECK(std::fabs(rt->normal_scale - 0.55f) < 1e-6f);
+
+            // v1 bytes: same doc with empty v2 fields, version patched to 1 and v2 tail removed.
+            MaterialAssetDoc legacy = mat;
+            legacy.name = "Legacy";
+            legacy.normal_ktx2_path.clear();
+            legacy.metallic_roughness_ktx2_path.clear();
+            legacy.ao_ktx2_path.clear();
+            legacy.normal_scale = 1.0f;
+            auto legacy_bytes = legacy.serialize();
+            ML_CHECK(legacy_bytes.has_value());
+            if (legacy_bytes) {
+                // 3 empty strings (12B) + 4B normal_scale = 16 v2-only trailing bytes
+                const uint32_t v1 = 1u;
+                std::memcpy(legacy_bytes->data() + 4, &v1, sizeof(v1));
+                legacy_bytes->resize(legacy_bytes->size() - 16);
+                auto v1doc = MaterialAssetDoc::deserialize(*legacy_bytes);
+                ML_CHECK(v1doc.has_value());
+                if (v1doc) {
+                    ML_CHECK(v1doc->name == "Legacy");
+                    ML_CHECK(v1doc->albedo_ktx2_path == "tex/albedo.ktx2");
+                    ML_CHECK(v1doc->normal_ktx2_path.empty());
+                    ML_CHECK(std::fabs(v1doc->normal_scale - 1.0f) < 1e-6f);
+                }
+            }
+        }
+    }
+
+    // 3. MaterialRegistry resolves all four PBR texture slots into one material bind group
+    {
+        Vfs vfs;
+        auto add_tex = [&](const char* path, uint8_t r, uint8_t g, uint8_t b) {
+            std::vector<uint8_t> px(8 * 8 * 4);
+            for (size_t i = 0; i < 8 * 8; ++i) {
+                px[i * 4 + 0] = r;
+                px[i * 4 + 1] = g;
+                px[i * 4 + 2] = b;
+                px[i * 4 + 3] = 255;
+            }
+            auto packed = render::Ktx2Texture::pack_rgba8(8, 8, px, false, true);
+            ML_CHECK(packed.has_value());
+            if (packed) vfs.put_overlay_file(path, *packed);
+        };
+        add_tex("tex/albedo.ktx2", 200, 180, 160);
+        add_tex("tex/normal.ktx2", 128, 128, 255);
+        add_tex("tex/orm.ktx2", 255, 90, 200);
+        add_tex("tex/ao.ktx2", 220, 220, 220);
+        auto mb = mat.serialize();
+        ML_CHECK(mb.has_value());
+        if (mb) vfs.put_overlay_file("materials/pbr.mat", *mb);
+
+        rhi::RhiDevice rhi_dev;
+        render::ForwardPlusRenderer renderer;
+        ML_CHECK(renderer.initialize(rhi_dev, false).has_value());
+        MaterialRegistry registry(vfs, renderer, rhi_dev);
+        const uint32_t id = registry.resolve("pbr");
+        ML_CHECK(id == MaterialRegistry::kFirstId);
+        const auto md = renderer.material_desc(id);
+        ML_CHECK(md.albedo_tex_id > 0);
+        ML_CHECK(md.normal_tex_id > 0);
+        ML_CHECK(md.metallic_roughness_tex_id > 0);
+        ML_CHECK(md.ao_tex_id > 0);
+        ML_CHECK(md.albedo_tex_id != md.normal_tex_id);
+        ML_CHECK(md.normal_tex_id != md.metallic_roughness_tex_id);
+        ML_CHECK(std::fabs(md.normal_scale - 0.55f) < 1e-6f);
+        ML_CHECK(renderer.texture_count() >= 5);
+
+        // Pipeline prewarm task + AA shader contracts
+        TaskGraph tg;
+        const TaskId prewarm = renderer.register_pipeline_prewarm(tg, rhi_dev);
+        tg.tick();
+        ML_CHECK(tg.state(prewarm) == TaskState::Completed);
+
+        render::SceneFxState fx{};
+        fx.fxaa_enabled = true;
+        fx.taa_enabled = true;
+        renderer.set_scene_fx(fx);
+        ML_CHECK(renderer.scene_fx().fxaa_enabled && renderer.scene_fx().taa_enabled);
+
+        const std::string pbr_wgsl(render::shaders::kPbrForwardWgsl);
+        ML_CHECK(pbr_wgsl.find("normalTex") != std::string::npos);
+        ML_CHECK(pbr_wgsl.find("metallicRoughnessTex") != std::string::npos);
+        ML_CHECK(pbr_wgsl.find("aoTex") != std::string::npos);
+        ML_CHECK(pbr_wgsl.find("texFlags") != std::string::npos);
+        ML_CHECK(pbr_wgsl.find("perturb_normal") != std::string::npos);
+        const std::string post_wgsl(render::shaders::kPostFxWgsl);
+        ML_CHECK(post_wgsl.find("taaHistoryTex") != std::string::npos);
+        ML_CHECK(post_wgsl.find("aaParams") != std::string::npos);
+        ML_CHECK(pbr_wgsl.find("spotShadowAtlas") != std::string::npos);
+        ML_CHECK(pbr_wgsl.find("sample_spot_shadow") != std::string::npos);
+        ML_CHECK(pbr_wgsl.find("directionCone") != std::string::npos);
+
+        // Spot light cone + shadow pass executes through the render graph.
+        EcsWorld world;
+        const EntityId ent = world.spawn();
+        world.add_component(ent, Transform{{0.0f, 0.0f, 0.0f}, Quat::identity(), {1.0f, 1.0f, 1.0f}, 1});
+        world.add_component(ent, WorldTransform{});
+        world.add_component(ent, MeshRenderer{1, 1, 1});
+        TransformSystem transforms;
+        transforms.update(world);
+        render::CameraState cam;
+        cam.position = {0.0f, 1.0f, 3.0f};
+        cam.target = {0.0f, 0.0f, 0.0f};
+        render::PointLight spot{};
+        spot.position = {1.0f, 2.0f, 2.0f};
+        spot.radius = 8.0f;
+        spot.color = {1.0f, 0.9f, 0.8f};
+        spot.intensity = 4.0f;
+        spot.direction = {-0.3f, -1.0f, -0.5f};
+        spot.inner_cone_cos = 0.92f;
+        spot.outer_cone_cos = 0.75f;
+        spot.cast_shadow = true;
+        rhi::RenderGraph spot_graph;
+        renderer.build_and_render(rhi_dev, spot_graph, world, transforms, cam, std::span<const render::PointLight>(&spot, 1), 64, 64);
+        ML_CHECK(renderer.last_stats().shadowed_lights == 1);
+        ML_CHECK(renderer.last_stats().active_lights == 1);
+        ML_CHECK(renderer.last_stats().fxaa_enabled && renderer.last_stats().taa_enabled);
+    }
+
+    // 4. Dynamic TTF glyph fallback (Latin extended + CJK when a CJK font is installed)
+    {
+        const std::filesystem::path latin_font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+        ML_CHECK(std::filesystem::exists(latin_font));
+        if (std::filesystem::exists(latin_font)) {
+            std::vector<std::byte> ttf;
+            if (std::FILE* f = std::fopen(latin_font.string().c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long sz = std::ftell(f);
+                std::rewind(f);
+                if (sz > 0) {
+                    ttf.resize(static_cast<size_t>(sz));
+                    const size_t got = std::fread(ttf.data(), 1, ttf.size(), f);
+                    if (got != ttf.size()) ttf.clear();
+                }
+                std::fclose(f);
+            }
+            ML_CHECK(!ttf.empty());
+            auto atlas = render::FontAtlas::load_ttf(ttf, 24.0f, 512, 512);
+            ML_CHECK(atlas.has_value());
+            if (atlas) {
+                const Vec2 before = atlas->measure_text("caf");
+                const size_t dyn_before = atlas->dynamic_glyph_count();
+                const render::GlyphMetrics* g = atlas->ensure_glyph(0x00E9); // é
+                ML_CHECK(g != nullptr && g->width > 0.0f);
+                ML_CHECK(atlas->dynamic_glyph_count() == dyn_before + 1);
+                ML_CHECK(atlas->glyph(0x00E9) == g);
+                ML_CHECK(atlas->measure_text("caf\xC3\xA9").x > before.x);
+            }
+        }
+        const char* cjk_fonts[] = {
+            "/usr/share/fonts/truetype/arphic/uming.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        };
+        for (const char* font_path : cjk_fonts) {
+            if (!std::filesystem::exists(font_path)) continue;
+            std::vector<std::byte> ttf;
+            if (std::FILE* f = std::fopen(font_path, "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long sz = std::ftell(f);
+                std::rewind(f);
+                if (sz > 0) {
+                    ttf.resize(static_cast<size_t>(sz));
+                    const size_t got = std::fread(ttf.data(), 1, ttf.size(), f);
+                    if (got != ttf.size()) ttf.clear();
+                }
+                std::fclose(f);
+            }
+            if (ttf.empty()) continue;
+            auto atlas = render::FontAtlas::load_ttf(ttf, 24.0f, 512, 512);
+            ML_CHECK(atlas.has_value());
+            if (!atlas) continue;
+            const bool all_ok = atlas->ensure_glyphs("中文界面");
+            ML_CHECK(all_ok);
+            ML_CHECK(atlas->dynamic_glyph_count() >= 4);
+            const auto* g = atlas->glyph(0x4E2D); // 中
+            ML_CHECK(g != nullptr && g->width > 0.0f);
+            ML_CHECK(atlas->measure_text("中文").x > 5.0f);
+            // Pixel region of the rasterized CJK glyph must contain coverage alpha.
+            const uint32_t u = std::min<uint32_t>(atlas->width() - 1,
+                                                  static_cast<uint32_t>(g->u0 * float(atlas->width())));
+            const uint32_t v = std::min<uint32_t>(atlas->height() - 1,
+                                                  static_cast<uint32_t>(g->v0 * float(atlas->height())));
+            bool has_ink = false;
+            for (uint32_t y = v; y < std::min(atlas->height(), v + 32) && !has_ink; ++y) {
+                for (uint32_t x = u; x < std::min(atlas->width(), u + 32); ++x) {
+                    if (atlas->rgba8()[(size_t(y) * atlas->width() + x) * 4 + 3] > 0) {
+                        has_ink = true;
+                        break;
+                    }
+                }
+            }
+            ML_CHECK(has_ink);
+            break;
+        }
+    }
+
+    // 5. UiContext: Flexbox row layout, scroll container, UTF-8 text input, CJK shaping hook
+    {
+        ui::UiContext ui;
+        ui.begin_frame(1280.0f, 720.0f, 0.0f, 0.0f, false);
+        ui.begin_panel("Flex", ui::UiAnchor::TopLeft, 10.0f, 10.0f, 300.0f, 200.0f);
+        ui::UiFlexStyle flex{};
+        flex.direction = ui::UiFlexDirection::Row;
+        flex.align = ui::UiAlign::Center;
+        flex.justify = ui::UiJustify::Start;
+        flex.gap = 10.0f;
+        ui.begin_flex("row", flex, 3, 30.0f);
+        (void)ui.button("A");
+        const ui::UiRect r1 = ui.last_item_rect();
+        (void)ui.button("B");
+        const ui::UiRect r2 = ui.last_item_rect();
+        (void)ui.button("C");
+        const ui::UiRect r3 = ui.last_item_rect();
+        ui.end_flex();
+        ML_CHECK(r1.w > 20.0f);
+        ML_CHECK(std::fabs(r1.w - r2.w) < 0.01f && std::fabs(r2.w - r3.w) < 0.01f);
+        ML_CHECK(r2.x > r1.x + r1.w + 8.0f);
+        ML_CHECK(r3.x > r2.x + r2.w + 8.0f);
+        ML_CHECK(std::fabs((r3.x + r3.w) - (10.0f + 300.0f - 10.0f)) < 1.0f);
+        ML_CHECK(r1.y > 46.0f); // vertically centered in a 30px flex box? container row y=46, h=30 -> button h=26 centered y=48
+        ui.end_panel();
+
+        // Text input: click to focus, type UTF-8 Chinese, backspace edits one codepoint.
+        std::string text_value;
+        ui.begin_frame(1280.0f, 720.0f, 60.0f, 56.0f, true);
+        ui.begin_panel("Input", ui::UiAnchor::TopLeft, 10.0f, 10.0f, 220.0f, 160.0f);
+        (void)ui.text_input("Name", text_value);
+        ui.end_panel();
+        ML_CHECK(ui.text_input_active());
+
+        ui::UiFrameInput type_in{};
+        type_in.text = "\xE4\xBD\xA0\xE5\xA5\xBD"; // 你好
+        ui.begin_frame(1280.0f, 720.0f, 60.0f, 56.0f, false, type_in);
+        ui.begin_panel("Input", ui::UiAnchor::TopLeft, 10.0f, 10.0f, 220.0f, 160.0f);
+        ML_CHECK(ui.text_input("Name", text_value));
+        ui.end_panel();
+        ML_CHECK(text_value == "\xE4\xBD\xA0\xE5\xA5\xBD");
+
+        ui::UiFrameInput back_in{};
+        back_in.backspace = true;
+        ui.begin_frame(1280.0f, 720.0f, 60.0f, 56.0f, false, back_in);
+        ui.begin_panel("Input", ui::UiAnchor::TopLeft, 10.0f, 10.0f, 220.0f, 160.0f);
+        ML_CHECK(ui.text_input("Name", text_value));
+        ui.end_panel();
+        ML_CHECK(text_value == "\xE4\xBD\xA0"); // 你
+
+        // Scroll container: wheel scroll moves/clips children and clamps to content height.
+        float scroll_y = 0.0f;
+        ui::UiFrameInput wheel{};
+        wheel.scroll_delta = 120.0f;
+        ui.begin_frame(1280.0f, 720.0f, 60.0f, 60.0f, false, wheel);
+        ui.begin_panel("Scroll", ui::UiAnchor::TopLeft, 10.0f, 10.0f, 220.0f, 200.0f);
+        ui.begin_scroll("list", 40.0f, scroll_y);
+        for (int i = 0; i < 6; ++i) {
+            const std::string label = "Row" + std::to_string(i);
+            (void)ui.button(label);
+            if (i == 0) ML_CHECK(ui.last_item_rect().y < 46.0f); // scrolled above viewport top
+        }
+        ui.end_scroll();
+        ui.end_panel();
+        ML_CHECK(scroll_y > 0.0f);
+        ML_CHECK(scroll_y <= 160.0f); // content (6 * 32 = 192) - viewport 40
+    }
+
+    std::printf("  PBR/BC7/ASTC      : >=70%% memory reduction, normal/ORM/AO maps + FXAA/TAA contracts\n");
+    std::printf("  UI M3             : Flex row, scroll clamp, UTF-8 input + dynamic glyph atlas verified\n");
+}
+
 #if MOONLITE_HAS_FORGE_LIB
 void test_m1_luau_lsp_scaffold() {
     using namespace moonlite;
@@ -2745,6 +3148,7 @@ int main() {
     test_m2_ogg_opus_decoder();
     test_m2_gamepad_and_touch_input();
     test_m2_http_range_streaming();
+    test_m3_pbr_compression_and_ui();
     run_benchmarks();
 
     if (g_failures > 0) {
