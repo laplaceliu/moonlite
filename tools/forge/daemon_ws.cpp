@@ -37,7 +37,7 @@ namespace moonlite::forge {
 
 namespace {
 
-SocketFd invalid_socket() noexcept { return kInvalidSocket; }
+[[maybe_unused]] SocketFd invalid_socket() noexcept { return kInvalidSocket; }
 void close_socket(SocketFd fd) noexcept {
     if (fd == kInvalidSocket) return;
 #ifdef _WIN32
@@ -352,7 +352,8 @@ int run_ws_daemon(std::string default_workspace, uint16_t port) {
                 SocketFd cfd = ::accept(listen_fd, reinterpret_cast<sockaddr*>(&peer), &plen);
                 if (cfd == kInvalidSocket) break;
                 set_nonblocking(cfd);
-                clients.push_back(WsClient{cfd});
+                clients.push_back(WsClient{});
+                clients.back().fd = cfd;
             }
         }
         for (size_t i = 0; i < clients.size();) {

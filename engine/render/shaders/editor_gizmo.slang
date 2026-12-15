@@ -61,7 +61,6 @@ float lineMask(float dist, float halfWidth) {
 }
 
 float4 overlayGrid(float2 pixel) {
-    if (uGizmo.gridEnabled == 0u) return float4(0.0, 0.0, 0.0, 0.0);
     float2 vp = max(uGizmo.gizmoParams.zw, float2(1.0, 1.0));
     float2 ndc = float2((pixel.x / vp.x) * 2.0 - 1.0, 1.0 - (pixel.y / vp.y) * 2.0);
     float tanHalf = max(0.01, uGizmo.cameraForward.w);
@@ -69,11 +68,10 @@ float4 overlayGrid(float2 pixel) {
     float3 ray = normalize(uGizmo.cameraForward.xyz +
                            uGizmo.cameraRight.xyz * (ndc.x * tanHalf * aspect) +
                            uGizmo.cameraUp.xyz * (ndc.y * tanHalf));
-    if (abs(ray.y) < 1e-5 || abs(uGizmo.cameraPos.y - 0.0) < 1e-4) {
-        return float4(0.0, 0.0, 0.0, 0.0);
-    }
-    float t = -uGizmo.cameraPos.y / ray.y;
-    if (t <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+    // Derivative instructions must execute in uniform control flow. Compute the grid
+    // footprint unconditionally with a guarded divisor, then mask the result below.
+    float rayY = ray.y < 0.0 ? -max(abs(ray.y), 1e-5) : max(abs(ray.y), 1e-5);
+    float t = -uGizmo.cameraPos.y / rayY;
     float3 hit = uGizmo.cameraPos.xyz + ray * t;
     float2 coord = hit.xz;
     float2 fw = max(fwidth(coord), float2(1e-5, 1e-5));
@@ -91,7 +89,11 @@ float4 overlayGrid(float2 pixel) {
     float fade = saturate(exp(-t * 0.012));
     float alpha = max(aMinor, aMajor) * fade;
     float3 color = aMajor > aMinor ? float3(0.42, 0.55, 0.72) : float3(0.28, 0.34, 0.42);
-    return float4(color, alpha);
+    float valid = (uGizmo.gridEnabled == 0u ? 0.0 : 1.0) *
+                  (abs(ray.y) < 1e-5 ? 0.0 : 1.0) *
+                  (abs(uGizmo.cameraPos.y) < 1e-4 ? 0.0 : 1.0) *
+                  (t <= 0.0 ? 0.0 : 1.0);
+    return float4(color, alpha * valid);
 }
 
 float4 overlayOutline(float2 pixel) {
@@ -202,13 +204,13 @@ float4 blendOver(float4 base, float4 top) {
 [shader("fragment")]
 float4 fs_main(VsOut input) : SV_Target0 {
     float2 vp = max(uGizmo.gizmoParams.zw, float2(1.0, 1.0));
-    float2 pixel = input.uv * vp;
-    if (pixel.x < 0.0 || pixel.y < 0.0 || pixel.x >= vp.x || pixel.y >= vp.y) {
-        return float4(0.0, 0.0, 0.0, 0.0);
-    }
+    float2 rawPixel = input.uv * vp;
+    float2 pixel = clamp(rawPixel, float2(0.0, 0.0), max(vp - float2(1.0, 1.0), float2(0.0, 0.0)));
+    float inside = (rawPixel.x < 0.0 || rawPixel.y < 0.0 || rawPixel.x >= vp.x || rawPixel.y >= vp.y) ? 0.0 : 1.0;
     float4 result = overlayOutline(pixel);
     result = blendOver(result, overlayGrid(pixel));
     result = blendOver(result, overlaySelectionBounds(pixel));
     result = blendOver(result, overlayGizmo(pixel));
+    result.a *= inside;
     return result;
 }
