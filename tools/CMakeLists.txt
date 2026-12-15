@@ -3,6 +3,7 @@ if(NOT EMSCRIPTEN)
         forge/asset_importer.cpp
         forge/hot_reload_ws.cpp
         forge/scene_editor.cpp
+        forge/scene_text.cpp
     )
 
     target_include_directories(moonlite_forge_lib PUBLIC

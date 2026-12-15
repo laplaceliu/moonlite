@@ -81,6 +81,9 @@ public:
 
     VoidResult initialize() noexcept;
     VoidResult boot_gpak(GpakPackage pkg) noexcept;
+    // Boots a loose project directory (host root) and drives <entry_module>.on_init / on_update
+    // exactly like a packed .gpak bundle. Used by the generic app runner and by tests.
+    VoidResult boot_project_dir(std::string_view project_dir, std::string_view entry_module) noexcept;
     FrameTiming tick(double dt_seconds) noexcept;
 
     VoidResult hot_reload_script(std::string_view module_name, std::vector<std::byte> new_data) noexcept;

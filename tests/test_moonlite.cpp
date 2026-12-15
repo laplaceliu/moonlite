@@ -2171,6 +2171,77 @@ return M
     ML_CHECK(d.find("wait: (seconds: number?)") != std::string::npos);
 }
 
+// ---- M1-d: pure-Luau Core Breach sample ----
+std::filesystem::path find_repo_root() {
+    const std::filesystem::path candidates[] = {
+        std::filesystem::path(__FILE__).parent_path().parent_path(),
+        std::filesystem::current_path(),
+        std::filesystem::current_path().parent_path(),
+    };
+    for (const auto& c : candidates) {
+        if (std::filesystem::exists(c / "samples" / "core_breach_luau" / "scripts" / "main.luau")) return c;
+    }
+    return {};
+}
+
+void test_m1_core_breach_luau() {
+    using namespace moonlite;
+    std::printf("[Test] M1 Core Breach Luau (pure-Luau 4-zone gameplay, zero game C++)...\n");
+
+    const std::filesystem::path root = find_repo_root();
+    ML_CHECK(!root.empty());
+    if (root.empty()) return;
+    const std::filesystem::path project = root / "samples" / "core_breach_luau";
+
+    // 1. The game project must be data + Luau only: no C/C++ sources at all
+    size_t cpp_files = 0;
+    size_t cpp_lines = 0;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(project)) {
+        if (!e.is_regular_file()) continue;
+        const std::string ext = e.path().extension().string();
+        if (ext != ".cpp" && ext != ".hpp" && ext != ".h" && ext != ".c" && ext != ".cc") continue;
+        ++cpp_files;
+        if (std::FILE* f = std::fopen(e.path().string().c_str(), "rb")) {
+            char buf[4096];
+            size_t n = 0;
+            while (const size_t r = std::fread(buf, 1, sizeof(buf), f)) {
+                for (size_t i = 0; i < r; ++i) n += (buf[i] == '\n') ? 1u : 0u;
+            }
+            cpp_lines += n;
+            std::fclose(f);
+        }
+    }
+    std::printf("  Game C/C++ sources : %zu files, %zu lines (target 0)\n", cpp_files, cpp_lines);
+    ML_CHECK(cpp_files == 0 && cpp_lines == 0);
+
+    // 2. Boot the project through the generic entry point and let autoplay drive it
+    platform::HeadlessPlatformHost host;
+    EngineConfig cfg;
+    cfg.enable_webgpu = false;
+    cfg.dev_flags = {{"autoplay", "1"}};
+    MoonLiteEngine engine(host, cfg);
+    ML_CHECK(engine.initialize().has_value());
+    ML_CHECK(engine.boot_project_dir(project.string(), "main").has_value());
+
+    // The arena scene's ScriptComponent gates must have registered themselves
+    ML_CHECK(engine.luau().exec_source("assert(require('game/gate').count() == 3)", "cb_gates").has_value());
+    ML_CHECK(engine.scenes().scene_entity_count("Arena") >= 20);
+
+    for (int f = 0; f < 40000; ++f) engine.tick(1.0 / 60.0);
+
+    ML_CHECK(engine.luau().exec_source(R"LUACB(
+local s = require('game/state')
+moonlite.log(string.format('[core_breach] zone=%d kills=%d score=%d victory=%s hp=%.1f z=%.1f',
+    s.zone, s.kills, s.score, tostring(s.victory), s.player.hp, s.player.z))
+assert(s.zone == 4, 'autoplay must reach the boss zone')
+assert(s.kills == 19, 'all 18 drones and the boss must be destroyed')
+assert(s.score == 2800)
+assert(s.victory == true, 'the run must end in victory')
+)LUACB", "cb_progress").has_value());
+
+    std::printf("  Luau gameplay      : zone progression + gate ScriptComponent verified\n");
+}
+
 } // namespace
 
 int main() {
@@ -2191,6 +2262,7 @@ int main() {
     test_p0_p1_production_features();
     test_m1_scene_data_model();
     test_m1_script_bindings();
+    test_m1_core_breach_luau();
     run_benchmarks();
 
     if (g_failures > 0) {

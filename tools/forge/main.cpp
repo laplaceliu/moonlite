@@ -1,6 +1,7 @@
 #include "asset_importer.hpp"
 #include "hot_reload_ws.hpp"
 #include "scene_editor.hpp"
+#include "scene_text.hpp"
 #include "moonlite/core/hash.hpp"
 #include "moonlite/script/luau_vm.hpp"
 #include "moonlite/vfs/gpak.hpp"
@@ -56,7 +57,8 @@ void print_usage() {
         "  forge pack <input_dir> <out.gpak> [entry_module]\n"
         "  forge publish <project_dir> <out_dir> [entry_module]\n"
         "  forge inspect <file.gpak>\n"
-        "  forge watch <project_dir> [port]   (.luau/.scene/.mat/.slang hot reload)\n");
+        "  forge watch <project_dir> [port]   (.luau/.scene/.mat/.slang hot reload)\n"
+        "  forge scene-build <in.scene.txt> <out.scene>\n");
 }
 
 } // namespace
@@ -208,6 +210,29 @@ int main(int argc, char** argv) {
         }
         std::printf("Packed %zu chunks into %s (%zu bytes)\n",
                     input.chunks.size(), argv[3], packed->size());
+        return 0;
+    }
+
+    if (cmd == "scene-build" && argc >= 4) {
+        std::vector<std::byte> src;
+        if (!read_file_bytes(argv[2], src)) {
+            std::fprintf(stderr, "Failed to read %s\n", argv[2]);
+            return 1;
+        }
+        auto scene = moonlite::forge::parse_scene_text(
+            std::string_view(reinterpret_cast<const char*>(src.data()), src.size()));
+        if (!scene) {
+            std::fprintf(stderr, "Scene text error: %.*s\n",
+                         static_cast<int>(scene.error().message.size()), scene.error().message.data());
+            return 1;
+        }
+        const auto bin = scene->serialize_binary();
+        if (!write_file_bytes(argv[3], bin)) {
+            std::fprintf(stderr, "Failed to write %s\n", argv[3]);
+            return 1;
+        }
+        std::printf("Built scene '%s' (%zu entities) -> %s (%zu bytes)\n", scene->name.c_str(),
+                    scene->entities.size(), argv[3], bin.size());
         return 0;
     }
 

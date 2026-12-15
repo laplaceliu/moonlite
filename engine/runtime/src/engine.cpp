@@ -462,6 +462,21 @@ VoidResult MoonLiteEngine::boot_gpak(GpakPackage pkg) noexcept {
     return {};
 }
 
+VoidResult MoonLiteEngine::boot_project_dir(std::string_view project_dir,
+                                             std::string_view entry_module) noexcept {
+    if (project_dir.empty()) {
+        return make_error(ErrorCode::InvalidArgument, "project dir required");
+    }
+    vfs_.mount_host_root(std::string(project_dir));
+    entry_module_ = std::string(entry_module);
+    if (entry_module_.empty()) return {};
+
+    has_entry_module_ = true;
+    auto init_res = luau_->call_module_function(entry_module_, "on_init", 0.0);
+    world_.flush_commands();
+    if (!init_res && init_res.error().code != ErrorCode::NotFound) return init_res;
+    return {};
+}
 FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
     memory_.frame().reset();
     luau_->reset_frame_alloc_stats();
