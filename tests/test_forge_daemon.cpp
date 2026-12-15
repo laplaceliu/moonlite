@@ -228,6 +228,26 @@ int main() {
         DAEMON_CHECK(moved_db.path_for_guid(guid) == "moved/renamed.png");
     }
 
+    // publish.bundle produces a content-addressed .gpak with an SRI manifest
+    {
+        const fs::path proj = root / "publish_project";
+        fs::create_directories(proj / "scripts", ec);
+        DAEMON_CHECK(write_text(proj / "scripts" / "main.luau", "return {}\n"));
+        const fs::path out_dir = root / "publish_out";
+        const std::string req =
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"publish.bundle\",\"params\":{\"projectDir\":\"" +
+            json_escape(proj.generic_string()) + "\",\"outDir\":\"" +
+            json_escape(out_dir.generic_string()) + "\",\"entry\":\"main\"}}";
+        const std::string resp = server.handle_json(req);
+        DAEMON_CHECK(resp.find("\"gpakChunks\":") != std::string::npos);
+        DAEMON_CHECK(resp.find("\"integrity\":\"blake3-") != std::string::npos);
+        DAEMON_CHECK(fs::exists(out_dir / "game.gpak"));
+        DAEMON_CHECK(fs::exists(out_dir / "publish_manifest.json"));
+        const std::string manifest = read_text(out_dir / "publish_manifest.json");
+        DAEMON_CHECK(manifest.find("\"integrity\": \"blake3-") != std::string::npos);
+        DAEMON_CHECK(manifest.find("\"fastcdc_chunks\": [") != std::string::npos);
+    }
+
     // daemon.shutdown
     {
         const std::string resp = server.handle_json(

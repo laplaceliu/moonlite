@@ -17,6 +17,7 @@ struct ImportedAsset {
     std::string path;       // workspace-relative or absolute generic path
     std::string guid;
     std::string thumbnail;  // workspace-relative thumbnail path ("" when not generated)
+    std::string blake3;
 };
 
 struct AssetScanStats {

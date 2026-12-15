@@ -15,7 +15,7 @@
 - `engine/anim` — `.anim` compressed quaternion curves, skeletal pose evaluator, and `AnimatorStateMachine` (named states, crossfade blending, root motion delta extraction, keyframe event callbacks).
 - `engine/audio` — Lock-free SPSC ring buffer mixer, real WebAudio `AudioWorklet` PCM streaming (`EM_JS`), `AudioBus` routing (`Master`/`Sfx`/`Bgm`/`Voice` volume & mute), PCM16 WAV codec (`AudioClipAsset`), `play_one_shot`, 4:1 IMA-ADPCM `AudioStreamDecoder`, 3D cone attenuation, and reverb bus.
 - `engine/platform` & `engine/runtime` — `PlatformHost` bridge (`HeadlessPlatformHost`, `WebPlatformHost` `postMessage`, `SdlPlatformHost` via SDL3), `InputActionMap` (runtime rebinding, analog deadzones, gamepad unification), `AssetManager` (VFS + `TaskGraph` async decode, ref-counting, LRU eviction, hot-reload invalidation), `SceneManager`/`Prefab` (binary `.scene` serialization, additive/switch loading), and `MoonLiteEngine` runtime facade with fixed phase sync points (`PreUpdate`, `PostUpdate`, `PostPhysics`, `PreRender`).
-- `tools/forge` — CLI tool (`dluau`, `compile`, `pack`, `publish` with FastCDC + SRI manifest, `import-gltf` via `cgltf` + `meshoptimizer` + `stb_image`, RFC 6455 WebSocket `watch`, plus `SceneDocument`, `PlayModeSession` rollback, and `UndoHistory`).
+- `tools/forge` — CLI tool (`dluau`, `compile`, `pack`, `publish` with FastCDC + SRI manifest, `import-gltf` via `cgltf` + `meshoptimizer` + `stb_image`, `forge daemon` JSON-RPC for shader/script/asset/watch/publish, plus `SceneDocument`, `PlayModeSession` rollback, `UndoHistory`, and `.meta` AssetDatabase with BLAKE3/GUID/thumbnails). Legacy `forge watch` and `forge editor` remain as deprecated compatibility aliases.
 - `samples/vertical_slice` — E1 3D vertical slice demo supporting `--sdl`, `--frames N`, and `--hot-reload <port>`.
 - `samples/core_breach` — **《核心过载 / Core Breach》** 4-zone Top-Down Twin-Stick WebGPU Showcase (GPU Compute Particles up to 65k, GPU Boids/Flow-Field Swarm up to 2,048, GPU Bullet-Hell + coarse collision, Clustered Dynamic Point Lights, SSR wet-floor reflections, Chromatic Aberration & Shockwave distortion, 6-mode Render Pass Visualizer `1`-`6`, Berserk stress toggle `B`, collapsible Engine Inspector HUD `Tab`/`F1`, plus HTML5 WebGPU `index.html`).
 - `samples/windborne_isle` — **《逐风之屿 / Windborne Isle》** 4-zone 3D Open-World Gliding & Exploration WebGPU Showcase (CDLOD continuous terrain, 65k GPU-culled grass tufts with player/wake bending, Gerstner/caustics/foam/wake lagoon water, Rayleigh/Mie sky + 3D volumetric clouds raymarching + God Rays, GPU Verlet cape cloth simulation, interactive World Environment Inspector with Time-of-Day `T`, Wind Strength `G`, and Freeze Culling Camera `F`, plus HTML5 WebGPU `index.html`).
@@ -88,7 +88,18 @@ cmake --build --preset studio-wasm -j
 
 The generated module is loaded by `moonlite-studio/src/vs/workbench/contrib/moonlite/worker/moonliteViewport.worker.ts`.
 Its exported C API (`ml_studio_wasm_init`, `ml_studio_wasm_tick`, `ml_studio_wasm_resize`,
-`ml_studio_wasm_shutdown`) keeps rendering off the VS Code renderer thread.
+`ml_studio_wasm_shutdown`, command/schema/snapshot/asset/debug/RPC bridges) keeps rendering and
+the portable editor core off the VS Code renderer thread.
+
+### Forge Daemon + Studio Tooling (Phase 3/4)
+
+`forge daemon [--workspace dir]` speaks JSON-RPC 2.0 over Content-Length framed stdio for
+`shader.compile`, `script.compile`, `types.generate`, `asset.importGltf`, `asset.importTexture`,
+`asset.scan`, `watch.start/stop/changed`, and `publish.bundle` (FastCDC + BLAKE3 SRI manifest).
+The Studio Worker exposes JSON-RPC command transactions (`command.transaction` etc.) so AI/MCP
+tools can batch scene edits into a single Undo unit, plus `vfs.read.request`/`vfs.write.request`
+async file bridging for Web OPFS/Desktop providers. Legacy `forge watch` / `forge editor` print
+deprecation warnings and are retained only for migration compatibility.
 
 ### ASan + UBSan + LSan Verification
 ```bash

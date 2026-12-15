@@ -714,6 +714,69 @@ void test_debug_session_controller() {
     runtime.shutdown();
 }
 
+void test_command_service_json_rpc() {
+    using namespace moonlite;
+    EcsWorld world;
+    editor::EditorSession session(world);
+    editor::EditorCommandBus bus(world, session);
+    editor::EditorCommandService service(bus);
+
+    std::string commands = "[";
+    for (int i = 0; i < 10; ++i) {
+        if (i > 0) commands += ",";
+        commands += "{\"type\":\"EntityCreate\",\"jsonArgs\":{\"name\":\"AI_" +
+                    std::to_string(i) + "\",\"position\":[" + std::to_string(i) + ",0,0]}}";
+    }
+    commands += "]";
+    const std::string txn_req =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command.transaction\",\"params\":{\"label\":\"AI: build arena\",\"commands\":" +
+        commands + "}}";
+    const std::string txn_resp = service.handle_json_rpc(txn_req);
+    EC_CHECK(txn_resp.find("\"ok\":true") != std::string::npos);
+    EC_CHECK(txn_resp.find("\"applied\":10") != std::string::npos);
+    EC_CHECK(session.hierarchy().size() == 10);
+
+    const std::string state = service.handle_json_rpc(
+        R"({"jsonrpc":"2.0","id":2,"method":"command.state"})");
+    EC_CHECK(state.find("\"canUndo\":true") != std::string::npos);
+    EC_CHECK(state.find("\"AI: build arena\"") != std::string::npos);
+    EC_CHECK(state.find("\"undoLabels\":[\"AI: build arena\"]") != std::string::npos);
+
+    const std::string undo = service.handle_json_rpc(
+        R"({"jsonrpc":"2.0","id":3,"method":"command.undo"})");
+    EC_CHECK(undo.find("\"applied\":true") != std::string::npos);
+    EC_CHECK(session.hierarchy().empty());
+    const std::string redo = service.handle_json_rpc(
+        R"({"jsonrpc":"2.0","id":4,"method":"command.redo"})");
+    EC_CHECK(redo.find("\"applied\":true") != std::string::npos);
+    EC_CHECK(session.hierarchy().size() == 10);
+
+    const std::string dispatch = service.handle_json_rpc(
+        R"({"jsonrpc":"2.0","id":5,"method":"command.dispatch","params":{"commands":[{"type":"EntityCreate","jsonArgs":{"name":"Solo"}}]}})");
+    EC_CHECK(dispatch.find("\"applied\":1") != std::string::npos);
+    EC_CHECK(session.hierarchy().size() == 11);
+
+    const std::string bad = service.handle_json_rpc(
+        R"({"jsonrpc":"2.0","id":6,"method":"command.dispatch","params":{"commands":[{"type":"ComponentAdd","entity":{"index":0,"generation":1},"component":"NoSuch"}]}})");
+    EC_CHECK(bad.find("-32001") != std::string::npos);
+    const std::string unknown = service.handle_json_rpc(
+        R"({"jsonrpc":"2.0","id":7,"method":"nope"})");
+    EC_CHECK(unknown.find("-32601") != std::string::npos);
+    const std::string notification = service.handle_json_rpc(
+        R"({"jsonrpc":"2.0","method":"command.undo"})");
+    EC_CHECK(notification.empty());
+    EC_CHECK(session.hierarchy().size() == 10);
+
+    const std::string begin = service.handle_json_rpc(
+        R"({"jsonrpc":"2.0","id":8,"method":"command.beginTransaction","params":{"label":"manual"}})");
+    EC_CHECK(begin.find("\"ok\":true") != std::string::npos);
+    EC_CHECK(bus.in_transaction());
+    const std::string commit = service.handle_json_rpc(
+        R"({"jsonrpc":"2.0","id":9,"method":"command.commitTransaction"})");
+    EC_CHECK(commit.find("\"ok\":true") != std::string::npos);
+    EC_CHECK(!bus.in_transaction());
+}
+
 void test_worker_platform_host_input() {
     using namespace moonlite;
     platform::WorkerPlatformHost host(platform::ViewportConfig{640, 360, 1.0f, "worker"});
@@ -755,6 +818,7 @@ int main() {
     test_play_rollback_and_commands();
     test_asset_resolver_and_scene_refs();
     test_debug_session_controller();
+    test_command_service_json_rpc();
     test_studio_runtime_headless();
     test_worker_platform_host_input();
 

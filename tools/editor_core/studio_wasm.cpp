@@ -1,12 +1,18 @@
+#include "moonlite/editor/command_service.hpp"
 #include "moonlite/editor/reflection_export.hpp"
 #include "moonlite/editor/studio_runtime.hpp"
+#include "moonlite/ecs/reflection.hpp"
 #include "moonlite/platform/worker_platform_host.hpp"
 
 #include <emscripten/emscripten.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -17,6 +23,191 @@ std::unique_ptr<moonlite::editor::StudioRuntime> g_runtime;
 moonlite::editor::StudioSnapshot g_snapshot_cache;
 bool g_snapshot_valid = false;
 std::string g_last_error;
+
+void append_json_string(std::string& out, std::string_view text) noexcept {
+	out.push_back('"');
+	for (const char c : text) {
+		switch (c) {
+			case '"': out += "\\\""; break;
+			case '\\': out += "\\\\"; break;
+			case '\n': out += "\\n"; break;
+			case '\r': out += "\\r"; break;
+			case '\t': out += "\\t"; break;
+			default:
+				if (static_cast<unsigned char>(c) < 0x20) {
+					char buf[8];
+					std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
+					out += buf;
+				} else {
+					out.push_back(c);
+				}
+		}
+	}
+	out.push_back('"');
+}
+
+void append_json_float(std::string& out, float value) noexcept {
+	char buf[32];
+	std::snprintf(buf, sizeof(buf), "%.6g", static_cast<double>(value));
+	out += buf;
+}
+
+const char* inspector_type_name(moonlite::ecs::FieldType type) noexcept {
+	using moonlite::ecs::FieldType;
+	switch (type) {
+		case FieldType::Bool: return "Bool";
+		case FieldType::Int32: return "Int32";
+		case FieldType::UInt32: return "UInt32";
+		case FieldType::Float: return "Float";
+		case FieldType::Vec3: return "Vec3";
+		case FieldType::Quat: return "Quat";
+		case FieldType::Color3: return "Color3";
+		case FieldType::Color4: return "Color4";
+		case FieldType::Enum: return "Enum";
+		case FieldType::StringFixed: return "StringFixed";
+		case FieldType::AssetRef: return "AssetRef";
+		case FieldType::EntityId: return "EntityId";
+		case FieldType::Unknown: break;
+	}
+	return "Unknown";
+}
+
+void append_field_value(std::string& out, const moonlite::ecs::FieldDesc& field,
+                        const std::byte* ptr) noexcept {
+	using moonlite::ecs::FieldType;
+	switch (field.type) {
+		case FieldType::Bool: {
+			uint8_t value = 0;
+			std::memcpy(&value, ptr, sizeof(value));
+			out += value ? "true" : "false";
+			break;
+		}
+		case FieldType::Int32:
+		case FieldType::Enum:
+		case FieldType::EntityId: {
+			int32_t value = 0;
+			std::memcpy(&value, ptr, std::min(sizeof(value), static_cast<size_t>(field.size)));
+			out += std::to_string(value);
+			break;
+		}
+		case FieldType::UInt32: {
+			uint32_t value = 0;
+			std::memcpy(&value, ptr, std::min(sizeof(value), static_cast<size_t>(field.size)));
+			out += std::to_string(value);
+			break;
+		}
+		case FieldType::Float: {
+			float value = 0.0f;
+			std::memcpy(&value, ptr, sizeof(value));
+			append_json_float(out, value);
+			break;
+		}
+		case FieldType::Vec3:
+		case FieldType::Color3: {
+			moonlite::Vec3 value{};
+			std::memcpy(&value, ptr, sizeof(value));
+			out.push_back('[');
+			append_json_float(out, value.x);
+			out.push_back(',');
+			append_json_float(out, value.y);
+			out.push_back(',');
+			append_json_float(out, value.z);
+			out.push_back(']');
+			break;
+		}
+		case FieldType::Quat: {
+			moonlite::Quat value{};
+			std::memcpy(&value, ptr, sizeof(value));
+			out.push_back('[');
+			append_json_float(out, value.x);
+			out.push_back(',');
+			append_json_float(out, value.y);
+			out.push_back(',');
+			append_json_float(out, value.z);
+			out.push_back(',');
+			append_json_float(out, value.w);
+			out.push_back(']');
+			break;
+		}
+		case FieldType::Color4: {
+			float value[4]{};
+			std::memcpy(value, ptr, sizeof(value));
+			out.push_back('[');
+			for (int i = 0; i < 4; ++i) {
+				if (i > 0) out.push_back(',');
+				append_json_float(out, value[i]);
+			}
+			out.push_back(']');
+			break;
+		}
+		case FieldType::StringFixed: {
+			const char* chars = reinterpret_cast<const char*>(ptr);
+			size_t length = 0;
+			while (length < field.size && chars[length] != '\0') ++length;
+			append_json_string(out, std::string_view(chars, length));
+			break;
+		}
+		case FieldType::AssetRef:
+		case FieldType::Unknown:
+			out += "null";
+			break;
+	}
+}
+
+std::string build_inspector_json() noexcept {
+	std::string out = "{\"entity\":null,\"components\":[]}";
+	if (!g_runtime || !g_runtime->editor().selected_valid()) {
+		return out;
+	}
+	const auto id = g_runtime->editor().selected();
+	if (id.is_null()) {
+		return out;
+	}
+
+	out = "{\"entity\":{\"index\":" + std::to_string(id.index) +
+	      ",\"generation\":" + std::to_string(id.gen) + ",\"name\":";
+	append_json_string(out, g_runtime->editor().entity_name(id));
+	out += "},\"components\":[";
+
+	bool first_component = true;
+	for (const auto& schema : moonlite::ecs::all_component_schemas()) {
+		const std::byte* raw = g_runtime->world().try_get_raw(id, schema.id);
+		if (!raw) continue;
+		if (!first_component) out.push_back(',');
+		first_component = false;
+		out += "{\"name\":";
+		append_json_string(out, schema.name);
+		out += ",\"fields\":[";
+
+		bool first_field = true;
+		for (size_t i = 0; i < schema.field_count; ++i) {
+			const auto& field = schema.fields[i];
+			if ((field.flags & moonlite::ecs::kFieldFlagHidden) != 0u) continue;
+			if (!first_field) out.push_back(',');
+			first_field = false;
+			out += "{\"name\":";
+			append_json_string(out, field.name ? field.name : "");
+			out += ",\"label\":";
+			append_json_string(out, field.label ? field.label : (field.name ? field.name : ""));
+			out += ",\"type\":";
+			append_json_string(out, inspector_type_name(field.type));
+			out += ",\"value\":";
+			append_field_value(out, field, raw + field.offset);
+			out += ",\"readOnly\":";
+			out += ((field.flags & moonlite::ecs::kFieldFlagReadOnly) != 0u) ? "true" : "false";
+			out += ",\"min\":";
+			append_json_float(out, field.min_value);
+			out += ",\"max\":";
+			append_json_float(out, field.max_value);
+			out += ",\"step\":";
+			append_json_float(out, field.step);
+			out.push_back('}');
+		}
+		out += "]}";
+	}
+	out += "]}";
+	return out;
+}
 
 } // namespace
 
@@ -306,6 +497,24 @@ EMSCRIPTEN_KEEPALIVE uint32_t ml_studio_wasm_debug_poll_event(char* out, uint32_
     if (!out || cap < event.size()) return 0xFFFFFFFEu;
     std::memcpy(out, event.data(), event.size());
     return static_cast<uint32_t>(event.size());
+}
+
+EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_rpc_request(const char* json, uint32_t len, char* out,
+                                                    uint32_t cap) noexcept {
+    if (!g_runtime || (!json && len > 0)) return -1;
+    moonlite::editor::EditorCommandService service(g_runtime->commands());
+    const std::string response =
+        service.handle_json_rpc(std::string_view(json ? json : "", len));
+    if (response.empty()) return 0;
+    if (!out || cap < response.size()) return -2;
+    std::memcpy(out, response.data(), response.size());
+    return static_cast<int>(response.size());
+}
+
+EMSCRIPTEN_KEEPALIVE const char* ml_studio_wasm_inspector_json() noexcept {
+    static std::string json;
+    json = build_inspector_json();
+    return json.c_str();
 }
 
 } // extern "C"

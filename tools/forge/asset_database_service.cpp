@@ -440,6 +440,7 @@ Result<std::vector<ImportedAsset>> AssetDatabase::import_gltf(
         asset.path = relative_path(out_path);
         asset.guid = rec->guid;
         asset.thumbnail = rec->thumbnail;
+        asset.blake3 = rec->blake3;
         imported.push_back(std::move(asset));
     }
     return imported;
@@ -489,6 +490,7 @@ Result<ImportedAsset> AssetDatabase::import_texture(
     asset.path = relative_path(out_path);
     asset.guid = rec->guid;
     asset.thumbnail = rec->thumbnail;
+    asset.blake3 = rec->blake3;
     return asset;
 }
 

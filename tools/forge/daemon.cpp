@@ -867,8 +867,12 @@ std::string DaemonServer::handle_json(std::string_view json) {
         }
         std::string res = "{\"path\":";
         append_json_string(res, imported->path);
+        res += ",\"ktx2Path\":";
+        append_json_string(res, imported->path);
         res += ",\"guid\":";
         append_json_string(res, imported->guid);
+        res += ",\"blake3\":";
+        append_json_string(res, imported->blake3);
         res += ",\"thumbnail\":";
         append_json_string(res, imported->thumbnail);
         res += "}";
@@ -918,6 +922,8 @@ std::string DaemonServer::handle_json(std::string_view json) {
                ",\"totalBytes\":" + std::to_string(result->total_bytes) +
                ",\"blake3\":";
         append_json_string(res, hash_to_hex(result->gpak_blake3));
+        res += ",\"integrity\":";
+        append_json_string(res, result->integrity);
         res += "}";
         return ok_response(res);
     }

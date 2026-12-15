@@ -206,6 +206,7 @@ Result<PublishBundleResult> publish_gpak_bundle(std::string_view project_dir,
         static_cast<uint32_t>(cdc.size()),
         packed->size(),
         gpak_hash,
+        sri,
     };
 }
 

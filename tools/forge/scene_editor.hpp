@@ -27,6 +27,7 @@ struct PublishBundleResult {
     uint32_t fastcdc_chunks{0};
     uint64_t total_bytes{0};
     Hash256 gpak_blake3{};
+    std::string integrity;
 };
 
 // FastCDC content-defined chunking (4KB min, 16KB avg, 64KB max)

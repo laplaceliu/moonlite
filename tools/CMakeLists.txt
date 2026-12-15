@@ -10,6 +10,7 @@ if(NOT EMSCRIPTEN)
         forge/scene_text.cpp
         forge/ktx2_encoder.cpp
         forge/daemon.cpp
+        forge/daemon_ws.cpp
     )
     if(MOONLITE_BUILD_EDITOR_HARNESS)
         list(APPEND MOONLITE_FORGE_SOURCES forge/editor_app.cpp)

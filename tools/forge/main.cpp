@@ -1,5 +1,6 @@
 #include "asset_importer.hpp"
 #include "daemon.hpp"
+#include "daemon_ws.hpp"
 #if defined(MOONLITE_HAS_EDITOR_HARNESS) && MOONLITE_HAS_EDITOR_HARNESS
 #include "editor_app.hpp"
 #endif
@@ -64,13 +65,13 @@ void print_usage() {
         "  forge pack <input_dir> <out.gpak> [entry_module]\n"
         "  forge publish <project_dir> <out_dir> [entry_module]\n"
         "  forge inspect <file.gpak>\n"
-        "  forge watch <project_dir> [port]   (deprecated binary hot reload; use daemon)\n"
-        "  forge daemon [--workspace dir] [--transport stdio]   (JSON-RPC asset/shader/watch daemon)\n"
+        "  forge watch <project_dir> [port]   (DEPRECATED legacy binary hot reload; use forge daemon)\n"
+        "  forge daemon [--workspace dir] [--transport stdio|ws] [--port N]   (JSON-RPC asset/shader/watch daemon)\n"
         "  forge scene-build <in.scene.txt> <out.scene>\n"
         "  forge sign-mod <in.luau> <out.mlmod> <signing_key>   (MLSG signed UGC bytecode)\n"
         "  forge debug <project_dir> <module> [--fn on_update] [--break line]...\n"
         "  forge new <project_dir> [--name Title] [--entry main]   (VS Code luau-lsp scaffold)\n"
-        "  forge editor <project_dir> [--scene path] [--frames N]   (headless smoke; visual harness via MOONLITE_BUILD_EDITOR_HARNESS=ON)\n"
+        "  forge editor <project_dir> [--scene path] [--frames N]   (DEPRECATED headless smoke; use MoonLite Studio; harness via MOONLITE_BUILD_EDITOR_HARNESS=ON)\n"
         "  forge dap <project_dir> <module> [--fn on_update] [--dt 0.0166667]   (DAP over stdio)\n");
 }
 
@@ -319,26 +320,31 @@ int main(int argc, char** argv) {
     if (cmd == "daemon") {
         std::string workspace;
         std::string transport = "stdio";
+        uint16_t port = 9455;
         for (int i = 2; i < argc; ++i) {
             if (std::strcmp(argv[i], "--workspace") == 0 && i + 1 < argc) {
                 workspace = argv[++i];
             } else if (std::strcmp(argv[i], "--transport") == 0 && i + 1 < argc) {
                 transport = argv[++i];
             } else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-                ++i; // accepted for future ws transport compatibility
+                port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 10));
             } else {
                 print_usage();
                 return 1;
             }
         }
+        if (transport == "ws" || transport == "websocket") {
+            return moonlite::forge::run_ws_daemon(workspace, port);
+        }
         if (transport != "stdio") {
-            std::fprintf(stderr, "forge daemon: only --transport stdio is implemented in this build\n");
+            std::fprintf(stderr, "forge daemon: unsupported transport '%s' (expected stdio or ws)\n", transport.c_str());
             return 1;
         }
         return moonlite::forge::run_stdio_daemon(workspace);
     }
 
     if (cmd == "watch" && argc >= 3) {
+        std::fprintf(stderr, "forge watch is deprecated: migrate to `forge daemon` (watch.start/watch.changed).\n");
         const uint16_t port = (argc >= 4) ? static_cast<uint16_t>(std::strtoul(argv[3], nullptr, 10)) : 9455;
         moonlite::forge::HotReloadWsServer server;
         if (auto r = server.start(argv[2], port); !r) {
@@ -382,6 +388,7 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "editor" && argc >= 3) {
+        std::fprintf(stderr, "forge editor is deprecated: MoonLite Studio drives the viewport through moonlite_studio.wasm.\n");
 #if defined(MOONLITE_HAS_EDITOR_HARNESS) && MOONLITE_HAS_EDITOR_HARNESS
         moonlite::forge::EditorOptions opts;
         opts.project_dir = argv[2];
