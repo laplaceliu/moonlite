@@ -1,15 +1,20 @@
 add_subdirectory(editor_core)
 
 if(NOT EMSCRIPTEN)
-    add_library(moonlite_forge_lib STATIC
+    set(MOONLITE_FORGE_SOURCES
         forge/asset_importer.cpp
         forge/hot_reload_ws.cpp
         forge/project_scaffold.cpp
         forge/scene_editor.cpp
         forge/scene_text.cpp
-        forge/editor_app.cpp
         forge/ktx2_encoder.cpp
+        forge/daemon.cpp
     )
+    if(MOONLITE_BUILD_EDITOR_HARNESS)
+        list(APPEND MOONLITE_FORGE_SOURCES forge/editor_app.cpp)
+    endif()
+
+    add_library(moonlite_forge_lib STATIC ${MOONLITE_FORGE_SOURCES})
 
     target_include_directories(moonlite_forge_lib PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/forge
@@ -22,6 +27,12 @@ if(NOT EMSCRIPTEN)
         cgltf
         moonlite_stb
     )
+
+    if(MOONLITE_BUILD_EDITOR_HARNESS)
+        target_compile_definitions(moonlite_forge_lib PUBLIC MOONLITE_HAS_EDITOR_HARNESS=1)
+    else()
+        target_compile_definitions(moonlite_forge_lib PUBLIC MOONLITE_HAS_EDITOR_HARNESS=0)
+    endif()
 
     moonlite_configure_target(moonlite_forge_lib)
 

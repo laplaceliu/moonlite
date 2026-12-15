@@ -17,6 +17,21 @@
 
 namespace moonlite {
 
+enum class SceneDocKind : uint8_t {
+    Scene = 0,
+    Prefab = 1,
+};
+
+// Stable asset reference carried by MSCN v2 scenes/prefabs; legacy runtime_id falls back
+// to MeshRenderer::mesh_id/material_id for v1/v2 files without a .meta GUID.
+struct SceneAssetRef {
+    std::string guid;
+    std::string path;
+    uint32_t runtime_id{0};
+
+    bool empty() const noexcept { return guid.empty() && path.empty() && runtime_id == 0; }
+};
+
 // ---- Scene component descriptors (serialized in ".scene" v2) ----
 
 struct ScenePhysicsBody {
@@ -85,23 +100,35 @@ struct SceneEntityTemplate {
 
     // Optional named ".mat" reference resolved through MaterialRegistry at spawn time.
     std::string material_name;
+
+    // MSCN v2 stable asset references (optional; legacy files leave them empty).
+    SceneAssetRef mesh_ref;
+    SceneAssetRef material_ref;
+};
+
+struct SceneAsset {
+    static constexpr uint32_t kLegacyMagic = 0x43534C4Du; // "MLSC" (legacy v1/v2)
+    static constexpr uint32_t kMagic = 0x4E43534Du;        // "MSCN" canonical v2
+    static constexpr uint32_t kVersion = 2u;
+
+    std::string name;
+    std::vector<SceneEntityTemplate> entities;
+    SceneDocKind kind{SceneDocKind::Scene};
+
+    bool is_prefab() const noexcept { return kind == SceneDocKind::Prefab; }
+    std::vector<std::byte> serialize_binary() const noexcept;
+    // Accepts legacy MLSC v1/v2 and canonical MSCN v2 scene/prefab documents.
+    static Result<SceneAsset> deserialize_binary(std::span<const std::byte> data) noexcept;
 };
 
 struct Prefab {
     std::string name;
     std::vector<SceneEntityTemplate> entities;
-};
 
-struct SceneAsset {
-    static constexpr uint32_t kMagic = 0x43534C4Du; // "MLSC"
-    static constexpr uint32_t kVersion = 2u;
-
-    std::string name;
-    std::vector<SceneEntityTemplate> entities;
-
+    static Prefab from_scene_asset(const SceneAsset& asset) noexcept;
+    SceneAsset to_scene_asset() const noexcept;
     std::vector<std::byte> serialize_binary() const noexcept;
-    // Accepts v1 (mesh/material/velocity only) and v2 documents.
-    static Result<SceneAsset> deserialize_binary(std::span<const std::byte> data) noexcept;
+    static Result<Prefab> deserialize_binary(std::span<const std::byte> data) noexcept;
 };
 
 // Subsystems used while instantiating / releasing scene entities. All optional:

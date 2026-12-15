@@ -1,6 +1,6 @@
 #include "project_scaffold.hpp"
 
-#include "scene_text.hpp"
+#include "moonlite/runtime/scene_manager.hpp"
 #include "moonlite/script/luau_vm.hpp"
 
 #include <cstdio>
@@ -59,29 +59,52 @@ std::string main_luau(std::string_view title) {
     return s;
 }
 
-std::string scene_txt(std::string_view title) {
-    std::string s;
-    s += "# " + std::string(title) + " - after editing, rebuild with:\n";
-    s += "#   forge scene-build scenes/main.scene.txt scenes/main.scene\n";
-    s += "\n";
-    s += "scene Main\n";
-    s += "\n";
-    s += "entity Floor\n";
-    s += "    pos 0 -0.25 0\n";
-    s += "    scale 20 0.5 20\n";
-    s += "    mesh 1 1 1\n";
-    s += "    material 0.55 0.58 0.62 0.38 0.9 0.0 0.0 0.0 1.0\n";
-    s += "    physics 1 0 10 0.25 10 0 0.2\n";
-    s += "end\n";
-    s += "\n";
-    s += "entity Lamp\n";
-    s += "    pos 0 3.5 0\n";
-    s += "    mesh 1 1 1\n";
-    s += "    scale 0.4 0.4 0.4\n";
-    s += "    material 0.9 0.9 0.9 0.3 0.0 1.2 1.6 2.0 1.0\n";
-    s += "    light 0.2 0.9 1.0 4.5 16 1\n";
-    s += "end\n";
-    return s;
+moonlite::SceneAsset scaffold_scene(std::string_view /*title*/) {
+    using namespace moonlite;
+    SceneAsset scene{};
+    scene.name = "Main";
+    scene.kind = SceneDocKind::Scene;
+
+    SceneEntityTemplate floor{};
+    floor.name = "Floor";
+    floor.transform.position = {0.0f, -0.25f, 0.0f};
+    floor.transform.scale = {20.0f, 0.5f, 20.0f};
+    floor.has_mesh = true;
+    floor.mesh = MeshRenderer{1u, 1u, 1u};
+    floor.has_material = true;
+    floor.material.base_color = {0.55f, 0.58f, 0.62f};
+    floor.material.roughness = 0.38f;
+    floor.material.metallic = 0.9f;
+    floor.material.emissive = {0.0f, 0.0f, 0.0f};
+    floor.material.alpha = 1.0f;
+    floor.has_physics_body = true;
+    floor.physics_body.shape = 1u;
+    floor.physics_body.motion = 0u;
+    floor.physics_body.is_sensor = 0u;
+    floor.physics_body.half_extents = {10.0f, 0.25f, 10.0f};
+    floor.physics_body.mass = 0.0f;
+    floor.physics_body.restitution = 0.2f;
+    scene.entities.push_back(floor);
+
+    SceneEntityTemplate lamp{};
+    lamp.name = "Lamp";
+    lamp.transform.position = {0.0f, 3.5f, 0.0f};
+    lamp.transform.scale = {0.4f, 0.4f, 0.4f};
+    lamp.has_mesh = true;
+    lamp.mesh = MeshRenderer{1u, 1u, 1u};
+    lamp.has_material = true;
+    lamp.material.base_color = {0.9f, 0.9f, 0.9f};
+    lamp.material.roughness = 0.3f;
+    lamp.material.metallic = 0.0f;
+    lamp.material.emissive = {1.2f, 1.6f, 2.0f};
+    lamp.material.alpha = 1.0f;
+    lamp.has_light = true;
+    lamp.light.color = {0.2f, 0.9f, 1.0f};
+    lamp.light.intensity = 4.5f;
+    lamp.light.radius = 16.0f;
+    lamp.light.enabled = 1u;
+    scene.entities.push_back(lamp);
+    return scene;
 }
 
 std::string sourcemap_json(std::string_view title, std::string_view entry) {
@@ -160,17 +183,9 @@ VoidResult scaffold_project(const ProjectScaffoldOptions& opts) noexcept {
     if (!write_text_file(entry_path, main_luau(opts.title))) {
         return make_error(ErrorCode::IoError, "failed to write " + entry_path.string());
     }
-    const std::string scene_source = scene_txt(opts.title);
-    if (!write_text_file(root / "scenes" / "main.scene.txt", scene_source)) {
-        return make_error(ErrorCode::IoError, "failed to write scenes/main.scene.txt");
-    }
-    // Ship the compiled scene too, so the project runs without a build step. After editing the
-    // text source re-run: forge scene-build scenes/main.scene.txt scenes/main.scene
-    auto scene = parse_scene_text(scene_source);
-    if (!scene) {
-        return make_error(ErrorCode::InvalidArgument, "scaffold scene template is invalid");
-    }
-    const std::vector<std::byte> scene_bin = scene->serialize_binary();
+    // MSCN v2 binary is the single authoritative scene source (no .scene.txt sidecar).
+    const SceneAsset scene = scaffold_scene(opts.title);
+    const std::vector<std::byte> scene_bin = scene.serialize_binary();
     if (!write_text_file(root / "scenes" / "main.scene",
                          std::string_view(reinterpret_cast<const char*>(scene_bin.data()),
                                           scene_bin.size()))) {

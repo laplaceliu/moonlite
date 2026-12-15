@@ -97,6 +97,21 @@ struct alignas(16) GpuUiUniforms {
 };
 static_assert(sizeof(GpuUiUniforms) == 16);
 
+struct alignas(16) GpuEditorGizmoUniforms {
+    float camera_pos[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float camera_forward[4]{0.0f, 0.0f, -1.0f, 0.577f};
+    float camera_right[4]{1.0f, 0.0f, 0.0f, 1.777f};
+    float camera_up[4]{0.0f, 1.0f, 0.0f, 1.0f};
+    float selected_origin[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float selected_scale[4]{1.0f, 1.0f, 1.0f, 0.0f};
+    float gizmo_params[4]{0.0f, 0.0f, 1280.0f, 720.0f};
+    uint32_t selected_entity_bits{0};
+    uint32_t grid_enabled{0};
+    uint32_t outline_enabled{0};
+    uint32_t pad0{0};
+};
+static_assert(sizeof(GpuEditorGizmoUniforms) == 128);
+
 struct RenderVertex {
     float pos[3];
     float normal[3];
@@ -263,6 +278,10 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
     post_fx_ubo_ = device.create_buffer(rhi::BufferDesc{
         "PostFxUniformsUBO", sizeof(GpuPostFxUniforms),
         static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
+    editor_gizmo_ubo_ = device.create_buffer(rhi::BufferDesc{
+        "EditorGizmoUBO", sizeof(GpuEditorGizmoUniforms),
+        static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst),
+        {}, true});
     ui_ubo_ = device.create_buffer(rhi::BufferDesc{
         "UiUniformsUBO", sizeof(GpuUiUniforms),
         static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
@@ -510,6 +529,14 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
             {0, ui_ubo_, 0, sizeof(GpuUiUniforms), {}, {}},
             {1, {}, 0, 0, msdf_atlas_tex_, {}},
             {2, {}, 0, 0, {}, clamp_sampler_},
+        },
+    });
+
+    editor_gizmo_bgl_ = device.create_bind_group_layout({
+        "EditorGizmoBGL",
+        {
+            {0, kVisVF, rhi::BindingKind::UniformBuffer, sizeof(GpuEditorGizmoUniforms)},
+            {1, kVisVF, rhi::BindingKind::Texture2DUint, 0},
         },
     });
 
@@ -868,6 +895,7 @@ void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
     taa_history_valid_ = false;
     if (hiz_bg_) { device.destroy_bind_group(hiz_bg_); hiz_bg_ = {}; }
     if (post_fx_bg_) { device.destroy_bind_group(post_fx_bg_); post_fx_bg_ = {}; }
+    if (editor_gizmo_bg_) { device.destroy_bind_group(editor_gizmo_bg_); editor_gizmo_bg_ = {}; }
 
     out_width_ = out_w;
     out_height_ = out_h;
@@ -889,6 +917,15 @@ void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
         "MainDepth", scene_w, scene_h, 1, 1, rhi::TextureFormat::Depth32Float, true, false, false, false});
     pick_tex_ = device.create_texture(rhi::TextureDesc{
         "ObjectIdPickTex", scene_w, scene_h, 1, 1, rhi::TextureFormat::R32Uint, true, false, true, false});
+    if (editor_gizmo_bgl_ && editor_gizmo_ubo_) {
+        editor_gizmo_bg_ = device.create_bind_group({
+            "EditorGizmoBG", editor_gizmo_bgl_,
+            {
+                {0, editor_gizmo_ubo_, 0, sizeof(GpuEditorGizmoUniforms), {}, {}},
+                {1, {}, 0, 0, pick_tex_, {}},
+            },
+        });
+    }
 
     hiz_bg_ = device.create_bind_group({
         "HiZDownsampleBG", hiz_bgl_,
@@ -927,6 +964,7 @@ bool ForwardPlusRenderer::pipelines_ready(rhi::RhiDevice& device) const noexcept
     const rhi::RhiPipelineHandle handles[] = {
         cull_pipe_, cluster_light_pipe_, hiz_pipe_, depth_prepass_pipe_, shadow_depth_pipe_,
         pbr_forward_pipe_, pbr_transparent_pipe_, skybox_pipe_, post_fx_pipe_, ui_overlay_pipe_, pick_pipe_,
+        editor_gizmo_pipe_,
     };
     for (const auto h : handles) {
         if (!device.is_pipeline_ready(h)) return false;
@@ -1001,8 +1039,11 @@ VoidResult ForwardPlusRenderer::create_pipelines(rhi::RhiDevice& device) noexcep
         "ObjectIdPickPipe", shader_source("object_id_pick", shaders::kObjectIdPickWgsl), "vs_main", "fs_main", "", false, 0x03, 0,
         {depth_g0_bgl_, pick_g1_bgl_}, {vlayout}, rhi::TextureFormat::R32Uint, true,
         rhi::TextureFormat::Depth32Float, true, true, false, false, false});
+    auto r_gizmo = device.create_pipeline_async(rhi::PipelineDesc{
+        "EditorGizmoOverlayPipe", shader_source("editor_gizmo", shaders::kEditorGizmoWgsl), "vs_main", "fs_main", "", false, 0x01, 0,
+        {editor_gizmo_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
 
-    if (!r_cull || !r_cluster || !r_hiz || !r_depth || !r_shadow || !r_fwd || !r_trans || !r_skybox || !r_post || !r_ui || !r_pick) {
+    if (!r_cull || !r_cluster || !r_hiz || !r_depth || !r_shadow || !r_fwd || !r_trans || !r_skybox || !r_post || !r_ui || !r_pick || !r_gizmo) {
         return make_error(ErrorCode::InternalError, "failed to create Slang-WGSL Forward+ pipelines");
     }
     cull_pipe_ = *r_cull;
@@ -1016,6 +1057,7 @@ VoidResult ForwardPlusRenderer::create_pipelines(rhi::RhiDevice& device) noexcep
     post_fx_pipe_ = *r_post;
     ui_overlay_pipe_ = *r_ui;
     pick_pipe_ = *r_pick;
+    editor_gizmo_pipe_ = *r_gizmo;
     return {};
 }
 
@@ -1024,7 +1066,7 @@ bool ForwardPlusRenderer::reload_shader(rhi::RhiDevice& device, std::string_view
     // (particles / swarm / bullets) build their own pipelines during initialize().
     static constexpr std::string_view kSupported[] = {
         "gpu_cull", "cluster_light", "hiz_downsample", "depth_prepass",
-        "pbr_forward", "skybox", "post_fx", "ui_overlay", "object_id_pick",
+        "pbr_forward", "skybox", "post_fx", "ui_overlay", "object_id_pick", "editor_gizmo",
     };
     if (wgsl.empty()) return false;
     bool known = false;
@@ -1082,9 +1124,13 @@ void ForwardPlusRenderer::rebuild_surface_pipelines(rhi::RhiDevice& device, rhi:
     auto r_ui = device.create_pipeline_async(rhi::PipelineDesc{
         "UiMsdfOverlayPipe", shaders::kUiOverlayWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
         {ui_bgl_}, {ui_vlayout}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
-    if (r_post && r_ui) {
+    auto r_gizmo = device.create_pipeline_async(rhi::PipelineDesc{
+        "EditorGizmoOverlayPipe", shaders::kEditorGizmoWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
+        {editor_gizmo_bgl_}, {}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+    if (r_post && r_ui && r_gizmo) {
         post_fx_pipe_ = *r_post;
         ui_overlay_pipe_ = *r_ui;
+        editor_gizmo_pipe_ = *r_gizmo;
         surface_color_format_ = format;
     }
 }
@@ -1611,6 +1657,50 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         ppd.clear_color = true;
         (void)device.submit_render_pass(ppd);
 
+        if (editor_gizmo_.enabled && editor_gizmo_bg_ && editor_gizmo_pipe_) {
+            GpuEditorGizmoUniforms gu{};
+            gu.camera_pos[0] = camera.position.x;
+            gu.camera_pos[1] = camera.position.y;
+            gu.camera_pos[2] = camera.position.z;
+            gu.camera_forward[0] = cam_fwd.x;
+            gu.camera_forward[1] = cam_fwd.y;
+            gu.camera_forward[2] = cam_fwd.z;
+            gu.camera_forward[3] = std::tan(camera.fov_y_rad * 0.5f);
+            gu.camera_right[0] = cam_right.x;
+            gu.camera_right[1] = cam_right.y;
+            gu.camera_right[2] = cam_right.z;
+            gu.camera_right[3] = static_cast<float>(out_w) / static_cast<float>(std::max(1u, out_h));
+            gu.camera_up[0] = cam_up.x;
+            gu.camera_up[1] = cam_up.y;
+            gu.camera_up[2] = cam_up.z;
+            gu.camera_up[3] = editor_gizmo_.grid_enabled ? 1.0f : 0.0f;
+            gu.selected_origin[0] = editor_gizmo_.selected_origin.x;
+            gu.selected_origin[1] = editor_gizmo_.selected_origin.y;
+            gu.selected_origin[2] = editor_gizmo_.selected_origin.z;
+            gu.selected_origin[3] = editor_gizmo_.has_selection ? 1.0f : 0.0f;
+            gu.selected_scale[0] = editor_gizmo_.selected_scale.x;
+            gu.selected_scale[1] = editor_gizmo_.selected_scale.y;
+            gu.selected_scale[2] = editor_gizmo_.selected_scale.z;
+            gu.selected_scale[3] = editor_gizmo_.outline_enabled ? 1.0f : 0.0f;
+            gu.gizmo_params[0] = static_cast<float>(editor_gizmo_.mode);
+            gu.gizmo_params[1] = static_cast<float>(editor_gizmo_.active_axis);
+            gu.gizmo_params[2] = static_cast<float>(out_w);
+            gu.gizmo_params[3] = static_cast<float>(out_h);
+            gu.selected_entity_bits = editor_gizmo_.selected_entity_bits;
+            gu.grid_enabled = editor_gizmo_.grid_enabled ? 1u : 0u;
+            gu.outline_enabled = (editor_gizmo_.outline_enabled && editor_gizmo_.has_selection) ? 1u : 0u;
+            (void)device.write_buffer(editor_gizmo_ubo_, 0, std::as_bytes(std::span{&gu, 1}));
+            rhi::RenderPassSubmitDesc gpd;
+            gpd.pipeline = editor_gizmo_pipe_;
+            gpd.bind_groups = {editor_gizmo_bg_};
+            gpd.index_count = 3;
+            gpd.instance_count = 1;
+            gpd.color_target = render_to_surface_ ? rhi::RhiTextureHandle{} : offscreen_color_;
+            gpd.clear_color = false;
+            gpd.clear_depth = false;
+            (void)device.submit_render_pass(gpd);
+        }
+
         if (ui_quad_count > 0) {
             rhi::RenderPassSubmitDesc upd;
             upd.pipeline = ui_overlay_pipe_;
@@ -1638,14 +1728,11 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     last_stats_.gpu_executed = device.has_webgpu_device();
 }
 
-EntityId ForwardPlusRenderer::pick_entity_at(rhi::RhiDevice& device, uint32_t px, uint32_t py) noexcept {
+void ForwardPlusRenderer::submit_pick_pass(rhi::RhiDevice& device) noexcept {
     if (!device.has_webgpu_device() || !device.is_texture_alive(pick_tex_) ||
-        scene_width_ == 0 || scene_height_ == 0) {
-        return EntityId::null();
+        scene_width_ == 0 || scene_height_ == 0 || last_primary_mesh_id_ >= meshes_.size()) {
+        return;
     }
-    const uint32_t cx = std::min(px, scene_width_ - 1u);
-    const uint32_t cy = std::min(py, scene_height_ - 1u);
-
     const auto& primary_mesh = meshes_[last_primary_mesh_id_];
     rhi::RenderPassSubmitDesc rpd;
     rpd.pipeline = pick_pipe_;
@@ -1662,14 +1749,56 @@ EntityId ForwardPlusRenderer::pick_entity_at(rhi::RhiDevice& device, uint32_t px
     rpd.clear_rgba[3] = 0.0f;
     rpd.clear_depth = true;
     (void)device.submit_render_pass(rpd);
+}
 
-    auto bytes = device.readback_texture_bytes(pick_tex_, 4u);
-    if (!bytes) return EntityId::null();
-    const size_t off = (size_t(cy) * scene_width_ + cx) * 4u;
-    if (off + 4u > bytes->size()) return EntityId::null();
+EntityId ForwardPlusRenderer::pick_entity_at(rhi::RhiDevice& device, uint32_t px, uint32_t py) noexcept {
+    if (!device.has_webgpu_device() || !device.is_texture_alive(pick_tex_) ||
+        scene_width_ == 0 || scene_height_ == 0) {
+        return EntityId::null();
+    }
+    const uint32_t cx = std::min(px, scene_width_ - 1u);
+    const uint32_t cy = std::min(py, scene_height_ - 1u);
+    submit_pick_pass(device);
+    auto bytes = device.readback_texture_region(pick_tex_, cx, cy, 1u, 1u, 4u);
+    if (!bytes || bytes->size() < 4u) return EntityId::null();
     uint32_t bits = 0;
-    std::memcpy(&bits, bytes->data() + off, sizeof(bits));
+    std::memcpy(&bits, bytes->data(), sizeof(bits));
     return EntityId::from_bits(bits);
+}
+
+std::vector<EntityId> ForwardPlusRenderer::pick_entities_rect(rhi::RhiDevice& device, uint32_t x, uint32_t y,
+                                                              uint32_t width, uint32_t height) noexcept {
+    std::vector<EntityId> out;
+    if (!device.has_webgpu_device() || !device.is_texture_alive(pick_tex_) ||
+        scene_width_ == 0 || scene_height_ == 0 || width == 0 || height == 0 ||
+        x >= scene_width_ || y >= scene_height_) {
+        return out;
+    }
+    const uint32_t rw = std::min(width, scene_width_ - x);
+    const uint32_t rh = std::min(height, scene_height_ - y);
+    submit_pick_pass(device);
+    constexpr uint32_t kMaxTile = 512u;
+    std::vector<uint32_t> seen;
+    for (uint32_t ty = 0; ty < rh; ty += kMaxTile) {
+        const uint32_t th = std::min(kMaxTile, rh - ty);
+        for (uint32_t tx = 0; tx < rw; tx += kMaxTile) {
+            const uint32_t tw = std::min(kMaxTile, rw - tx);
+            auto bytes = device.readback_texture_region(pick_tex_, x + tx, y + ty, tw, th, 4u);
+            if (!bytes) continue;
+            const size_t count = static_cast<size_t>(tw) * th;
+            for (size_t i = 0; i < count; ++i) {
+                const size_t off = i * 4u;
+                if (off + 4u > bytes->size()) break;
+                uint32_t bits = 0;
+                std::memcpy(&bits, bytes->data() + off, sizeof(bits));
+                if (bits == 0) continue;
+                if (std::find(seen.begin(), seen.end(), bits) != seen.end()) continue;
+                seen.push_back(bits);
+                out.push_back(EntityId::from_bits(bits));
+            }
+        }
+    }
+    return out;
 }
 
 } // namespace moonlite::render

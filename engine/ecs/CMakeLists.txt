@@ -1,5 +1,6 @@
 add_library(moonlite_ecs STATIC
     src/components.cpp
+    src/reflection.cpp
     src/archetype.cpp
     src/world.cpp
     src/transform_system.cpp

@@ -34,6 +34,7 @@ def main():
         ("kPostFxWgsl", os.path.join(args.shader_dir, "post_fx.slang"), None, "post_fx"),
         ("kUiOverlayWgsl", os.path.join(args.shader_dir, "ui_overlay.slang"), None, "ui_overlay"),
         ("kObjectIdPickWgsl", os.path.join(args.shader_dir, "object_id_pick.slang"), None, "object_id_pick"),
+        ("kEditorGizmoWgsl", os.path.join(args.shader_dir, "editor_gizmo.slang"), None, "editor_gizmo"),
         ("kGpuParticlesSimWgsl", os.path.join(args.shader_dir, "gpu_particles_sim.slang"), "cs_main", "gpu_particles_sim"),
         ("kGpuParticlesRenderWgsl", os.path.join(args.shader_dir, "gpu_particles_render.slang"), None, "gpu_particles_render"),
         ("kGpuSwarmSimWgsl", os.path.join(args.shader_dir, "gpu_swarm_sim.slang"), "cs_main", "gpu_swarm_sim"),

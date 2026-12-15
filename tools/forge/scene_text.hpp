@@ -8,7 +8,7 @@
 namespace moonlite::forge {
 
 // Human-editable scene source compiled by `forge scene-build <in.txt> <out.scene>` into the
-// binary MLSC v2 format understood by the runtime. Line based; '#' starts a comment.
+// binary MSCN v2 format understood by the runtime. Line based; '#' starts a comment.
 //
 //   scene Arena
 //

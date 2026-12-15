@@ -104,6 +104,18 @@ struct UiQuadCmd {
     uint8_t text_mode{0};
 };
 
+struct EditorGizmoState {
+    bool enabled{false};
+    bool grid_enabled{true};
+    bool outline_enabled{true};
+    bool has_selection{false};
+    uint8_t mode{0};        // 0=Translate, 1=Rotate, 2=Scale
+    uint8_t active_axis{0}; // 0=None, 1=X, 2=Y, 3=Z
+    uint32_t selected_entity_bits{0};
+    Vec3 selected_origin{0.0f, 0.0f, 0.0f};
+    Vec3 selected_scale{1.0f, 1.0f, 1.0f};
+};
+
 struct RenderFrameStats {
     uint32_t visible_instances{0};
     uint32_t culled_instances{0};
@@ -168,6 +180,8 @@ public:
     void set_bone_matrices(std::span<const Mat4> bones) noexcept;
     void set_scene_fx(const SceneFxState& fx) noexcept { scene_fx_ = fx; }
     const SceneFxState& scene_fx() const noexcept { return scene_fx_; }
+    void set_editor_gizmo_state(const EditorGizmoState& state) noexcept { editor_gizmo_ = state; }
+    const EditorGizmoState& editor_gizmo_state() const noexcept { return editor_gizmo_; }
     // Registers a TaskGraph task that completes once all async-created pipelines are ready.
     TaskId register_pipeline_prewarm(TaskGraph& tg, rhi::RhiDevice& device) noexcept;
     void set_hdr_overlay_callback(HdrOverlayCallback cb) noexcept { hdr_overlay_cb_ = std::move(cb); }
@@ -204,6 +218,9 @@ public:
 
     // GPU Object-ID picking pass returning EntityId at pixel (px, py)
     EntityId pick_entity_at(rhi::RhiDevice& device, uint32_t px, uint32_t py) noexcept;
+    // GPU Object-ID rectangle picking (R32Uint region readback, deduplicated in row-major order)
+    std::vector<EntityId> pick_entities_rect(rhi::RhiDevice& device, uint32_t x, uint32_t y,
+                                             uint32_t width, uint32_t height) noexcept;
 
     const RenderFrameStats& last_stats() const noexcept { return last_stats_; }
     const std::vector<rhi::DrawIndexedIndirectCommand>& indirect_commands() const noexcept {
@@ -242,6 +259,7 @@ private:
     };
 
     // Creates (or re-creates) every render pipeline from the embedded WGSL, honouring shader overrides.
+    void submit_pick_pass(rhi::RhiDevice& device) noexcept;
     VoidResult create_pipelines(rhi::RhiDevice& device) noexcept;
     bool pipelines_ready(rhi::RhiDevice& device) const noexcept;
     std::string shader_source(std::string_view stem, const char* fallback) const;
@@ -343,6 +361,9 @@ private:
     rhi::RhiBindGroupHandle post_fx_bg_{};
     rhi::RhiBindGroupHandle ui_bg_{};
     rhi::RhiBindGroupHandle pick_g1_bg_{};
+    rhi::RhiBufferHandle editor_gizmo_ubo_{};
+    rhi::RhiBindGroupLayoutHandle editor_gizmo_bgl_{};
+    rhi::RhiBindGroupHandle editor_gizmo_bg_{};
 
     // Pipelines
     rhi::RhiPipelineHandle cull_pipe_{};
@@ -356,6 +377,7 @@ private:
     rhi::RhiPipelineHandle post_fx_pipe_{};
     rhi::RhiPipelineHandle ui_overlay_pipe_{};
     rhi::RhiPipelineHandle pick_pipe_{};
+    rhi::RhiPipelineHandle editor_gizmo_pipe_{};
 
     // Registered meshes, KTX2 textures, materials & upload queue
     std::vector<MeshSlot> meshes_;
@@ -407,6 +429,7 @@ private:
     GpuSwarmSystem swarm_;
     GpuBulletSystem bullets_;
     SceneFxState scene_fx_{};
+    EditorGizmoState editor_gizmo_{};
     HdrOverlayCallback hdr_overlay_cb_{};
 
     uint32_t last_primary_mesh_id_{0};

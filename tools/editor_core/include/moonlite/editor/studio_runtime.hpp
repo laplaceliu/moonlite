@@ -5,7 +5,9 @@
 #include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/editor/editor_command_bus.hpp"
 #include "moonlite/editor/editor_session.hpp"
+#include "moonlite/editor/studio_snapshot.hpp"
 #include "moonlite/physics/physics_world.hpp"
 #include "moonlite/platform/platform_host.hpp"
 #include "moonlite/render/forward_plus.hpp"
@@ -56,6 +58,10 @@ public:
     uint64_t frame_count() const noexcept { return frames_; }
     const std::string& adapter_name() const noexcept { return rhi_.capabilities().adapter_name; }
 
+    // Snapshot export for the Renderer SAB ring (20-30 Hz)
+    StudioSnapshot build_snapshot() noexcept;
+    bool publish_snapshot(std::span<uint8_t> ring_buffer) noexcept;
+
     // Editing / scene lifecycle
     bool open_scene(std::span<const std::byte> data) noexcept;
     Result<std::vector<std::byte>> save_scene(std::string_view name = "Scene") const noexcept;
@@ -73,6 +79,8 @@ public:
     script::LuauVm& luau() noexcept { return *luau_; }
     EditorSession& editor() noexcept { return *editor_; }
     const EditorSession& editor() const noexcept { return *editor_; }
+    EditorCommandBus& commands() noexcept { return *commands_; }
+    const EditorCommandBus& commands() const noexcept { return *commands_; }
     SceneManager& scenes() noexcept { return scenes_; }
     render::CameraState& camera() noexcept { return camera_; }
     const render::CameraState& camera() const noexcept { return camera_; }
@@ -91,6 +99,7 @@ private:
     TransformSystem transforms_;
     std::unique_ptr<script::LuauVm> luau_;
     std::unique_ptr<EditorSession> editor_;
+    std::unique_ptr<EditorCommandBus> commands_;
 
     rhi::RhiDevice rhi_;
     rhi::RenderGraph render_graph_;
@@ -114,6 +123,7 @@ private:
     bool step_once_{false};
     uint64_t frames_{0};
     double elapsed_{0.0};
+    double last_dt_{1.0 / 60.0};
 };
 
 } // namespace moonlite::editor

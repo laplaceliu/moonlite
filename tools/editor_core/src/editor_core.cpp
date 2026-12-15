@@ -20,13 +20,30 @@ SceneAsset SceneDocument::to_scene_asset() const noexcept {
     SceneAsset asset;
     asset.name = name;
     asset.entities = entities;
+    asset.kind = kind;
     return asset;
 }
 
 SceneDocument SceneDocument::from_scene_asset(const SceneAsset& asset) noexcept {
     SceneDocument doc;
     doc.name = asset.name;
+    doc.kind = asset.kind;
     doc.entities = asset.entities;
+    return doc;
+}
+
+Prefab SceneDocument::to_prefab() const noexcept {
+    Prefab prefab;
+    prefab.name = name;
+    prefab.entities = entities;
+    return prefab;
+}
+
+SceneDocument SceneDocument::from_prefab(const Prefab& prefab) noexcept {
+    SceneDocument doc;
+    doc.name = prefab.name;
+    doc.kind = SceneDocKind::Prefab;
+    doc.entities = prefab.entities;
     return doc;
 }
 
@@ -143,6 +160,10 @@ Result<SceneDocument> SceneDocument::deserialize(std::span<const std::byte> data
     auto asset = SceneAsset::deserialize_binary(data);
     if (!asset) return std::unexpected(asset.error());
     return from_scene_asset(*asset);
+}
+
+Result<SceneDocument> SceneDocument::load_scene_or_prefab(std::span<const std::byte> data) noexcept {
+    return deserialize(data);
 }
 
 // ============================================================================
@@ -331,6 +352,26 @@ EntityId EditorSession::pick_entity_gpu(render::ForwardPlusRenderer& renderer, r
         return id;
     }
     return EntityId::null();
+}
+
+std::vector<EntityId> EditorSession::pick_entities_rect(render::ForwardPlusRenderer& renderer,
+                                                       rhi::RhiDevice& device, uint32_t x, uint32_t y,
+                                                       uint32_t width, uint32_t height) noexcept {
+    auto raw = renderer.pick_entities_rect(device, x, y, width, height);
+    std::vector<EntityId> out;
+    out.reserve(raw.size());
+    for (EntityId id : raw) {
+        if (world_.is_alive(id)) out.push_back(id);
+    }
+    return out;
+}
+
+std::vector<EntityId> EditorSession::select_in_rect(render::ForwardPlusRenderer& renderer,
+                                                    rhi::RhiDevice& device, uint32_t x, uint32_t y,
+                                                    uint32_t width, uint32_t height) noexcept {
+    auto ids = pick_entities_rect(renderer, device, x, y, width, height);
+    selected_ = ids.empty() ? EntityId::null() : ids.front();
+    return ids;
 }
 
 EntityId EditorSession::create_entity(std::string_view name, const Transform& initial) noexcept {
@@ -648,6 +689,7 @@ bool EditorSession::exit_play_rollback() noexcept {
 SceneDocument EditorSession::capture_scene(std::string_view name) const noexcept {
     SceneDocument doc;
     doc.name = std::string(name);
+    doc.kind = scene_kind_;
     std::vector<EntityId> ids;
     auto& world = const_cast<EcsWorld&>(world_);
     world.each<Transform>([&](EntityId id, Transform&) { ids.push_back(id); });
@@ -710,6 +752,108 @@ bool EditorSession::load_scene(const SceneDocument& doc) noexcept {
                                          : doc.entities[i].name;
     }
     return true;
+}
+
+int32_t EditorSession::selected_scene_index() const noexcept {
+    if (selected_.is_null() || !world_.is_alive(selected_)) return -1;
+    if (!world_.try_get<Transform>(selected_)) return -1;
+    int32_t index = 0;
+    auto& world = const_cast<EcsWorld&>(world_);
+    world.each<Transform>([&](EntityId id, Transform&) {
+        if (id.index < selected_.index) ++index;
+    });
+    return index;
+}
+
+std::vector<EntityId> EditorSession::scene_entity_ids() const noexcept {
+    std::vector<EntityId> ids;
+    auto& world = const_cast<EcsWorld&>(world_);
+    world.each<Transform>([&](EntityId id, Transform&) { ids.push_back(id); });
+    std::sort(ids.begin(), ids.end(), [](EntityId a, EntityId b) { return a.index < b.index; });
+    return ids;
+}
+
+void EditorSession::restore_history_snapshot(const SceneDocument& doc,
+                                             const std::vector<EntityId>& entity_ids,
+                                             int32_t selected_index) noexcept {
+    std::vector<EntityId> spawned;
+    spawned.reserve(doc.entities.size());
+    for (size_t i = 0; i < doc.entities.size(); ++i) {
+        const EntityId preferred = i < entity_ids.size() ? entity_ids[i] : EntityId::null();
+        EntityId id = world_.is_alive(preferred) ? preferred : world_.spawn();
+        if (id.is_null()) break;
+        spawned.push_back(id);
+        // Strip known components so this becomes an exact restore while preserving the EntityId.
+        (void)world_.remove_component<Transform>(id);
+        (void)world_.remove_component<WorldTransform>(id);
+        (void)world_.remove_component<MeshRenderer>(id);
+        (void)world_.remove_component<RenderMaterial>(id);
+        (void)world_.remove_component<Velocity>(id);
+        (void)world_.remove_component<LightComponent>(id);
+        (void)world_.remove_component<AnimatorComponent>(id);
+        (void)world_.remove_component<ScriptComponent>(id);
+        (void)world_.remove_component<Parent>(id);
+        const auto& ed = doc.entities[i];
+        Transform tr = ed.transform;
+        tr.dirty = 1;
+        (void)world_.add_component<Transform>(id, tr);
+        (void)world_.add_component<WorldTransform>(id, WorldTransform{});
+        if (ed.has_mesh) (void)world_.add_component<MeshRenderer>(id, ed.mesh);
+        if (ed.has_material) (void)world_.add_component<RenderMaterial>(id, ed.material);
+        if (ed.has_velocity) (void)world_.add_component<Velocity>(id, ed.velocity);
+        if (ed.has_light) {
+            (void)world_.add_component<LightComponent>(id, LightComponent{
+                ed.light.color, ed.light.intensity, ed.light.radius, ed.light.enabled ? 1u : 0u});
+        }
+        if (ed.has_animator) {
+            (void)world_.add_component<AnimatorComponent>(id, AnimatorComponent{
+                ed.animator.animator_id, ed.animator.speed, 1u});
+        }
+        if (ed.has_script) {
+            ScriptComponent sc{};
+            const size_t n = std::min(ed.script.module.size(), sizeof(sc.module) - 1);
+            std::memcpy(sc.module, ed.script.module.data(), n);
+            sc.module[n] = '\0';
+            (void)world_.add_component<ScriptComponent>(id, sc);
+        }
+    }
+
+    // Remove entities that did not exist in the snapshot (e.g. undo of EntityCreate).
+    std::vector<EntityId> to_remove;
+    world_.each<Transform>([&](EntityId id, Transform&) {
+        bool keep = false;
+        for (EntityId k : spawned) {
+            if (k == id) { keep = true; break; }
+        }
+        if (!keep) to_remove.push_back(id);
+    });
+    for (EntityId id : to_remove) {
+        (void)world_.destroy(id);
+    }
+
+    // Wire parent relations in a second pass.
+    for (size_t i = 0; i < spawned.size() && i < doc.entities.size(); ++i) {
+        const int32_t pidx = doc.entities[i].parent_index;
+        if (pidx >= 0 && static_cast<size_t>(pidx) < spawned.size()) {
+            (void)world_.add_component<Parent>(spawned[i], Parent{spawned[static_cast<size_t>(pidx)], 1, 0});
+        }
+    }
+
+    names_.clear();
+    undo_.clear();
+    gizmo_dragging_ = false;
+    play_ = PlayModeSession{};
+    scene_kind_ = doc.kind;
+    selected_ = EntityId::null();
+    for (size_t i = 0; i < spawned.size() && i < doc.entities.size(); ++i) {
+        names_[entity_key(spawned[i])] = doc.entities[i].name.empty()
+                                             ? ("Entity_" + std::to_string(spawned[i].index))
+                                             : doc.entities[i].name;
+    }
+    if (selected_index >= 0 && static_cast<size_t>(selected_index) < spawned.size()) {
+        selected_ = spawned[static_cast<size_t>(selected_index)];
+    }
+    world_.flush_commands();
 }
 
 bool EditorSession::undo_last() noexcept {

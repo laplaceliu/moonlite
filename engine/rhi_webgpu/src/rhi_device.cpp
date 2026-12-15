@@ -1537,6 +1537,90 @@ Result<std::vector<uint8_t>> RhiDevice::readback_texture_bytes(RhiTextureHandle 
 #endif
 }
 
+Result<std::vector<uint8_t>> RhiDevice::readback_texture_region(RhiTextureHandle h, uint32_t x, uint32_t y,
+                                                                 uint32_t width, uint32_t height,
+                                                                 uint32_t bytes_per_pixel) noexcept {
+#if MOONLITE_HAS_WEBGPU && !defined(__EMSCRIPTEN__)
+    if (!gpu_->device || !gpu_->queue || !is_texture_alive(h) ||
+        h.id >= gpu_->textures.size() || !gpu_->textures[h.id]) {
+        return make_error(ErrorCode::InvalidArgument, "cannot readback texture without active WebGPU device");
+    }
+    const auto& desc = textures_[h.id].desc;
+    if (width == 0 || height == 0 || x >= desc.width || y >= desc.height) {
+        return make_error(ErrorCode::InvalidArgument, "readback region empty or out of bounds");
+    }
+    const uint32_t rw = std::min(width, desc.width - x);
+    const uint32_t rh = std::min(height, desc.height - y);
+    const uint32_t bpp = std::max(1u, bytes_per_pixel);
+    const uint32_t unpadded_bpr = rw * bpp;
+    const uint32_t padded_bpr = (unpadded_bpr + 255u) & ~255u;
+    const uint64_t total_sz = static_cast<uint64_t>(padded_bpr) * rh;
+
+    WGPUBufferDescriptor sbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    sbd.size = total_sz;
+    sbd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    WGPUBuffer staging = wgpuDeviceCreateBuffer(gpu_->device, &sbd);
+    if (!staging) return make_error(ErrorCode::InternalError, "staging buffer creation failed");
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = gpu_->textures[h.id];
+    src.origin.x = x;
+    src.origin.y = y;
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = staging;
+    dst.layout.bytesPerRow = padded_bpr;
+    dst.layout.rowsPerImage = rh;
+    WGPUExtent3D extent{rw, rh, 1};
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+
+    struct MapCtx { bool done{false}; WGPUMapAsyncStatus status{WGPUMapAsyncStatus_Error}; } ctx;
+    WGPUBufferMapCallbackInfo mcb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    mcb.userdata1 = &ctx;
+    mcb.callback = [](WGPUMapAsyncStatus status, WGPUStringView, void* ud1, void*) {
+        auto* c = static_cast<MapCtx*>(ud1);
+        c->status = status;
+        c->done = true;
+    };
+    WGPUFuture fut = wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0, total_sz, mcb);
+#if MOONLITE_WEBGPU_WGPU_NATIVE
+    (void)fut;
+    while (!ctx.done) {
+        wgpuDevicePoll(gpu_->device, 1, nullptr);
+        wgpuInstanceProcessEvents(gpu_->instance);
+    }
+#else
+    WGPUFutureWaitInfo w{fut, 0};
+    wgpuInstanceWaitAny(gpu_->instance, 1, &w, UINT64_MAX);
+    while (!ctx.done) wgpuInstanceProcessEvents(gpu_->instance);
+#endif
+
+    std::vector<uint8_t> out(static_cast<size_t>(unpadded_bpr) * rh);
+    if (ctx.status == WGPUMapAsyncStatus_Success) {
+        const auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(staging, 0, total_sz));
+        if (mapped) {
+            for (uint32_t row = 0; row < rh; ++row) {
+                std::memcpy(out.data() + size_t(row) * unpadded_bpr,
+                            mapped + size_t(row) * padded_bpr,
+                            unpadded_bpr);
+            }
+        }
+        wgpuBufferUnmap(staging);
+    }
+    wgpuBufferDestroy(staging);
+    wgpuBufferRelease(staging);
+    return out;
+#else
+    (void)h; (void)x; (void)y; (void)width; (void)height; (void)bytes_per_pixel;
+    return make_error(ErrorCode::UnsupportedVersion, "texture region readback requires native WebGPU");
+#endif
+}
+
 VoidResult RhiDevice::handle_device_lost() noexcept {
     ++stats_.device_generation;
     ++stats_.rebuild_count;

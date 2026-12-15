@@ -1,5 +1,8 @@
 add_library(moonlite_editor_core STATIC
     src/editor_core.cpp
+    src/reflection_export.cpp
+    src/editor_command_bus.cpp
+    src/studio_snapshot.cpp
     src/studio_runtime.cpp
 )
 
@@ -42,7 +45,8 @@ if(EMSCRIPTEN)
         -sEXPORT_NAME=createMoonLiteStudioWasm
         -sENVIRONMENT=worker
         -sOFFSCREENCANVAS_SUPPORT=1
-        -sEXPORTED_RUNTIME_METHODS=ccall,cwrap
+        -sEXPORTED_FUNCTIONS=_malloc,_free
+        -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,HEAPU8,HEAPU32
         -sALLOW_MEMORY_GROWTH=1
     )
 

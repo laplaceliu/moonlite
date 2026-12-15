@@ -1,12 +1,48 @@
 #include "moonlite/editor/studio_runtime.hpp"
 
 #include "moonlite/core/log.hpp"
+#include "moonlite/ecs/reflection.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace moonlite::editor {
+
+namespace {
+
+void append_snapshot_string(std::string& out, std::string_view text) {
+    out.push_back('"');
+    for (const char ch : text) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(ch);
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+}
+
+void append_snapshot_float(std::string& out, double v) {
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%.6g", v);
+    out += buf;
+}
+
+} // namespace
 
 StudioRuntime::StudioRuntime(StudioRuntimeConfig cfg) noexcept
     : cfg_(cfg),
@@ -14,6 +50,7 @@ StudioRuntime::StudioRuntime(StudioRuntimeConfig cfg) noexcept
                 ? std::make_unique<script::LuauVm>(world_, vfs_, cfg.script_config)
                 : nullptr),
       editor_(std::make_unique<EditorSession>(world_)),
+      commands_(std::make_unique<EditorCommandBus>(world_, *editor_)),
       physics_(nullptr),
       width_(cfg.width ? cfg.width : 1280u),
       height_(cfg.height ? cfg.height : 720u) {
@@ -172,14 +209,39 @@ int StudioRuntime::tick(double dt_seconds) noexcept {
     collect_lights();
 
     if (renderer_ready_) {
-        renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, render_lights_,
-                                   width_, height_);
+        render::EditorGizmoState gizmo{};
+        gizmo.enabled = true;
+        gizmo.grid_enabled = true;
+        gizmo.outline_enabled = true;
+        gizmo.mode = static_cast<uint8_t>(editor_->gizmo_mode());
+        gizmo.active_axis = static_cast<uint8_t>(editor_->active_gizmo_axis());
+        if (editor_->selected_valid()) {
+            const EntityId selected = editor_->selected();
+            if (const auto* t = world_.try_get<Transform>(selected)) {
+                gizmo.has_selection = true;
+                gizmo.selected_entity_bits = static_cast<uint32_t>(selected.to_bits());
+                gizmo.selected_origin = t->position;
+                gizmo.selected_scale = t->scale;
+            }
+        }
+        renderer_.set_editor_gizmo_state(gizmo);
+        profiler_.begin_frame(frames_, dt);
+        {
+            core::ScopedProfile scope(&profiler_, "Render");
+            renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, render_lights_,
+                                       width_, height_);
+            const auto& stats = renderer_.last_stats();
+            profiler_.set_render_counters(stats.visible_instances, stats.active_lights, stats.executed_passes);
+            profiler_.set_physics_bodies(static_cast<uint32_t>(physics_.body_count()));
+        }
+        profiler_.end_frame();
         if (use_surface_ && rhi_.has_webgpu_device()) {
             (void)rhi_.present_surface();
         }
     }
     ++frames_;
     elapsed_ += dt;
+    last_dt_ = dt;
     return 1;
 }
 
@@ -196,11 +258,13 @@ void StudioRuntime::resize(uint32_t width, uint32_t height) noexcept {
 void StudioRuntime::shutdown() noexcept {
     if (!initialized_) {
         luau_.reset();
+        commands_.reset();
         editor_.reset();
         return;
     }
     // Destroy script VM and editor session before ECS world/VFS/storage members.
     luau_.reset();
+    commands_.reset();
     editor_.reset();
     rhi_.shutdown_webgpu();
     initialized_ = false;
@@ -210,11 +274,101 @@ void StudioRuntime::shutdown() noexcept {
     host_ = nullptr;
 }
 
+StudioSnapshot StudioRuntime::build_snapshot() noexcept {
+    StudioSnapshot snapshot;
+    if (!editor_) return snapshot;
+
+    // Entity hierarchy + reflected component presence
+    snapshot.entities_json = "{\"entities\":[";
+    const auto rows = editor_->hierarchy();
+    const auto schemas = ecs::all_component_schemas();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i > 0) snapshot.entities_json.push_back(',');
+        const auto& row = rows[i];
+        const uint32_t bits = static_cast<uint32_t>(row.id.to_bits());
+        snapshot.entities_json += "{\"id\":" + std::to_string(bits);
+        snapshot.entities_json += ",\"index\":" + std::to_string(row.id.index);
+        snapshot.entities_json += ",\"generation\":" + std::to_string(row.id.gen);
+        snapshot.entities_json += ",\"name\":";
+        append_snapshot_string(snapshot.entities_json, row.name);
+        snapshot.entities_json += ",\"parent\":" + std::to_string(row.parent.is_null() ? 0u : static_cast<uint32_t>(row.parent.to_bits()));
+        snapshot.entities_json += ",\"depth\":" + std::to_string(row.depth);
+        snapshot.entities_json += ",\"selected\":";
+        snapshot.entities_json += row.selected ? "true" : "false";
+        snapshot.entities_json += ",\"hasMesh\":";
+        snapshot.entities_json += row.has_mesh ? "true" : "false";
+        snapshot.entities_json += ",\"hasMaterial\":";
+        snapshot.entities_json += row.has_material ? "true" : "false";
+        snapshot.entities_json += ",\"hasLight\":";
+        snapshot.entities_json += row.has_light ? "true" : "false";
+        snapshot.entities_json += ",\"hasScript\":";
+        snapshot.entities_json += row.has_script ? "true" : "false";
+        snapshot.entities_json += ",\"components\":[";
+        bool first_component = true;
+        for (const auto& schema : schemas) {
+            if (!world_.try_get_raw(row.id, schema.id)) continue;
+            if (!first_component) snapshot.entities_json.push_back(',');
+            first_component = false;
+            append_snapshot_string(snapshot.entities_json, schema.name);
+        }
+        snapshot.entities_json += "]}";
+    }
+    snapshot.entities_json += "]}";
+
+    // Selection snapshot
+    const EntityId selected = editor_->selected_valid() ? editor_->selected() : EntityId::null();
+    snapshot.selection_json = "{\"primary\":" +
+                              std::to_string(selected.is_null() ? 0u : static_cast<uint32_t>(selected.to_bits())) +
+                              ",\"selected\":[";
+    if (!selected.is_null()) {
+        snapshot.selection_json += std::to_string(static_cast<uint32_t>(selected.to_bits()));
+    }
+    snapshot.selection_json += "]}";
+
+    // Profiler + scene statistics
+    const auto& frame = profiler_.last_frame();
+    snapshot.profiler_json = "{\"frame\":" + std::to_string(frames_);
+    snapshot.profiler_json += ",\"dtMs\":";
+    append_snapshot_float(snapshot.profiler_json, frame.dt_ms > 0.0 ? frame.dt_ms : last_dt_ * 1000.0);
+    snapshot.profiler_json += ",\"entities\":" + std::to_string(world_.alive_count());
+    snapshot.profiler_json += ",\"archetypes\":" + std::to_string(world_.archetype_count());
+    snapshot.profiler_json += ",\"visibleInstances\":" + std::to_string(renderer_.last_stats().visible_instances);
+    snapshot.profiler_json += ",\"executedPasses\":" + std::to_string(renderer_.last_stats().executed_passes);
+    snapshot.profiler_json += ",\"scopes\":[";
+    for (size_t i = 0; i < frame.scopes.size(); ++i) {
+        if (i > 0) snapshot.profiler_json.push_back(',');
+        snapshot.profiler_json += "{\"name\":";
+        append_snapshot_string(snapshot.profiler_json, frame.scopes[i].name);
+        snapshot.profiler_json += ",\"ms\":";
+        append_snapshot_float(snapshot.profiler_json, frame.scopes[i].ms);
+        snapshot.profiler_json.push_back('}');
+    }
+    snapshot.profiler_json += "]}";
+    return snapshot;
+}
+
+bool StudioRuntime::publish_snapshot(std::span<uint8_t> ring_buffer) noexcept {
+    if (ring_buffer.size() < kSnapshotRingHeaderSize + 16) return false;
+    SnapshotRingWriter writer(ring_buffer);
+    if (!writer.valid()) {
+        if (!SnapshotRingWriter::initialize(ring_buffer)) return false;
+        writer = SnapshotRingWriter(ring_buffer);
+        if (!writer.valid()) return false;
+    }
+    StudioSnapshot snapshot = build_snapshot();
+    if (!writer.write_record(SnapshotRecordType::EntitySnapshot, snapshot.entities_json)) return false;
+    if (!writer.write_record(SnapshotRecordType::SelectionSnapshot, snapshot.selection_json)) return false;
+    if (!writer.write_record(SnapshotRecordType::ProfilerFrame, snapshot.profiler_json)) return false;
+    return true;
+}
+
 bool StudioRuntime::open_scene(std::span<const std::byte> data) noexcept {
     if (!editor_) return false;
     auto doc = SceneDocument::deserialize(data);
     if (!doc) return false;
-    return editor_->load_scene(*doc);
+    const bool ok = editor_->load_scene(*doc);
+    if (ok && commands_) commands_->clear_history();
+    return ok;
 }
 
 Result<std::vector<std::byte>> StudioRuntime::save_scene(std::string_view name) const noexcept {
@@ -225,14 +379,20 @@ Result<std::vector<std::byte>> StudioRuntime::save_scene(std::string_view name) 
 bool StudioRuntime::play_control(uint32_t op) noexcept {
     if (!editor_) return false;
     switch (op) {
-        case 0: // Eject -> rollback
+        case 0: { // Eject -> rollback
             paused_ = false;
             step_once_ = false;
-            return editor_->exit_play_rollback();
-        case 1: // Play
+            const bool ok = editor_->exit_play_rollback();
+            if (commands_) commands_->clear_history();
+            return ok;
+        }
+        case 1: { // Play
             paused_ = false;
             step_once_ = false;
-            return editor_->is_playing() ? true : editor_->enter_play();
+            const bool ok = editor_->is_playing() ? true : editor_->enter_play();
+            if (ok && commands_) commands_->clear_history();
+            return ok;
+        }
         case 2: // Pause
             if (!editor_->is_playing()) return false;
             paused_ = true;

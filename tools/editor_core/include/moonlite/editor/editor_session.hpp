@@ -86,6 +86,14 @@ public:
     // Uses the GPU object-id pick pass (object_id_pick.slang) and updates selection.
     EntityId pick_entity_gpu(render::ForwardPlusRenderer& renderer, rhi::RhiDevice& device,
                              uint32_t px, uint32_t py) noexcept;
+    // GPU rectangle picking; returns alive entities in row-major first-seen order.
+    std::vector<EntityId> pick_entities_rect(render::ForwardPlusRenderer& renderer,
+                                             rhi::RhiDevice& device, uint32_t x, uint32_t y,
+                                             uint32_t width, uint32_t height) noexcept;
+    // Box-select entry point: updates selection to the first hit (or clears it).
+    std::vector<EntityId> select_in_rect(render::ForwardPlusRenderer& renderer,
+                                         rhi::RhiDevice& device, uint32_t x, uint32_t y,
+                                         uint32_t width, uint32_t height) noexcept;
 
     // 3D transform gizmo
     void set_gizmo_mode(GizmoMode mode) noexcept { gizmo_mode_ = mode; }
@@ -114,6 +122,15 @@ public:
     // Scene persistence
     SceneDocument capture_scene(std::string_view name = "Scene") const noexcept;
     bool load_scene(const SceneDocument& doc) noexcept;
+    // Position of the selected entity inside capture_scene()'s entity ordering, or -1.
+    int32_t selected_scene_index() const noexcept;
+    // EntityIds aligned with capture_scene()'s entity ordering (for ID-preserving undo).
+    std::vector<EntityId> scene_entity_ids() const noexcept;
+    // Restores a history snapshot without touching the external EditorCommandBus stack;
+    // alive EntityIds are reused where possible so external references stay stable.
+    void restore_history_snapshot(const SceneDocument& doc,
+                                  const std::vector<EntityId>& entity_ids,
+                                  int32_t selected_index) noexcept;
 
     UndoHistory& undo() noexcept { return undo_; }
     bool undo_last() noexcept;
@@ -128,6 +145,7 @@ private:
     EcsWorld& world_;
     std::unordered_map<uint32_t, std::string> names_;
     EntityId selected_{EntityId::null()};
+    SceneDocKind scene_kind_{SceneDocKind::Scene};
     UndoHistory undo_;
     PlayModeSession play_;
     std::vector<std::string> pre_play_names_;

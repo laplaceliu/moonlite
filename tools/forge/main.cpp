@@ -1,5 +1,8 @@
 #include "asset_importer.hpp"
+#include "daemon.hpp"
+#if defined(MOONLITE_HAS_EDITOR_HARNESS) && MOONLITE_HAS_EDITOR_HARNESS
 #include "editor_app.hpp"
+#endif
 #include "hot_reload_ws.hpp"
 #include "scene_editor.hpp"
 #include "project_scaffold.hpp"
@@ -61,12 +64,13 @@ void print_usage() {
         "  forge pack <input_dir> <out.gpak> [entry_module]\n"
         "  forge publish <project_dir> <out_dir> [entry_module]\n"
         "  forge inspect <file.gpak>\n"
-        "  forge watch <project_dir> [port]   (.luau/.scene/.mat/.slang hot reload)\n"
+        "  forge watch <project_dir> [port]   (deprecated binary hot reload; use daemon)\n"
+        "  forge daemon [--workspace dir] [--transport stdio]   (JSON-RPC asset/shader/watch daemon)\n"
         "  forge scene-build <in.scene.txt> <out.scene>\n"
         "  forge sign-mod <in.luau> <out.mlmod> <signing_key>   (MLSG signed UGC bytecode)\n"
         "  forge debug <project_dir> <module> [--fn on_update] [--break line]...\n"
         "  forge new <project_dir> [--name Title] [--entry main]   (VS Code luau-lsp scaffold)\n"
-        "  forge editor <project_dir> [--sdl] [--scene path] [--frames N] [--no-gpu]\n"
+        "  forge editor <project_dir> [--scene path] [--frames N]   (headless smoke; visual harness via MOONLITE_BUILD_EDITOR_HARNESS=ON)\n"
         "  forge dap <project_dir> <module> [--fn on_update] [--dt 0.0166667]   (DAP over stdio)\n");
 }
 
@@ -259,8 +263,7 @@ int main(int argc, char** argv) {
         }
         std::printf("Created MoonLite project in %s\n", opts.dir.c_str());
         std::printf("  scripts/%s.luau        entry module\n", opts.entry.c_str());
-        std::printf("  scenes/main.scene.txt  scene source (forge scene-build)\n");
-        std::printf("  scenes/main.scene       compiled scene, ready to run\n");
+        std::printf("  scenes/main.scene       MSCN v2 scene document\n");
         std::printf("  moonlite.d.luau        engine type definitions for luau-lsp\n");
         std::printf("  sourcemap.json         require resolution for luau-lsp\n");
         std::printf("  .vscode/               settings + recommended extensions\n");
@@ -313,6 +316,28 @@ int main(int argc, char** argv) {
         return v ? 0 : 1;
     }
 
+    if (cmd == "daemon") {
+        std::string workspace;
+        std::string transport = "stdio";
+        for (int i = 2; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--workspace") == 0 && i + 1 < argc) {
+                workspace = argv[++i];
+            } else if (std::strcmp(argv[i], "--transport") == 0 && i + 1 < argc) {
+                transport = argv[++i];
+            } else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+                ++i; // accepted for future ws transport compatibility
+            } else {
+                print_usage();
+                return 1;
+            }
+        }
+        if (transport != "stdio") {
+            std::fprintf(stderr, "forge daemon: only --transport stdio is implemented in this build\n");
+            return 1;
+        }
+        return moonlite::forge::run_stdio_daemon(workspace);
+    }
+
     if (cmd == "watch" && argc >= 3) {
         const uint16_t port = (argc >= 4) ? static_cast<uint16_t>(std::strtoul(argv[3], nullptr, 10)) : 9455;
         moonlite::forge::HotReloadWsServer server;
@@ -357,6 +382,7 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "editor" && argc >= 3) {
+#if defined(MOONLITE_HAS_EDITOR_HARNESS) && MOONLITE_HAS_EDITOR_HARNESS
         moonlite::forge::EditorOptions opts;
         opts.project_dir = argv[2];
         for (int i = 3; i < argc; ++i) {
@@ -390,6 +416,51 @@ int main(int argc, char** argv) {
                     frames, app.editor().hierarchy().size(), app.scene_path().c_str(),
                     static_cast<int>(app.host().host_name().size()), app.host().host_name().data());
         return 0;
+#else
+        const std::string project_dir = argv[2];
+        std::string scene_path = "scenes/main.scene";
+        int max_frames = 1;
+        for (int i = 3; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--sdl") == 0 || std::strcmp(argv[i], "--no-gpu") == 0) {
+                continue; // headless mode ignores presentation/GPU flags
+            } else if (std::strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
+                scene_path = argv[++i];
+            } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+                max_frames = std::atoi(argv[++i]);
+            } else {
+                print_usage();
+                return 1;
+            }
+        }
+        moonlite::Vfs vfs;
+        vfs.mount_host_root(project_dir);
+        moonlite::EcsWorld world;
+        moonlite::editor::EditorSession session(world);
+        bool loaded = false;
+        if (auto bytes = vfs.read_file(scene_path)) {
+            if (auto asset = moonlite::SceneAsset::deserialize_binary(*bytes)) {
+                session.load_scene(moonlite::editor::SceneDocument::from_scene_asset(*asset));
+                loaded = true;
+            }
+        }
+        if (!loaded) {
+            (void)session.create_entity(
+                "Cube", moonlite::Transform{{0.0f, 1.0f, 0.0f}, moonlite::Quat::identity(), {1.0f, 1.0f, 1.0f}, 1});
+        }
+        const int limit = max_frames > 0 ? max_frames : 1;
+        for (int i = 0; i < limit; ++i) {
+            world.flush_commands();
+        }
+        auto snapshot = session.capture_scene("HeadlessSmoke");
+        auto snapshot_bytes = snapshot.serialize();
+        if (!snapshot_bytes) {
+            std::fprintf(stderr, "Headless editor snapshot failed\n");
+            return 1;
+        }
+        std::printf("Forge headless editor finished: frames=%d entities=%zu scene='%s' loaded=%d\n",
+                    limit, session.hierarchy().size(), scene_path.c_str(), loaded ? 1 : 0);
+        return 0;
+#endif
     }
 
     if (cmd == "debug" && argc >= 4) {

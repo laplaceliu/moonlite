@@ -15,6 +15,8 @@ constexpr uint32_t kMaskAudioEmitter = 1u << 5;
 constexpr uint32_t kMaskAnimator = 1u << 6;
 constexpr uint32_t kMaskScript = 1u << 7;
 constexpr uint32_t kMaskMaterialName = 1u << 8;
+constexpr uint32_t kMaskMeshRef = 1u << 9;
+constexpr uint32_t kMaskMaterialRef = 1u << 10;
 
 template <typename T>
 void append_pod(std::vector<std::byte>& out, const T& val) {
@@ -53,8 +55,10 @@ bool read_str(std::span<const std::byte> data, size_t& cursor, std::string& out)
 std::vector<std::byte> SceneAsset::serialize_binary() const noexcept {
     std::vector<std::byte> out;
     out.reserve(64 + entities.size() * 128);
+    // Canonical MSCN v2 container.
     append_pod(out, kMagic);
     append_pod(out, kVersion);
+    append_pod(out, static_cast<uint8_t>(kind));
     append_str(out, name);
     append_pod(out, static_cast<uint32_t>(entities.size()));
 
@@ -73,7 +77,9 @@ std::vector<std::byte> SceneAsset::serialize_binary() const noexcept {
                               (e.has_audio_emitter ? kMaskAudioEmitter : 0u) |
                               (e.has_animator ? kMaskAnimator : 0u) |
                               (e.has_script ? kMaskScript : 0u) |
-                              (!e.material_name.empty() ? kMaskMaterialName : 0u);
+                              (!e.material_name.empty() ? kMaskMaterialName : 0u) |
+                              (!e.mesh_ref.empty() ? kMaskMeshRef : 0u) |
+                              (!e.material_ref.empty() ? kMaskMaterialRef : 0u);
         append_pod(out, mask);
 
         if (e.has_mesh) append_pod(out, e.mesh);
@@ -89,6 +95,16 @@ std::vector<std::byte> SceneAsset::serialize_binary() const noexcept {
         }
         if (e.has_script) append_str(out, e.script.module);
         if (!e.material_name.empty()) append_str(out, e.material_name);
+        if (!e.mesh_ref.empty()) {
+            append_pod(out, e.mesh_ref.runtime_id);
+            append_str(out, e.mesh_ref.guid);
+            append_str(out, e.mesh_ref.path);
+        }
+        if (!e.material_ref.empty()) {
+            append_pod(out, e.material_ref.runtime_id);
+            append_str(out, e.material_ref.guid);
+            append_str(out, e.material_ref.path);
+        }
     }
     return out;
 }
@@ -100,11 +116,29 @@ Result<SceneAsset> SceneAsset::deserialize_binary(std::span<const std::byte> dat
     if (!read_pod(data, cursor, magic) || !read_pod(data, cursor, version)) {
         return make_error(ErrorCode::InvalidFormat, "scene binary header truncated");
     }
-    if (magic != kMagic || (version != 1u && version != kVersion)) {
-        return make_error(ErrorCode::InvalidFormat, "scene binary magic or version mismatch");
+    const bool legacy = (magic == kLegacyMagic);
+    if (!legacy && magic != kMagic) {
+        return make_error(ErrorCode::InvalidFormat, "scene binary magic mismatch");
+    }
+    if (legacy) {
+        if (version != 1u && version != kVersion) {
+            return make_error(ErrorCode::InvalidFormat, "legacy scene version mismatch");
+        }
+    } else if (version != kVersion) {
+        return make_error(ErrorCode::InvalidFormat, "MSCN version mismatch");
     }
 
     SceneAsset scene{};
+    if (!legacy) {
+        uint8_t kind_byte = 0;
+        if (!read_pod(data, cursor, kind_byte)) {
+            return make_error(ErrorCode::InvalidFormat, "MSCN document kind truncated");
+        }
+        if (kind_byte > static_cast<uint8_t>(SceneDocKind::Prefab)) {
+            return make_error(ErrorCode::InvalidFormat, "MSCN document kind invalid");
+        }
+        scene.kind = static_cast<SceneDocKind>(kind_byte);
+    }
     if (!read_str(data, cursor, scene.name)) {
         return make_error(ErrorCode::InvalidFormat, "scene name truncated");
     }
@@ -126,7 +160,7 @@ Result<SceneAsset> SceneAsset::deserialize_binary(std::span<const std::byte> dat
         e.transform.dirty = 1;
 
         uint32_t mask = 0;
-        if (version == 1u) {
+        if (legacy && version == 1u) {
             uint8_t mask8 = 0;
             if (!read_pod(data, cursor, mask8)) {
                 return make_error(ErrorCode::InvalidFormat, "scene entity mask truncated");
@@ -145,6 +179,8 @@ Result<SceneAsset> SceneAsset::deserialize_binary(std::span<const std::byte> dat
         e.has_animator = (mask & kMaskAnimator) != 0;
         e.has_script = (mask & kMaskScript) != 0;
         const bool has_material_name = (mask & kMaskMaterialName) != 0;
+        const bool has_mesh_ref = !legacy && (mask & kMaskMeshRef) != 0;
+        const bool has_material_ref = !legacy && (mask & kMaskMaterialRef) != 0;
 
         if (e.has_mesh && !read_pod(data, cursor, e.mesh)) {
             return make_error(ErrorCode::InvalidFormat, "scene entity mesh truncated");
@@ -176,9 +212,51 @@ Result<SceneAsset> SceneAsset::deserialize_binary(std::span<const std::byte> dat
         if (has_material_name && !read_str(data, cursor, e.material_name)) {
             return make_error(ErrorCode::InvalidFormat, "scene entity material name truncated");
         }
+        if (has_mesh_ref) {
+            if (!read_pod(data, cursor, e.mesh_ref.runtime_id) ||
+                !read_str(data, cursor, e.mesh_ref.guid) ||
+                !read_str(data, cursor, e.mesh_ref.path)) {
+                return make_error(ErrorCode::InvalidFormat, "scene entity mesh ref truncated");
+            }
+        }
+        if (has_material_ref) {
+            if (!read_pod(data, cursor, e.material_ref.runtime_id) ||
+                !read_str(data, cursor, e.material_ref.guid) ||
+                !read_str(data, cursor, e.material_ref.path)) {
+                return make_error(ErrorCode::InvalidFormat, "scene entity material ref truncated");
+            }
+        }
         scene.entities.push_back(std::move(e));
     }
     return scene;
+}
+
+Prefab Prefab::from_scene_asset(const SceneAsset& asset) noexcept {
+    Prefab prefab;
+    prefab.name = asset.name;
+    prefab.entities = asset.entities;
+    return prefab;
+}
+
+SceneAsset Prefab::to_scene_asset() const noexcept {
+    SceneAsset asset;
+    asset.kind = SceneDocKind::Prefab;
+    asset.name = name;
+    asset.entities = entities;
+    return asset;
+}
+
+std::vector<std::byte> Prefab::serialize_binary() const noexcept {
+    return to_scene_asset().serialize_binary();
+}
+
+Result<Prefab> Prefab::deserialize_binary(std::span<const std::byte> data) noexcept {
+    auto asset = SceneAsset::deserialize_binary(data);
+    if (!asset) return std::unexpected(asset.error());
+    if (asset->kind != SceneDocKind::Prefab) {
+        return make_error(ErrorCode::InvalidFormat, "document is not a prefab");
+    }
+    return from_scene_asset(*asset);
 }
 
 void SceneManager::release_entity_resources(EcsWorld& world, EntityId id, const SceneSpawnContext& ctx) noexcept {

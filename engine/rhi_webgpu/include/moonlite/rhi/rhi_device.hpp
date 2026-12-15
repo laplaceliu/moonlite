@@ -324,6 +324,11 @@ public:
     Result<std::vector<uint8_t>> readback_buffer(RhiBufferHandle h, uint64_t offset, uint64_t size) noexcept;
     Result<std::vector<uint8_t>> readback_texture_rgba8(RhiTextureHandle h) noexcept;
     Result<std::vector<uint8_t>> readback_texture_bytes(RhiTextureHandle h, uint32_t bytes_per_pixel) noexcept;
+    // Reads back a rectangular region (x, y, width, height) with rows tightly packed as
+    // width * bytes_per_pixel bytes. Used by GPU object-id rectangle selecting.
+    Result<std::vector<uint8_t>> readback_texture_region(RhiTextureHandle h, uint32_t x, uint32_t y,
+                                                         uint32_t width, uint32_t height,
+                                                         uint32_t bytes_per_pixel) noexcept;
 
     // Simulate / handle WebGPU device.lost: rebuilds all live buffers, textures, bind groups,
     // and pipelines from retained CPU descriptors and fires onGraphicsReset.

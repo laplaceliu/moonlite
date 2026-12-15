@@ -49,3 +49,16 @@ if(EMSCRIPTEN AND MOONLITE_ENABLE_LUAU_COMPILER)
 endif()
 
 add_test(NAME moonlite_editor_core_tests COMMAND moonlite_editor_core_tests)
+
+if(NOT EMSCRIPTEN AND TARGET moonlite_forge_lib)
+    add_executable(moonlite_forge_daemon_tests
+        test_forge_daemon.cpp
+    )
+
+    target_link_libraries(moonlite_forge_daemon_tests PRIVATE
+        moonlite_forge_lib
+    )
+
+    moonlite_configure_target(moonlite_forge_daemon_tests)
+    add_test(NAME moonlite_forge_daemon_tests COMMAND moonlite_forge_daemon_tests)
+endif()

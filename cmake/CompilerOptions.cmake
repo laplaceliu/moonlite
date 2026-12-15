@@ -10,6 +10,7 @@ option(MOONLITE_SINGLE_THREADED "Disable worker threads (debug/test mode)" OFF)
 
 option(MOONLITE_ENABLE_JOLT "Use JoltPhysics backend in moonlite_physics" ON)
 option(MOONLITE_ENABLE_WEBGPU "Use real webgpu.h backend (wgpu-native / emdawnwebgpu)" ON)
+option(MOONLITE_BUILD_EDITOR_HARNESS "Build the legacy native Forge visual editor shell (EditorApp)" OFF)
 if(EMSCRIPTEN)
     option(MOONLITE_ENABLE_SDL3 "Use SDL3 window host on native desktop" OFF)
 else()

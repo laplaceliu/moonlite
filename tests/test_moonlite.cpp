@@ -29,7 +29,9 @@
 
 #if MOONLITE_HAS_FORGE_LIB
 #include "asset_importer.hpp"
+#if defined(MOONLITE_HAS_EDITOR_HARNESS) && MOONLITE_HAS_EDITOR_HARNESS
 #include "editor_app.hpp"
+#endif
 #include "hot_reload_ws.hpp"
 #include "ktx2_encoder.hpp"
 #include "project_scaffold.hpp"
@@ -1817,7 +1819,7 @@ void test_m1_scene_data_model() {
             const auto* b = reinterpret_cast<const std::byte*>(&v);
             v1.insert(v1.end(), b, b + sizeof(v));
         };
-        put32(SceneAsset::kMagic);
+        put32(SceneAsset::kLegacyMagic);
         put32(1u);
         put_str("Legacy");
         put32(1u);
@@ -4072,10 +4074,11 @@ void test_m1_luau_lsp_scaffold() {
 
     // 1. Every file luau-lsp and the runtime need is present
     const char* expected[] = {
-        "scripts/main.luau",  "scenes/main.scene.txt", "scenes/main.scene", "moonlite.d.luau",
-        "sourcemap.json",    ".vscode/settings.json", ".vscode/extensions.json", "moonlite.json",
+        "scripts/main.luau", "scenes/main.scene", "moonlite.d.luau",
+        "sourcemap.json", ".vscode/settings.json", ".vscode/extensions.json", "moonlite.json",
     };
     for (const char* rel : expected) ML_CHECK(fs::exists(dir / rel));
+    ML_CHECK(!fs::exists(dir / "scenes" / "main.scene.txt"));
 
     // 2. luau-lsp wiring: sourcemap require resolution + engine type definitions
     const std::string settings = read_text(dir / ".vscode" / "settings.json");
@@ -4301,7 +4304,8 @@ void test_m4_forge_editor() {
     }
     ML_CHECK(restored);
 
-    // 7. Usable EditorApp shell: loads a scaffolded project, runs UI/profiler frames, saves scene.
+    // 7. Optional legacy EditorApp shell (MOONLITE_BUILD_EDITOR_HARNESS=ON).
+#if defined(MOONLITE_HAS_EDITOR_HARNESS) && MOONLITE_HAS_EDITOR_HARNESS
     {
         namespace fs = std::filesystem;
         const fs::path proj = fs::temp_directory_path() / "moonlite_m4_editor_app";
@@ -4352,9 +4356,14 @@ void test_m4_forge_editor() {
         }
         fs::remove_all(proj, ec);
     }
+#endif
 
     std::printf("  Forge editor      : hierarchy + GPU-era CPU pick + gizmo T/R/S undo + PIE rollback\n");
+#if defined(MOONLITE_HAS_EDITOR_HARNESS) && MOONLITE_HAS_EDITOR_HARNESS
     std::printf("  Forge editor app  : project scene load + UiContext panels + profiler + save verified\n");
+#else
+    std::printf("  Forge editor app  : disabled (set MOONLITE_BUILD_EDITOR_HARNESS=ON to build visual harness)\n");
+#endif
 }
 #endif
 } // namespace

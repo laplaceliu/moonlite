@@ -8,7 +8,7 @@ namespace moonlite::forge {
 
 // One-command project scaffold for `forge new <dir> [--name Title]`.
 // Writes a ready-to-edit project with everything luau-lsp needs in VS Code:
-//   scripts/main.luau, scenes/main.scene.txt + the compiled scenes/main.scene,
+//   scripts/main.luau, scenes/main.scene (canonical MSCN v2),
 //   moonlite.d.luau (engine type definitions),
 //   sourcemap.json (VFS-style require resolution), .vscode/settings.json + extensions.json,
 //   and moonlite.json (project manifest).
