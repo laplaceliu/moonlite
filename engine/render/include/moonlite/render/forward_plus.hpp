@@ -150,6 +150,12 @@ public:
                                                   const Mat4& view_proj,
                                                   const Vec3& cam_right,
                                                   const Vec3& cam_up)>;
+    // Optional fullscreen HDR background pass (procedural sky / nebula). Invoked before opaque geometry
+    // clears & fills the HDR target; returning true tells the PBR pass the target was already cleared.
+    using HdrBackgroundCallback = std::function<bool(rhi::RhiDevice&,
+                                                     rhi::RhiTextureHandle hdr_color,
+                                                     uint32_t width,
+                                                     uint32_t height)>;
 
     VoidResult initialize(rhi::RhiDevice& device, bool render_to_surface = false) noexcept;
 
@@ -185,6 +191,12 @@ public:
     // Registers a TaskGraph task that completes once all async-created pipelines are ready.
     TaskId register_pipeline_prewarm(TaskGraph& tg, rhi::RhiDevice& device) noexcept;
     void set_hdr_overlay_callback(HdrOverlayCallback cb) noexcept { hdr_overlay_cb_ = std::move(cb); }
+    void set_hdr_background_callback(HdrBackgroundCallback cb) noexcept { hdr_background_cb_ = std::move(cb); }
+    // When disabled, primary-mesh instances are drawn directly in CPU submission order instead of
+    // routing through the GPU frustum/Hi-Z cull compute pass. Useful for small scenes and as a
+    // fallback on drivers where indirect draw / compute culling misbehaves.
+    void set_gpu_culling_enabled(bool enabled) noexcept { gpu_culling_enabled_ = enabled; }
+    bool gpu_culling_enabled() const noexcept { return gpu_culling_enabled_; }
 
     // ---- Shader hot reload (M1-c) ----
     // Replaces the WGSL used by every pipeline that consumes the shader `stem` (e.g. "pbr_forward")
@@ -431,6 +443,8 @@ private:
     SceneFxState scene_fx_{};
     EditorGizmoState editor_gizmo_{};
     HdrOverlayCallback hdr_overlay_cb_{};
+    HdrBackgroundCallback hdr_background_cb_{};
+    bool gpu_culling_enabled_{true};
 
     uint32_t last_primary_mesh_id_{0};
     uint32_t last_inst_count_{0};

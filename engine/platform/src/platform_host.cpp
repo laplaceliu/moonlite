@@ -255,15 +255,23 @@ void WebPlatformHost::poll_host_messages() noexcept {
 #if defined(__EMSCRIPTEN__)
 EM_JS(void, ml_web_hook_input, (), {
     if (typeof window === 'undefined' || window.__mlInput) return;
-    const st = { mx: 0.5, my: 0.5, keys: {}, btns: 0, viz: -1,
+    const st = { mx: 0.5, my: 0.5, keys: {}, btns: 0, latch: 0, viz: -1,
                  tmoveX: 0, tmoveY: 0, lookX: 0, lookY: 0 };
     window.__mlInput = st;
     window.addEventListener('keydown', (e) => {
         st.keys[e.code] = true;
+        if (!e.repeat) {
+            if (e.code === 'Space') st.latch |= (1 << 2);
+            if (e.code === 'KeyF' || e.code === 'KeyQ') st.latch |= (1 << 3);
+            if (e.code === 'KeyE') st.latch |= (1 << 4);
+            if (e.code === 'Tab' || e.code === 'F1') st.latch |= (1 << 5);
+            if (e.code === 'KeyB') st.latch |= (1 << 6);
+        }
         if (e.code >= 'Digit1' && e.code <= 'Digit6') st.viz = parseInt(e.code.charAt(5), 10) - 1;
         if (e.code === 'Space' || e.code === 'Tab') e.preventDefault();
     });
     window.addEventListener('keyup', (e) => { st.keys[e.code] = false; });
+    window.addEventListener('blur', () => { st.keys = {}; st.btns = 0; st.latch = 0; });
     window.addEventListener('mousemove', (e) => {
         const c = document.querySelector('#canvas');
         if (c) {
@@ -273,8 +281,8 @@ EM_JS(void, ml_web_hook_input, (), {
         }
     });
     window.addEventListener('mousedown', (e) => {
-        if (e.button === 0) st.btns |= 1;
-        if (e.button === 2) st.btns |= 2;
+        if (e.button === 0) { st.btns |= 1; st.latch |= 1; }
+        if (e.button === 2) { st.btns |= 2; st.latch |= 2; }
     });
     window.addEventListener('mouseup', (e) => {
         if (e.button === 0) st.btns &= ~1;
@@ -374,7 +382,8 @@ EM_JS(int, ml_web_gamepad_buttons, (), {
 EM_JS(int, ml_web_buttons, (), {
     const s = window.__mlInput;
     const k = s.keys;
-    let b = s.btns;
+    let b = s.btns | (s.latch || 0);
+    s.latch = 0;
     if (k['Space']) b |= (1 << 2);
     if (k['KeyF'] || k['KeyQ']) b |= (1 << 3);
     if (k['KeyE']) b |= (1 << 4);

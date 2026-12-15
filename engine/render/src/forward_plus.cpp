@@ -772,10 +772,15 @@ void ForwardPlusRenderer::queue_ui_text(float x, float y, float scale, std::stri
             continue;
         }
         if (ui_font_ttf_active_) {
+            const size_t dynamic_before = ui_font_atlas_.dynamic_glyph_count();
             const GlyphMetrics* gm = ui_font_atlas_.ensure_glyph(cp);
             if (!gm) gm = ui_font_atlas_.ensure_glyph('?');
             if (!gm) continue;
-            ui_font_atlas_dirty_ = true;
+            // Only flag the atlas texture dirty when a new glyph was actually rasterized;
+            // otherwise every frame would re-upload the whole atlas.
+            if (ui_font_atlas_.dynamic_glyph_count() != dynamic_before) {
+                ui_font_atlas_dirty_ = true;
+            }
             if (gm->width > 0.0f && gm->height > 0.0f) {
                 queued_ui_quads_.push_back(UiQuadCmd{
                     pen_x + gm->x_offset * scale,
@@ -1280,7 +1285,16 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     rhi::DrawIndexedIndirectCommand zero_cmd{primary_idx_count, 0, primary_mesh.lods[0].first_index, 0, 0};
     (void)device.write_buffer(indirect_buf_, 0, std::as_bytes(std::span{&zero_cmd, 1}));
 
-    const bool use_hiz = hiz_valid_ && (hiz_width_ * hiz_height_ <= 640u * 360u);
+    // Bypassing GPU culling: fill the visibility indirection with the identity mapping so the
+    // same vertex shaders can run with plain non-indirect draws.
+    const bool use_gpu_cull = gpu_culling_enabled_;
+    if (!use_gpu_cull && inst_count > 0) {
+        std::vector<uint32_t> identity(inst_count);
+        for (uint32_t i = 0; i < inst_count; ++i) identity[i] = i;
+        (void)device.write_buffer(visible_indices_buf_, 0, std::as_bytes(std::span{identity.data(), identity.size()}));
+    }
+
+    const bool use_hiz = use_gpu_cull && hiz_valid_ && (hiz_width_ * hiz_height_ <= 640u * 360u);
     last_stats_.hiz_enabled = use_hiz;
 
     GpuCullUniforms cull_u{};
@@ -1492,7 +1506,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     const auto rg_bb = graph.import_backbuffer("SwapchainBackbuffer", out_w, out_h);
 
     graph.add_pass("GpuFrustumOcclusionCull", {}, {rg_cull}, [&] {
-        if (inst_count > 0) {
+        if (use_gpu_cull && inst_count > 0) {
             const uint32_t groups = std::max(1u, (inst_count + 63u) / 64u);
             (void)device.submit_compute_pass(cull_pipe_, std::array{cull_bg_}, groups, 1, 1);
         }
@@ -1504,7 +1518,10 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         rpd.bind_groups = {depth_g0_bg_, depth_g1_bg_};
         rpd.vertex_buffer = primary_mesh.vb;
         rpd.index_buffer = primary_mesh.ib;
-        if (inst_count > 0) rpd.indirect_buffer = indirect_buf_;
+        if (inst_count > 0) {
+            if (use_gpu_cull) rpd.indirect_buffer = indirect_buf_;
+            else { rpd.index_count = primary_idx_count; rpd.instance_count = inst_count; }
+        }
         rpd.depth_target = depth_tex_;
         rpd.depth_only = true;
         rpd.clear_depth = true;
@@ -1531,7 +1548,10 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
             spd.bind_groups = {shadow_g0_bgs_[c], depth_g1_bg_};
             spd.vertex_buffer = primary_mesh.vb;
             spd.index_buffer = primary_mesh.ib;
-            if (inst_count > 0) spd.indirect_buffer = indirect_buf_;
+            if (inst_count > 0) {
+                if (use_gpu_cull) spd.indirect_buffer = indirect_buf_;
+                else { spd.index_count = primary_idx_count; spd.instance_count = inst_count; }
+            }
             spd.depth_target = shadow_atlas_;
             spd.depth_only = true;
             spd.clear_depth = (c == 0u);
@@ -1551,7 +1571,10 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
                 spd.bind_groups = {spot_g0_bgs_[s], depth_g1_bg_};
                 spd.vertex_buffer = primary_mesh.vb;
                 spd.index_buffer = primary_mesh.ib;
-                if (inst_count > 0) spd.indirect_buffer = indirect_buf_;
+                if (inst_count > 0) {
+                    if (use_gpu_cull) spd.indirect_buffer = indirect_buf_;
+                    else { spd.index_count = primary_idx_count; spd.instance_count = inst_count; }
+                }
                 spd.depth_target = spot_shadow_atlas_;
                 spd.depth_only = true;
                 spd.clear_depth = (s == 0u);
@@ -1565,17 +1588,23 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     }
 
     graph.add_pass("PbrIblForwardPlus", {rg_depth, rg_cull, rg_cluster, rg_shadow, rg_spot_shadow}, {rg_hdr}, [&] {
+        // Optional procedural sky / background fills (and clears) the HDR target before any geometry.
+        bool bg_prefilled = false;
+        if (hdr_background_cb_) {
+            bg_prefilled = hdr_background_cb_(device, hdr_color_, scene_w, scene_h);
+        }
         rhi::RenderPassSubmitDesc rpd;
         rpd.pipeline = pbr_forward_pipe_;
         rpd.bind_groups = {fwd_g0_bg_, active_mat_bg, fwd_g2_bg_};
         rpd.vertex_buffer = primary_mesh.vb;
         rpd.index_buffer = primary_mesh.ib;
         if (inst_count > 0) {
-            rpd.indirect_buffer = indirect_buf_;
+            if (use_gpu_cull) rpd.indirect_buffer = indirect_buf_;
+            else { rpd.index_count = primary_idx_count; rpd.instance_count = inst_count; }
         }
         rpd.color_target = hdr_color_;
         rpd.depth_target = depth_tex_;
-        rpd.clear_color = true;
+        rpd.clear_color = !bg_prefilled;
         std::memcpy(rpd.clear_rgba, scene_fx_.clear_rgba, sizeof(rpd.clear_rgba));
         rpd.clear_depth = false; // DepthPrePass already cleared & populated depth_tex_
         (void)device.submit_render_pass(rpd);

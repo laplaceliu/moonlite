@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+cd "$ROOT"
+source "${EMSDK:-$HOME/.local/emsdk}/emsdk_env.sh" >/dev/null 2>&1
+DEPS="$ROOT/build-studio-wasm/_deps"
+emcmake cmake -S . -B build-lunar-loom-wasm -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DMOONLITE_BUILD_TOOLS=OFF \
+  -DMOONLITE_BUILD_TESTS=OFF \
+  -DMOONLITE_BUILD_SAMPLES=ON \
+  -DMOONLITE_ENABLE_WEBGPU=ON \
+  -DMOONLITE_ENABLE_JOLT=OFF \
+  -DMOONLITE_ENABLE_LUAU_COMPILER=OFF \
+  -DMOONLITE_SINGLE_THREADED=ON \
+  -DMOONLITE_ENABLE_LTO="${MOONLITE_LUNAR_LTO:-OFF}" \
+  -DMOONLITE_LUNAR_LOOM_DEBUG="${MOONLITE_LUNAR_LOOM_DEBUG:-OFF}" \
+  -DFETCHCONTENT_SOURCE_DIR_LUAU="$DEPS/luau-src" \
+  -DFETCHCONTENT_SOURCE_DIR_JOLTPHYSICS="$DEPS/joltphysics-src" \
+  -DFETCHCONTENT_SOURCE_DIR_ZSTD="$DEPS/zstd-src" \
+  -DFETCHCONTENT_SOURCE_DIR_OPUS="$DEPS/opus-src" \
+  -DFETCHCONTENT_SOURCE_DIR_STB="$DEPS/stb-src" \
+  -DFETCHCONTENT_SOURCE_DIR_MESHOPTIMIZER="$DEPS/meshoptimizer-src" \
+  -DFETCHCONTENT_SOURCE_DIR_CGLTF="$DEPS/cgltf-src"

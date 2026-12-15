@@ -847,7 +847,11 @@ void RhiDevice::create_backend_pipeline(uint32_t idx, bool wait_ready) noexcept 
         WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
         dss.format = to_wgpu_format(desc.depth_format);
         dss.depthWriteEnabled = desc.depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
-        dss.depthCompare = desc.depth_write ? WGPUCompareFunction_LessEqual : WGPUCompareFunction_Less;
+        // Depth test must be LessEqual even for read-only (depth_write=false) passes such as the
+        // Forward+ PBR pass that runs after a depth prepass: the fragment depth is bit-identical
+        // to the prepass value on several WebGPU implementations, and a strict Less test would
+        // reject every fragment.
+        dss.depthCompare = WGPUCompareFunction_LessEqual;
 
         WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
         rpd.label = wgpu_str(desc.label);
@@ -1159,7 +1163,18 @@ VoidResult RhiDevice::write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_l
         w.bytes_per_row = width * 4;
         w.rows_per_image = height;
         w.rgba.assign(rgba.begin(), rgba.end());
-        textures_[h.id].pending_writes.push_back(std::move(w));
+        // Before the GPU device exists, keep only the newest write per mip level so repeated
+        // uploads (e.g. a dynamic font atlas) never accumulate unbounded host memory.
+        auto& pending = textures_[h.id].pending_writes;
+        bool replaced = false;
+        for (auto& existing : pending) {
+            if (existing.mip_level == mip_level) {
+                existing = std::move(w);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) pending.push_back(std::move(w));
     }
 #endif
     return {};

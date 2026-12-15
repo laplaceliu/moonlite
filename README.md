@@ -19,6 +19,7 @@
 - `samples/vertical_slice` — E1 3D vertical slice demo supporting `--sdl`, `--frames N`, and `--hot-reload <port>`.
 - `samples/core_breach` — **《核心过载 / Core Breach》** 4-zone Top-Down Twin-Stick WebGPU Showcase (GPU Compute Particles up to 65k, GPU Boids/Flow-Field Swarm up to 2,048, GPU Bullet-Hell + coarse collision, Clustered Dynamic Point Lights, SSR wet-floor reflections, Chromatic Aberration & Shockwave distortion, 6-mode Render Pass Visualizer `1`-`6`, Berserk stress toggle `B`, collapsible Engine Inspector HUD `Tab`/`F1`, plus HTML5 WebGPU `index.html`).
 - `samples/windborne_isle` — **《逐风之屿 / Windborne Isle》** 4-zone 3D Open-World Gliding & Exploration WebGPU Showcase (CDLOD continuous terrain, 65k GPU-culled grass tufts with player/wake bending, Gerstner/caustics/foam/wake lagoon water, Rayleigh/Mie sky + 3D volumetric clouds raymarching + God Rays, GPU Verlet cape cloth simulation, interactive World Environment Inspector with Time-of-Day `T`, Wind Strength `G`, and Freeze Culling Camera `F`, plus HTML5 WebGPU `index.html`).
+- `samples/lunar_loom` — **《月织：镜渊回响 / LUNAR LOOM: Echoes of the Mirror Abyss》** browser WebGPU action-puzzle portfolio game: weave light loops on a 185-tile mirror lattice, close loops to purify the field, chain combos, dodge/sunder shadow stalkers with Dash & Pulse, and face the Eclipse Sovereign across 3 chapters (Crescent / Gibbous / Eclipse). Pure instanced-cube art direction, custom fullscreen WGSL eclipse sky pass as HDR background, PBR + CSM + IBL + SSR + Bloom + GTAO + FXAA, GPU compute particles, embedded CJK/ASCII font subset, and fully procedural Web Audio adaptive soundtrack + 18 SFX (zero external assets, ~1 MB Release WASM, 60 FPS). Ready-to-run bundle in `dist/lunar_loom/`; see `samples/lunar_loom/README.md`.
 
 ## Building & Testing
 
@@ -31,6 +32,8 @@ ctest --test-dir build --output-on-failure
 ./build/samples/moonlite_core_breach --autoplay --frames 360
 ./build/samples/moonlite_windborne_isle --autoplay --frames 360
 xvfb-run -a ./build/samples/moonlite_windborne_isle --sdl --autoplay --frames 10
+# Or open the prebuilt browser bundle:
+(cd dist/lunar_loom && python3 -m http.server 8787)   # http://127.0.0.1:8787/ (WebGPU browser)
 ```
 
 ### SDK / toolchain paths
@@ -53,17 +56,18 @@ For example: `cmake -S . -B build -DMOONLITE_WGPU_SDK_DIR=/path/to/wgpu-native`.
 ```bash
 # Activate your emsdk checkout: point EMSDK at it, or adjust the path below.
 source "${EMSDK:-$HOME/.local/emsdk}/emsdk_env.sh"
-# Single-threaded LTO + wasm-opt + Core Breach + Windborne Isle + Luau standalone size probe
+# Single-threaded LTO + wasm-opt + Core Breach + Windborne Isle + Lunar Loom + Luau standalone size probe
 emcmake cmake -S . -B build-wasm -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DMOONLITE_ENABLE_LUAU_COMPILER=OFF \
   -DMOONLITE_SINGLE_THREADED=ON \
   -DMOONLITE_ENABLE_LTO=ON \
   -DMOONLITE_BUILD_TOOLS=OFF
-cmake --build build-wasm --target moonlite_vertical_slice moonlite_core_breach moonlite_windborne_isle moonlite_luau_size_probe -j
+cmake --build build-wasm --target moonlite_vertical_slice moonlite_core_breach moonlite_windborne_isle moonlite_lunar_loom moonlite_luau_size_probe -j
 node build-wasm/samples/moonlite_vertical_slice.js
 node build-wasm/samples/moonlite_core_breach.js
 node build-wasm/samples/moonlite_windborne_isle.js
+node build-wasm/samples/moonlite_lunar_loom.js
 node build-wasm/tests/moonlite_luau_size_probe.js
 
 # Multi-threaded WASM (-pthread -sPTHREAD_POOL_SIZE=4)

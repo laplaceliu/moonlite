@@ -53,3 +53,37 @@ target_link_libraries(moonlite_windborne_isle PRIVATE
 
 moonlite_configure_target(moonlite_windborne_isle)
 moonlite_optimize_wasm(moonlite_windborne_isle)
+
+add_executable(moonlite_lunar_loom
+    lunar_loom/lunar_loom_setup.cpp
+    lunar_loom/lunar_loom_play.cpp
+    lunar_loom/lunar_loom_visuals.cpp
+    lunar_loom/lunar_loom_hud.cpp
+    lunar_loom/lunar_sky.cpp
+    lunar_loom/main.cpp
+)
+
+target_include_directories(moonlite_lunar_loom PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/lunar_loom
+)
+
+target_link_libraries(moonlite_lunar_loom PRIVATE
+    moonlite_runtime
+)
+
+moonlite_configure_target(moonlite_lunar_loom)
+if(EMSCRIPTEN AND MOONLITE_LUNAR_LOOM_DEBUG)
+    target_link_options(moonlite_lunar_loom PRIVATE -sASSERTIONS=2 -sSTACK_OVERFLOW_CHECK=2 -g)
+else()
+    moonlite_optimize_wasm(moonlite_lunar_loom)
+endif()
+
+add_custom_command(TARGET moonlite_lunar_loom POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_CURRENT_SOURCE_DIR}/lunar_loom/index.html
+        $<TARGET_FILE_DIR:moonlite_lunar_loom>/index.html
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_CURRENT_SOURCE_DIR}/lunar_loom/lunar_audio.js
+        $<TARGET_FILE_DIR:moonlite_lunar_loom>/lunar_audio.js
+    COMMENT "Staging Lunar Loom web shell"
+)
