@@ -23,8 +23,12 @@
 
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace moonlite {
 
@@ -51,6 +55,8 @@ struct EngineConfig {
     bool single_threaded{false};
     bool enable_webgpu{true};
     bool render_to_surface{false};
+    // Generic key/value flags exposed to scripts through moonlite.dev_flag(name)
+    std::vector<std::pair<std::string, std::string>> dev_flags{};
 };
 
 // MoonLite Engine Runtime Facade.
@@ -95,11 +101,34 @@ public:
 
     void submit_point_light(const render::PointLight& light) noexcept { frame_lights_.push_back(light); }
     void clear_point_lights() noexcept { frame_lights_.clear(); }
+
+    SceneSpawnContext scene_context() noexcept;
+    anim::AnimatorRegistry& animators() noexcept { return animators_; }
+    MaterialRegistry& materials() noexcept { return *materials_; }
+    double elapsed_time() const noexcept { return elapsed_time_; }
+
+    // Replaces the default HDR overlay (which steps the GPU particle system). C++ hosts that drive
+    // the swarm / bullet systems themselves install their own overlay through this setter.
+    void set_hdr_overlay_callback(render::ForwardPlusRenderer::HdrOverlayCallback cb) noexcept {
+        user_hdr_overlay_cb_ = std::move(cb);
+    }
+
+    // Instantiates a scene with full subsystem context and dispatches ScriptComponent on_spawn hooks
+    std::vector<EntityId> instantiate_scene(const SceneAsset& scene, bool switch_scene) noexcept;
+    bool load_scene_from_vfs(std::string_view vfs_path, bool switch_scene) noexcept;
     void set_time_scale(float scale) noexcept { time_scale_ = scale > 0.0f ? scale : 0.0f; }
     float time_scale() const noexcept { return time_scale_; }
 
 private:
     struct ScriptBridge;
+    struct ScriptEntityRef {
+        EntityId id{EntityId::null()};
+        char module[48]{};
+    };
+
+    void dispatch_script_spawns(std::span<const EntityId> spawned) noexcept;
+    void update_script_components(double dt) noexcept;
+    void update_animators(float dt) noexcept;
 
     platform::PlatformHost& host_;
     EngineConfig config_;
@@ -122,6 +151,21 @@ private:
     render::ForwardPlusRenderer renderer_;
     physics::PhysicsWorld physics_;
     audio::AudioEngine audio_;
+
+    anim::AnimatorRegistry animators_;
+    std::unique_ptr<MaterialRegistry> materials_;
+    render::SceneFxState script_fx_{};
+    bool script_fx_active_{false};
+    render::ParticleShockwave script_shockwave_{};
+    std::unordered_map<std::string, uint32_t> sound_clip_ids_;
+    std::unordered_map<std::string, std::string> dev_flags_;
+    std::vector<render::PointLight> render_lights_;
+    std::vector<Mat4> skin_scratch_;
+    std::vector<ScriptEntityRef> script_entity_scratch_;
+    render::ForwardPlusRenderer::HdrOverlayCallback user_hdr_overlay_cb_{};
+    double last_tick_dt_{1.0 / 60.0};
+    double elapsed_time_{0.0};
+
     std::unique_ptr<ScriptBridge> script_bridge_;
     std::unique_ptr<script::LuauVm> luau_;
 

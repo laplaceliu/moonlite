@@ -132,6 +132,8 @@ public:
     float bus_volume(AudioBus bus) const noexcept;
 
     uint32_t create_emitter(const SoundEmitterDesc& desc) noexcept;
+    // Emitter that expires automatically after `duration_sec` of mixing (one-shot synth tones)
+    uint32_t create_timed_emitter(const SoundEmitterDesc& desc, float duration_sec) noexcept;
     uint32_t create_streaming_emitter(SoundEmitterDesc desc,
                                       std::vector<std::byte> encoded_adpcm,
                                       bool loop = true) noexcept;
@@ -163,6 +165,7 @@ private:
         AudioStreamDecoder stream;
         bool alive{false};
         uint32_t script_refs{0};
+        float remaining_sec{0.0f}; // <= 0 => unlimited
     };
 
     float effective_bus_gain(AudioBus bus) const noexcept;

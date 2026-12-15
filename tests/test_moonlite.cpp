@@ -1584,6 +1584,355 @@ void test_m1_scene_data_model() {
     }
 }
 
+
+// ---- M1-a: Luau-First engine bindings + coroutine scheduler contract ----
+struct M1RecordingBridge final : moonlite::script::IScriptEngineBridge {
+    int emit_particles{0};
+    uint32_t last_particle_count{0};
+    float last_particle_x{0.0f};
+    float last_particle_speed_max{0.0f};
+    int shockwaves{0};
+    uint32_t particle_count_value{1234};
+    int submit_lights{0};
+    float last_light_radius{0.0f};
+    float last_light_intensity{0.0f};
+    int dir_lights{0};
+    int post_fx{0};
+    float last_exposure{0.0f};
+    int clear_colors{0};
+    int debug_views{0};
+    int time_scale_calls{0};
+    float last_time_scale{0.0f};
+    double time_value{12.5};
+    int play_sounds{0};
+    std::string last_sound_path;
+    uint32_t play_sound_id{7};
+    int play_tones{0};
+    float last_tone_freq{0.0f};
+    int bus_volumes{0};
+    float last_bus_volume{0.0f};
+    int load_scene_calls{0};
+    std::string last_scene_path;
+    bool last_switch_flag{false};
+    int unload_scene_calls{0};
+    std::string last_unload_name;
+    int prefab_calls{0};
+    uint32_t prefab_count{3};
+    moonlite::script::InputStatePacket input_state{};
+    bool input_available{true};
+    int input_reads{0};
+    float action_axis{0.5f};
+    bool action_down{true};
+    bool action_pressed{false};
+    std::string last_action;
+    uint32_t viewport_w{1920};
+    uint32_t viewport_h{1080};
+    std::string dev_flag_value{"1"};
+    std::string last_dev_flag;
+    uint32_t material_id{42};
+    std::string last_material;
+    uint32_t animator_id{5};
+    int animator_add_calls{0};
+    int animator_play_calls{0};
+    std::string last_anim_state;
+
+    void bridge_emit_particles(float x, float, float, uint32_t count, float, float, float,
+                               float, float speed_max, float, float) noexcept override {
+        ++emit_particles;
+        last_particle_count = count;
+        last_particle_x = x;
+        last_particle_speed_max = speed_max;
+    }
+    void bridge_particle_shockwave(float, float, float, float, float) noexcept override { ++shockwaves; }
+    uint32_t bridge_particle_count() noexcept override { return particle_count_value; }
+    void bridge_submit_light(float, float, float, float radius, float, float, float,
+                             float intensity) noexcept override {
+        ++submit_lights;
+        last_light_radius = radius;
+        last_light_intensity = intensity;
+    }
+    void bridge_set_dir_light(float, float, float, float, float, float, float) noexcept override { ++dir_lights; }
+    void bridge_set_post_fx(float exposure, float, float, float) noexcept override {
+        ++post_fx;
+        last_exposure = exposure;
+    }
+    void bridge_set_clear_color(float, float, float, float) noexcept override { ++clear_colors; }
+    void bridge_set_debug_view(uint32_t) noexcept override { ++debug_views; }
+    void bridge_set_time_scale(float scale) noexcept override {
+        ++time_scale_calls;
+        last_time_scale = scale;
+    }
+    double bridge_time() noexcept override { return time_value; }
+    uint32_t bridge_play_sound(std::string_view vfs_path, float, float, float, float) noexcept override {
+        ++play_sounds;
+        last_sound_path.assign(vfs_path);
+        return play_sound_id;
+    }
+    uint32_t bridge_play_tone(float, float, float, float freq_hz, float, float) noexcept override {
+        ++play_tones;
+        last_tone_freq = freq_hz;
+        return 9;
+    }
+    void bridge_set_bus_volume(uint32_t, float volume) noexcept override {
+        ++bus_volumes;
+        last_bus_volume = volume;
+    }
+    bool bridge_load_scene(std::string_view vfs_path, bool switch_scene) noexcept override {
+        ++load_scene_calls;
+        last_scene_path.assign(vfs_path);
+        last_switch_flag = switch_scene;
+        return true;
+    }
+    bool bridge_unload_scene(std::string_view scene_name) noexcept override {
+        ++unload_scene_calls;
+        last_unload_name.assign(scene_name);
+        return true;
+    }
+    uint32_t bridge_instantiate_prefab(std::string_view, float, float, float) noexcept override {
+        ++prefab_calls;
+        return prefab_count;
+    }
+    bool bridge_read_input_state(moonlite::script::InputStatePacket& out) noexcept override {
+        ++input_reads;
+        out = input_state;
+        return input_available;
+    }
+    bool bridge_action_state(std::string_view action, float& axis, bool& down, bool& pressed) noexcept override {
+        last_action.assign(action);
+        axis = action_axis;
+        down = action_down;
+        pressed = action_pressed;
+        return true;
+    }
+    void bridge_viewport(uint32_t& width, uint32_t& height) noexcept override {
+        width = viewport_w;
+        height = viewport_h;
+    }
+    bool bridge_dev_flag(std::string_view name, std::string& out) noexcept override {
+        last_dev_flag.assign(name);
+        if (name == "god") {
+            out = dev_flag_value;
+            return true;
+        }
+        return false;
+    }
+    uint32_t bridge_material(std::string_view name) noexcept override {
+        last_material.assign(name);
+        return material_id;
+    }
+    uint32_t bridge_animator_create() noexcept override { return animator_id; }
+    bool bridge_animator_add_state(uint32_t, std::string_view state, std::string_view, float, bool) noexcept override {
+        ++animator_add_calls;
+        last_anim_state.assign(state);
+        return true;
+    }
+    bool bridge_animator_play(uint32_t, std::string_view state, float) noexcept override {
+        ++animator_play_calls;
+        last_anim_state.assign(state);
+        return true;
+    }
+};
+
+void test_m1_script_bindings() {
+    using namespace moonlite;
+    std::printf("[Test] M1 Luau-First bindings (particles/lights/audio/scene/input) + coroutine scheduler...\n");
+
+    // 0. Embedded prelude must ship both source and precompiled bytecode
+    const script::EmbeddedLuauModule prelude = script::scheduler_prelude();
+    ML_CHECK(!prelude.source.empty());
+    ML_CHECK(!prelude.bytecode.empty());
+
+    EcsWorld world;
+    Vfs vfs;
+    script::LuauVm vm(world, vfs);
+    ML_CHECK(vm.initialize().has_value());
+
+    M1RecordingBridge bridge;
+    bridge.input_state.move_x = 0.5f;
+    bridge.input_state.move_y = -0.25f;
+    bridge.input_state.buttons = 3u;
+    bridge.input_state.pressed = 1u;
+    bridge.input_state.viz_mode_key = 4;
+    vm.set_engine_bridge(&bridge);
+
+    // 1. Native moonlite.spawn() must stay the ECS binding (the prelude must never shadow it)
+    ML_CHECK(vm.exec_source(R"LUAM1(
+persistent.e = moonlite.spawn()
+assert(type(moonlite.task) == "function", "scheduler must expose moonlite.task")
+assert(type(moonlite.wait) == "function")
+assert(type(moonlite.cancel_task) == "function")
+assert(type(moonlite.task_count) == "function")
+)LUAM1", "m1_native_spawn").has_value());
+    world.flush_commands();
+    // spawn() goes through the deferred command queue: the entity is only alive after the flush
+    ML_CHECK(vm.exec_source(R"LUAM1(
+assert(moonlite.is_alive(persistent.e), "moonlite.spawn must still create an ECS entity")
+assert(moonlite.entity_bits(persistent.e) > 0)
+)LUAM1", "m1_native_spawn_check").has_value());
+
+    // 2. Coroutine scheduler driven from C++ by LuauVm::step_scheduler
+    ML_CHECK(vm.exec_source(R"LUAM1(
+persistent.order = {}
+moonlite.task(function()
+    table.insert(persistent.order, "start")
+    moonlite.wait(0.1)
+    table.insert(persistent.order, "mid")
+    moonlite.wait(0.1)
+    table.insert(persistent.order, "end")
+end)
+moonlite.task(function()
+    table.insert(persistent.order, "fast")
+end)
+assert(#persistent.order == 2, "tasks must run eagerly up to their first wait")
+assert(moonlite.task_count() == 1, "task_count counts live tasks only")
+)LUAM1", "m1_sched_setup").has_value());
+
+    ML_CHECK(vm.step_scheduler(0.05).has_value());
+    ML_CHECK(vm.exec_source(R"LUAM1(
+assert(#persistent.order == 2, "no task may wake before its wait elapses")
+assert(moonlite.task_count() == 1)
+)LUAM1", "m1_sched_step1").has_value());
+
+    ML_CHECK(vm.step_scheduler(0.06).has_value()); // clock = 0.11
+    ML_CHECK(vm.exec_source(R"LUAM1(
+assert(#persistent.order == 3 and persistent.order[3] == "mid")
+assert(moonlite.task_count() == 1)
+)LUAM1", "m1_sched_step2").has_value());
+
+    ML_CHECK(vm.step_scheduler(0.15).has_value()); // clock = 0.26
+    ML_CHECK(vm.exec_source(R"LUAM1(
+assert(#persistent.order == 4 and persistent.order[4] == "end")
+assert(moonlite.task_count() == 0, "finished tasks must be reaped")
+)LUAM1", "m1_sched_step3").has_value());
+
+    // 3. Cancellation and failure isolation
+    ML_CHECK(vm.exec_source(R"LUAM1(
+persistent.cancelled_ran = false
+persistent.survivor_ran = false
+local t = moonlite.task(function()
+    moonlite.wait(0.01)
+    persistent.cancelled_ran = true
+end)
+moonlite.cancel_task(t)
+moonlite.task(function()
+    error("boom")
+end)
+moonlite.task(function()
+    moonlite.wait(0.02)
+    persistent.survivor_ran = true
+end)
+assert(moonlite.task_count() == 1, "cancelled and failed tasks are dead, the survivor is live")
+)LUAM1", "m1_sched_cancel").has_value());
+
+    ML_CHECK(vm.step_scheduler(0.5).has_value());
+    ML_CHECK(vm.exec_source(R"LUAM1(
+assert(persistent.cancelled_ran == false, "a cancelled task must never resume")
+assert(persistent.survivor_ran == true, "a failing task must not break the scheduler")
+assert(moonlite.task_count() == 0)
+)LUAM1", "m1_sched_cancel_check").has_value());
+
+    // 4. Engine bindings forwarded to IScriptEngineBridge
+    ML_CHECK(vm.exec_source(R"LUAM1(
+moonlite.emit_particles(1, 2, 3, 64, 1, 0.5, 0.25, 1.0, 6.0, 0.2, 1.5)
+moonlite.particle_shockwave(0, 0, 0, 12, 3)
+assert(moonlite.particle_count() == 1234)
+moonlite.submit_light(4, 5, 6, 10, 1, 1, 1, 2)
+moonlite.set_dir_light(0, -1, 0, 1, 1, 1, 3)
+moonlite.set_post_fx(1.2, 0.4, 0.3, 0.9)
+moonlite.set_clear_color(0.1, 0.2, 0.3, 1)
+moonlite.set_debug_view(2)
+moonlite.set_time_scale(0.5)
+assert(moonlite.time() == 12.5)
+assert(moonlite.play_sound("audio/hit.wav", 1, 2, 3, 0.8) == 7)
+moonlite.play_tone(0, 1, 0, 440, 0.25, 0.5)
+moonlite.set_bus_volume(1, 0.7)
+assert(moonlite.load_scene("scenes/arena.scene") == true)
+assert(moonlite.switch_scene("scenes/boss.scene") == true)
+assert(moonlite.unload_scene("arena") == true)
+assert(moonlite.instantiate_prefab("prefabs/enemy.prefab", 1, 0, 1) == 3)
+local st, avail = moonlite.input()
+assert(avail == true)
+assert(st.move_x == 0.5 and st.move_y == -0.25)
+assert(st.buttons == 3 and st.pressed == 1 and st.viz == 4)
+local axis, down, pressed = moonlite.action("Fire")
+assert(axis == 0.5 and down == true and pressed == false)
+local w, h = moonlite.viewport()
+assert(w == 1920 and h == 1080)
+assert(moonlite.dev_flag("god") == "1")
+assert(moonlite.dev_flag("missing") == nil)
+assert(moonlite.material("steel") == 42)
+local aid = moonlite.animator_create()
+assert(aid == 5)
+assert(moonlite.animator_add_state(aid, "run", "anims/run.anim", 1.0, true) == true)
+assert(moonlite.animator_play(aid, "run", 0.2) == true)
+)LUAM1", "m1_bindings").has_value());
+
+    ML_CHECK(bridge.emit_particles == 1);
+    ML_CHECK(bridge.last_particle_count == 64u);
+    ML_CHECK(std::fabs(bridge.last_particle_x - 1.0f) < 1e-5f);
+    ML_CHECK(std::fabs(bridge.last_particle_speed_max - 6.0f) < 1e-5f);
+    ML_CHECK(bridge.shockwaves == 1);
+    ML_CHECK(bridge.submit_lights == 1);
+    ML_CHECK(std::fabs(bridge.last_light_radius - 10.0f) < 1e-5f);
+    ML_CHECK(std::fabs(bridge.last_light_intensity - 2.0f) < 1e-5f);
+    ML_CHECK(bridge.dir_lights == 1);
+    ML_CHECK(bridge.post_fx == 1 && std::fabs(bridge.last_exposure - 1.2f) < 1e-5f);
+    ML_CHECK(bridge.clear_colors == 1);
+    ML_CHECK(bridge.debug_views == 1);
+    ML_CHECK(bridge.time_scale_calls == 1 && std::fabs(bridge.last_time_scale - 0.5f) < 1e-5f);
+    ML_CHECK(bridge.play_sounds == 1 && bridge.last_sound_path == "audio/hit.wav");
+    ML_CHECK(bridge.play_tones == 1 && std::fabs(bridge.last_tone_freq - 440.0f) < 1e-3f);
+    ML_CHECK(bridge.bus_volumes == 1 && std::fabs(bridge.last_bus_volume - 0.7f) < 1e-5f);
+    ML_CHECK(bridge.load_scene_calls == 2);
+    ML_CHECK(bridge.last_scene_path == "scenes/boss.scene" && bridge.last_switch_flag);
+    ML_CHECK(bridge.unload_scene_calls == 1 && bridge.last_unload_name == "arena");
+    ML_CHECK(bridge.prefab_calls == 1);
+    ML_CHECK(bridge.input_reads == 1);
+    ML_CHECK(bridge.last_action == "Fire");
+    ML_CHECK(bridge.last_dev_flag == "missing");
+    ML_CHECK(bridge.last_material == "steel");
+    ML_CHECK(bridge.animator_add_calls == 1 && bridge.animator_play_calls == 1);
+    ML_CHECK(bridge.last_anim_state == "run");
+
+    // 5. ScriptComponent-style entity script calls
+    const char* kEntityScript = R"LUAM1(
+local M = {}
+function M.on_spawn(e, dt)
+    persistent.spawn_bits = moonlite.entity_bits(e)
+    persistent.spawn_dt = dt
+end
+function M.on_update(e, dt)
+    persistent.update_bits = moonlite.entity_bits(e)
+    persistent.update_dt = dt
+    persistent.update_alive = moonlite.is_alive(e)
+end
+return M
+)LUAM1";
+    vfs.put_overlay_file("scripts/m1_entity.luau",
+                         std::vector<std::byte>(reinterpret_cast<const std::byte*>(kEntityScript),
+                                                reinterpret_cast<const std::byte*>(kEntityScript) +
+                                                    std::strlen(kEntityScript)));
+
+    const EntityId ent = world.spawn();
+    ML_CHECK(vm.call_entity_script("m1_entity", "on_spawn", ent, 0.0).has_value());
+    ML_CHECK(vm.call_entity_script("m1_entity", "on_update", ent, 0.016).has_value());
+    ML_CHECK(!vm.call_entity_script("m1_entity", "missing_fn", ent, 0.0).has_value());
+
+    const std::string bits_check = "assert(persistent.spawn_bits == " + std::to_string(ent.to_bits()) + ")\n" +
+                                   "assert(persistent.update_bits == persistent.spawn_bits)\n" +
+                                   "assert(persistent.update_alive == true)\n" +
+                                   "assert(persistent.spawn_dt == 0 and persistent.update_dt > 0.015)\n";
+    ML_CHECK(vm.exec_source(bits_check, "m1_entity_check").has_value());
+
+    // 6. luau-lsp declaration file must describe the scheduler and the input state type
+    const std::string d = script::LuauVm::generate_d_luau();
+    ML_CHECK(d.find("export type InputState") != std::string::npos);
+    ML_CHECK(d.find("spawn: () -> Entity") != std::string::npos);
+    ML_CHECK(d.find("task: (fn:") != std::string::npos);
+    ML_CHECK(d.find("cancel_task:") != std::string::npos);
+    ML_CHECK(d.find("wait: (seconds: number?)") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -1602,6 +1951,7 @@ int main() {
     test_extended_subsystems_and_security();
     test_p0_p1_production_features();
     test_m1_scene_data_model();
+    test_m1_script_bindings();
     run_benchmarks();
 
     if (g_failures > 0) {

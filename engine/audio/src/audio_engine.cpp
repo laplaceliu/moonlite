@@ -309,6 +309,16 @@ uint32_t AudioEngine::create_emitter(const SoundEmitterDesc& desc) noexcept {
     return id;
 }
 
+uint32_t AudioEngine::create_timed_emitter(const SoundEmitterDesc& desc, float duration_sec) noexcept {
+    const uint32_t id = static_cast<uint32_t>(emitters_.size());
+    EmitterSlot slot;
+    slot.desc = desc;
+    slot.alive = true;
+    slot.remaining_sec = duration_sec > 0.0f ? duration_sec : 0.0f;
+    emitters_.push_back(std::move(slot));
+    return id;
+}
+
 uint32_t AudioEngine::create_streaming_emitter(SoundEmitterDesc desc,
                                                std::vector<std::byte> encoded_adpcm,
                                                bool loop) noexcept {
@@ -372,12 +382,20 @@ void AudioEngine::mix_and_submit(std::span<float> out_interleaved_stereo) noexce
     std::fill(out_interleaved_stereo.begin(), out_interleaved_stereo.end(), 0.0f);
     const size_t frames = out_interleaved_stereo.size() / 2;
     const double inv_sr = 1.0 / static_cast<double>(sample_rate_);
+    const float frame_dt = static_cast<float>(inv_sr);
 
     for (size_t f = 0; f < frames; ++f) {
         float dry_l = 0.0f, dry_r = 0.0f, wet_send = 0.0f;
         for (size_t i = 1; i < emitters_.size(); ++i) {
             auto& e = emitters_[i];
             if (!e.alive) continue;
+            if (e.remaining_sec > 0.0f) {
+                e.remaining_sec -= frame_dt;
+                if (e.remaining_sec <= 0.0f) {
+                    e.alive = false;
+                    continue;
+                }
+            }
             const float bg = effective_bus_gain(e.desc.bus);
             if (bg <= 1e-5f) continue;
 

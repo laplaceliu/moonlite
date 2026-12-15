@@ -3,6 +3,7 @@
 #include "moonlite/core/math.hpp"
 #include "moonlite/script/buffer_protocol.hpp"
 #include "moonlite/script/luau_trampoline.hpp"
+#include "scheduler_prelude.hpp"
 
 #include <lua.h>
 #include <lualib.h>
@@ -932,6 +933,512 @@ int lua_sanitized_traceback(lua_State* L) noexcept {
     return 1;
 }
 
+// ---------------- M1 Luau-First bindings ----------------
+
+bool read_f32(lua_State* L, int idx, float& out) noexcept {
+    int ok = 0;
+    const double v = lua_tonumberx(L, idx, &ok);
+    if (!ok || !std::isfinite(v)) return false;
+    out = static_cast<float>(v);
+    return true;
+}
+
+bool read_opt_f32(lua_State* L, int idx, float fallback, float& out) noexcept {
+    if (lua_isnoneornil(L, idx)) {
+        out = fallback;
+        return true;
+    }
+    return read_f32(L, idx, out);
+}
+
+bool read_entity_arg(lua_State* L, int idx, EntityId& out) noexcept {
+    void* raw = lua_tolightuserdatatagged(L, idx, kTagEntity);
+    if (!raw) return false;
+    out = EntityId::from_bits(reinterpret_cast<uintptr_t>(raw));
+    return true;
+}
+
+bool read_material_args(lua_State* L, RenderMaterial& m) noexcept {
+    return read_f32(L, 2, m.base_color.x) && read_f32(L, 3, m.base_color.y) && read_f32(L, 4, m.base_color.z) &&
+           read_opt_f32(L, 5, 0.42f, m.roughness) && read_opt_f32(L, 6, 0.25f, m.metallic) &&
+           read_opt_f32(L, 7, 0.0f, m.emissive.x) && read_opt_f32(L, 8, 0.0f, m.emissive.y) &&
+           read_opt_f32(L, 9, 0.0f, m.emissive.z) && read_opt_f32(L, 10, 1.0f, m.alpha);
+}
+
+void set_table_number(lua_State* L, const char* key, double value) noexcept {
+    lua_pushnumber(L, value);
+    lua_setfield(L, -2, key);
+}
+
+BindResult impl_add_material(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    EntityId id;
+    if (!read_entity_arg(L, 1, id)) return std::unexpected("arg #1 must be an Entity handle");
+    if (!vm->world().is_alive_or_reserved(id)) return std::unexpected("invalid or dead entity");
+    RenderMaterial m{};
+    if (!read_material_args(L, m)) {
+        return std::unexpected("add_material expects finite (r, g, b, roughness?, metallic?, er?, eg?, eb?, alpha?)");
+    }
+    vm->world().commands().defer_add<RenderMaterial>(id, m);
+    return 0;
+}
+
+BindResult impl_set_material(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    EntityId id;
+    if (!read_entity_arg(L, 1, id)) return std::unexpected("arg #1 must be an Entity handle");
+    if (!vm->world().is_alive_or_reserved(id)) return std::unexpected("invalid or dead entity");
+    RenderMaterial m{};
+    if (!read_material_args(L, m)) {
+        return std::unexpected("set_material expects finite (r, g, b, roughness?, metallic?, er?, eg?, eb?, alpha?)");
+    }
+    if (RenderMaterial* cur = vm->world().try_get_mut<RenderMaterial>(id)) {
+        m.bone_index = cur->bone_index;
+        *cur = m;
+    } else {
+        vm->world().commands().defer_add<RenderMaterial>(id, m);
+    }
+    return 0;
+}
+
+BindResult impl_set_scale(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    EntityId id;
+    if (!read_entity_arg(L, 1, id)) return std::unexpected("arg #1 must be an Entity handle");
+    Vec3 s{};
+    if (!read_f32(L, 2, s.x) || !read_f32(L, 3, s.y) || !read_f32(L, 4, s.z)) {
+        return std::unexpected("set_scale expects finite (sx, sy, sz)");
+    }
+    Transform* t = vm->world().try_get_mut<Transform>(id);
+    if (!t) return std::unexpected("entity missing Transform");
+    t->scale = s;
+    t->dirty = 1;
+    return 0;
+}
+
+BindResult impl_set_rotation(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    EntityId id;
+    if (!read_entity_arg(L, 1, id)) return std::unexpected("arg #1 must be an Entity handle");
+    Quat q{};
+    if (!read_f32(L, 2, q.x) || !read_f32(L, 3, q.y) || !read_f32(L, 4, q.z) || !read_f32(L, 5, q.w)) {
+        return std::unexpected("set_rotation expects finite (qx, qy, qz, qw)");
+    }
+    Transform* t = vm->world().try_get_mut<Transform>(id);
+    if (!t) return std::unexpected("entity missing Transform");
+    t->rotation = q.normalized();
+    t->dirty = 1;
+    return 0;
+}
+
+BindResult impl_add_light(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    EntityId id;
+    if (!read_entity_arg(L, 1, id)) return std::unexpected("arg #1 must be an Entity handle");
+    if (!vm->world().is_alive_or_reserved(id)) return std::unexpected("invalid or dead entity");
+    LightComponent lc{};
+    if (!read_f32(L, 2, lc.color.x) || !read_f32(L, 3, lc.color.y) || !read_f32(L, 4, lc.color.z) ||
+        !read_opt_f32(L, 5, 1.0f, lc.intensity) || !read_opt_f32(L, 6, 10.0f, lc.radius)) {
+        return std::unexpected("add_light expects finite (r, g, b, intensity?, radius?)");
+    }
+    vm->world().commands().defer_add<LightComponent>(id, lc);
+    return 0;
+}
+
+BindResult impl_remove_light(lua_State* L) noexcept {
+    LuauVm* vm = get_vm(L);
+    EntityId id;
+    if (!read_entity_arg(L, 1, id)) return std::unexpected("arg #1 must be an Entity handle");
+    vm->world().commands().defer_remove<LightComponent>(id);
+    return 0;
+}
+
+BindResult impl_emit_particles(lua_State* L) noexcept {
+    float x = 0.0f, y = 0.0f, z = 0.0f, r = 0.0f, g = 0.0f, b = 0.0f;
+    float speed_min = 0.0f, speed_max = 0.0f, size = 0.0f, life = 0.0f;
+    if (!read_f32(L, 1, x) || !read_f32(L, 2, y) || !read_f32(L, 3, z) ||
+        !read_f32(L, 5, r) || !read_f32(L, 6, g) || !read_f32(L, 7, b) ||
+        !read_f32(L, 8, speed_min) || !read_f32(L, 9, speed_max) ||
+        !read_opt_f32(L, 10, 0.14f, size) || !read_opt_f32(L, 11, 0.85f, life)) {
+        return std::unexpected(
+            "emit_particles expects finite (x, y, z, count, r, g, b, speedMin, speedMax, size?, life?)");
+    }
+    int ok = 0;
+    const double count = lua_tonumberx(L, 4, &ok);
+    if (!ok || count < 0.0 || count > 65536.0) return std::unexpected("particle count out of range");
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_emit_particles(x, y, z, static_cast<uint32_t>(count), r, g, b,
+                                      speed_min, speed_max, size, life);
+    }
+    return 0;
+}
+
+BindResult impl_particle_shockwave(lua_State* L) noexcept {
+    float x = 0.0f, y = 0.0f, z = 0.0f, radius = 0.0f, strength = 0.0f;
+    if (!read_f32(L, 1, x) || !read_f32(L, 2, y) || !read_f32(L, 3, z) ||
+        !read_f32(L, 4, radius) || !read_f32(L, 5, strength)) {
+        return std::unexpected("particle_shockwave expects finite (x, y, z, radius, strength)");
+    }
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_particle_shockwave(x, y, z, radius, strength);
+    }
+    return 0;
+}
+
+BindResult impl_particle_count(lua_State* L) noexcept {
+    uint32_t n = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) n = bridge->bridge_particle_count();
+    lua_pushnumber(L, static_cast<double>(n));
+    return 1;
+}
+
+BindResult impl_submit_light(lua_State* L) noexcept {
+    float x = 0.0f, y = 0.0f, z = 0.0f, radius = 0.0f, r = 0.0f, g = 0.0f, b = 0.0f, intensity = 0.0f;
+    if (!read_f32(L, 1, x) || !read_f32(L, 2, y) || !read_f32(L, 3, z) || !read_f32(L, 4, radius) ||
+        !read_f32(L, 5, r) || !read_f32(L, 6, g) || !read_f32(L, 7, b) || !read_f32(L, 8, intensity)) {
+        return std::unexpected("submit_light expects finite (x, y, z, radius, r, g, b, intensity)");
+    }
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_submit_light(x, y, z, radius, r, g, b, intensity);
+    }
+    return 0;
+}
+
+BindResult impl_set_dir_light(lua_State* L) noexcept {
+    float dx = 0.0f, dy = 0.0f, dz = 0.0f, r = 0.0f, g = 0.0f, b = 0.0f, intensity = 0.0f;
+    if (!read_f32(L, 1, dx) || !read_f32(L, 2, dy) || !read_f32(L, 3, dz) ||
+        !read_f32(L, 4, r) || !read_f32(L, 5, g) || !read_f32(L, 6, b) || !read_f32(L, 7, intensity)) {
+        return std::unexpected("set_dir_light expects finite (dx, dy, dz, r, g, b, intensity)");
+    }
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_set_dir_light(dx, dy, dz, r, g, b, intensity);
+    }
+    return 0;
+}
+
+BindResult impl_set_post_fx(lua_State* L) noexcept {
+    float exposure = 0.0f, bloom = 0.0f, ssr = 0.0f, ibl = 0.0f;
+    if (!read_f32(L, 1, exposure) || !read_f32(L, 2, bloom) || !read_f32(L, 3, ssr) || !read_f32(L, 4, ibl)) {
+        return std::unexpected("set_post_fx expects finite (exposure, bloom, ssr, ibl)");
+    }
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_set_post_fx(exposure, bloom, ssr, ibl);
+    }
+    return 0;
+}
+
+BindResult impl_set_shockwave_fx(lua_State* L) noexcept {
+    float uv_x = 0.0f, uv_y = 0.0f, radius = 0.0f, strength = 0.0f;
+    if (!read_f32(L, 1, uv_x) || !read_f32(L, 2, uv_y) || !read_f32(L, 3, radius) || !read_f32(L, 4, strength)) {
+        return std::unexpected("set_shockwave_fx expects finite (uvX, uvY, radius, strength)");
+    }
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_set_shockwave_fx(uv_x, uv_y, radius, strength);
+    }
+    return 0;
+}
+
+BindResult impl_set_chromatic(lua_State* L) noexcept {
+    float amount = 0.0f;
+    if (!read_f32(L, 1, amount)) return std::unexpected("set_chromatic expects a finite amount");
+    if (auto* bridge = get_vm(L)->engine_bridge()) bridge->bridge_set_chromatic(amount);
+    return 0;
+}
+
+BindResult impl_set_clear_color(lua_State* L) noexcept {
+    float r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
+    if (!read_f32(L, 1, r) || !read_f32(L, 2, g) || !read_f32(L, 3, b) || !read_opt_f32(L, 4, 1.0f, a)) {
+        return std::unexpected("set_clear_color expects finite (r, g, b, a?)");
+    }
+    if (auto* bridge = get_vm(L)->engine_bridge()) bridge->bridge_set_clear_color(r, g, b, a);
+    return 0;
+}
+
+BindResult impl_set_debug_view(lua_State* L) noexcept {
+    int ok = 0;
+    const double mode = lua_tonumberx(L, 1, &ok);
+    if (!ok || mode < 0.0 || mode > 5.0) return std::unexpected("set_debug_view expects mode 0..5");
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_set_debug_view(static_cast<uint32_t>(mode));
+    }
+    return 0;
+}
+
+BindResult impl_set_time_scale(lua_State* L) noexcept {
+    float scale = 1.0f;
+    if (!read_f32(L, 1, scale) || scale < 0.0f) return std::unexpected("set_time_scale expects a finite scale >= 0");
+    if (auto* bridge = get_vm(L)->engine_bridge()) bridge->bridge_set_time_scale(scale);
+    return 0;
+}
+
+BindResult impl_time(lua_State* L) noexcept {
+    double t = 0.0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) t = bridge->bridge_time();
+    lua_pushnumber(L, t);
+    return 1;
+}
+
+BindResult impl_play_sound(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* path = lua_tolstring(L, 1, &len);
+    if (!path || len == 0) return std::unexpected("play_sound expects a VFS path string");
+    float x = 0.0f, y = 0.0f, z = 0.0f, gain = 1.0f;
+    if (!read_f32(L, 2, x) || !read_f32(L, 3, y) || !read_f32(L, 4, z) || !read_opt_f32(L, 5, 1.0f, gain)) {
+        return std::unexpected("play_sound expects finite (vfsPath, x, y, z, gain?)");
+    }
+    uint32_t emitter = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        emitter = bridge->bridge_play_sound(std::string_view(path, len), x, y, z, gain);
+    }
+    lua_pushnumber(L, static_cast<double>(emitter));
+    return 1;
+}
+
+BindResult impl_play_tone(lua_State* L) noexcept {
+    float x = 0.0f, y = 0.0f, z = 0.0f, freq = 0.0f, duration = 0.25f, gain = 1.0f;
+    if (!read_f32(L, 1, x) || !read_f32(L, 2, y) || !read_f32(L, 3, z) || !read_f32(L, 4, freq) ||
+        !read_opt_f32(L, 5, 0.25f, duration) || !read_opt_f32(L, 6, 1.0f, gain)) {
+        return std::unexpected("play_tone expects finite (x, y, z, freqHz, durationSec?, gain?)");
+    }
+    uint32_t emitter = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        emitter = bridge->bridge_play_tone(x, y, z, freq, duration, gain);
+    }
+    lua_pushnumber(L, static_cast<double>(emitter));
+    return 1;
+}
+
+BindResult impl_set_bus_volume(lua_State* L) noexcept {
+    int ok = 0;
+    const double bus = lua_tonumberx(L, 1, &ok);
+    if (!ok || bus < 0.0 || bus > 3.0) return std::unexpected("set_bus_volume expects bus 0..3");
+    float volume = 1.0f;
+    if (!read_f32(L, 2, volume)) return std::unexpected("set_bus_volume expects a finite volume");
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_set_bus_volume(static_cast<uint32_t>(bus), volume);
+    }
+    return 0;
+}
+
+BindResult impl_load_scene(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* path = lua_tolstring(L, 1, &len);
+    if (!path || len == 0) return std::unexpected("load_scene expects a VFS path string");
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_load_scene(std::string_view(path, len), false);
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_switch_scene(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* path = lua_tolstring(L, 1, &len);
+    if (!path || len == 0) return std::unexpected("switch_scene expects a VFS path string");
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_load_scene(std::string_view(path, len), true);
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_unload_scene(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* name = lua_tolstring(L, 1, &len);
+    if (!name || len == 0) return std::unexpected("unload_scene expects a scene name string");
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_unload_scene(std::string_view(name, len));
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_instantiate_prefab(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* path = lua_tolstring(L, 1, &len);
+    if (!path || len == 0) return std::unexpected("instantiate_prefab expects a VFS path string");
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (!read_f32(L, 2, x) || !read_f32(L, 3, y) || !read_f32(L, 4, z)) {
+        return std::unexpected("instantiate_prefab expects finite (vfsPath, x, y, z)");
+    }
+    uint32_t count = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        count = bridge->bridge_instantiate_prefab(std::string_view(path, len), x, y, z);
+    }
+    lua_pushnumber(L, static_cast<double>(count));
+    return 1;
+}
+
+BindResult impl_input(lua_State* L) noexcept {
+    InputStatePacket pkt{};
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) ok = bridge->bridge_read_input_state(pkt);
+    lua_createtable(L, 0, 9);
+    set_table_number(L, "move_x", pkt.move_x);
+    set_table_number(L, "move_y", pkt.move_y);
+    set_table_number(L, "look_dx", pkt.look_dx);
+    set_table_number(L, "look_dy", pkt.look_dy);
+    set_table_number(L, "mouse_x", pkt.mouse_x);
+    set_table_number(L, "mouse_y", pkt.mouse_y);
+    set_table_number(L, "buttons", static_cast<double>(pkt.buttons));
+    set_table_number(L, "pressed", static_cast<double>(pkt.pressed));
+    set_table_number(L, "viz", static_cast<double>(pkt.viz_mode_key));
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 2;
+}
+
+BindResult impl_action(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* name = lua_tolstring(L, 1, &len);
+    if (!name || len == 0) return std::unexpected("action expects an action name string");
+    float axis = 0.0f;
+    bool down = false;
+    bool pressed = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        (void)bridge->bridge_action_state(std::string_view(name, len), axis, down, pressed);
+    }
+    lua_pushnumber(L, static_cast<double>(axis));
+    lua_pushboolean(L, down ? 1 : 0);
+    lua_pushboolean(L, pressed ? 1 : 0);
+    return 3;
+}
+
+BindResult impl_viewport(lua_State* L) noexcept {
+    uint32_t w = 0;
+    uint32_t h = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) bridge->bridge_viewport(w, h);
+    lua_pushnumber(L, static_cast<double>(w));
+    lua_pushnumber(L, static_cast<double>(h));
+    return 2;
+}
+
+BindResult impl_dev_flag(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* name = lua_tolstring(L, 1, &len);
+    if (!name || len == 0) return std::unexpected("dev_flag expects a flag name string");
+
+    char buf[128];
+    size_t n = 0;
+    bool found = false;
+    {
+        std::string value;
+        if (auto* bridge = get_vm(L)->engine_bridge()) {
+            found = bridge->bridge_dev_flag(std::string_view(name, len), value);
+        }
+        if (found) {
+            n = std::min(value.size(), sizeof(buf) - 1);
+            std::memcpy(buf, value.data(), n);
+        }
+    } // std::string destroyed before any Lua API call that may longjmp
+    if (!found) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushlstring(L, buf, n);
+    return 1;
+}
+
+BindResult impl_material(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* name = lua_tolstring(L, 1, &len);
+    if (!name || len == 0) return std::unexpected("material expects a material name string");
+    uint32_t id = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        id = bridge->bridge_material(std::string_view(name, len));
+    }
+    lua_pushnumber(L, static_cast<double>(id));
+    return 1;
+}
+
+BindResult impl_animator_create(lua_State* L) noexcept {
+    uint32_t id = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) id = bridge->bridge_animator_create();
+    lua_pushnumber(L, static_cast<double>(id));
+    return 1;
+}
+
+BindResult impl_animator_add_state(lua_State* L) noexcept {
+    int ok1 = 0;
+    const lua_Integer id = lua_tointegerx(L, 1, &ok1);
+    if (!ok1 || id <= 0) return std::unexpected("animator_add_state expects a valid animator id");
+    size_t state_len = 0;
+    size_t clip_len = 0;
+    const char* state = lua_tolstring(L, 2, &state_len);
+    const char* clip = lua_tolstring(L, 3, &clip_len);
+    if (!state || state_len == 0 || !clip || clip_len == 0) {
+        return std::unexpected("animator_add_state expects (animatorId, state, clipVfsPath, speed?, loop?)");
+    }
+    float speed = 1.0f;
+    if (!read_opt_f32(L, 4, 1.0f, speed)) return std::unexpected("animator_add_state expects a finite speed");
+    const bool loop = lua_isboolean(L, 5) ? (lua_toboolean(L, 5) != 0) : true;
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_animator_add_state(static_cast<uint32_t>(id), std::string_view(state, state_len),
+                                               std::string_view(clip, clip_len), speed, loop);
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_animator_play(lua_State* L) noexcept {
+    int ok1 = 0;
+    const lua_Integer id = lua_tointegerx(L, 1, &ok1);
+    if (!ok1 || id <= 0) return std::unexpected("animator_play expects a valid animator id");
+    size_t state_len = 0;
+    const char* state = lua_tolstring(L, 2, &state_len);
+    if (!state || state_len == 0) return std::unexpected("animator_play expects a state name string");
+    float blend = 0.0f;
+    if (!read_opt_f32(L, 3, 0.0f, blend)) return std::unexpected("animator_play expects a finite blend duration");
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_animator_play(static_cast<uint32_t>(id), std::string_view(state, state_len), blend);
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_log(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* msg = lua_tolstring(L, 1, &len);
+    if (!msg) return std::unexpected("log expects a string");
+    log_message(LogLevel::Info, "Luau", std::string_view(msg, len));
+    return 0;
+}
+
+// Installs the embedded coroutine scheduler prelude (moonlite.task / wait / cancel_task) before the
+// sandbox freezes globals, and remembers its step function in the registry.
+void install_scheduler_prelude(lua_State* L) noexcept {
+    const EmbeddedLuauModule mod = scheduler_prelude();
+    lua_State* thread = lua_newthread(L);
+    const int load_rc = luau_load(thread, "@moonlite_scheduler",
+                                   reinterpret_cast<const char*>(mod.bytecode.data()),
+                                   mod.bytecode.size(), 0);
+    if (load_rc != 0) {
+        if (const char* err = lua_tostring(thread, -1)) log_message(LogLevel::Error, "Luau", err);
+        lua_pop(L, 1);
+        return;
+    }
+    if (lua_resume(thread, L, 0) != LUA_OK) {
+        if (const char* err = lua_tostring(thread, -1)) log_message(LogLevel::Error, "Luau", err);
+    }
+    lua_pop(L, 1); // pop prelude thread
+
+    lua_getglobal(L, "moonlite");
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "__scheduler_step");
+        if (lua_isfunction(L, -1)) {
+            lua_setfield(L, LUA_REGISTRYINDEX, "_MOONLITE_SCHEDULER");
+        } else {
+            lua_pop(L, 1);
+            log_message(LogLevel::Warn, "Luau", "scheduler prelude did not expose __scheduler_step");
+        }
+    }
+    lua_pop(L, 1);
+}
+
 struct ApiRegEntry {
     const char* name;
     lua_CFunction func;
@@ -966,6 +1473,40 @@ constexpr ApiRegEntry kMoonliteApiRegistry[] = {
     {"apply_impulse", luau_trampoline<impl_apply_impulse>, "apply_impulse: (bodyId: number, ix: number, iy: number, iz: number) -> ()"},
     {"set_velocity", luau_trampoline<impl_set_velocity>, "set_velocity: (bodyId: number, vx: number, vy: number, vz: number) -> ()"},
     {"poll_collisions", luau_trampoline<impl_poll_collisions>, "poll_collisions: (outBuf: buffer) -> number"},
+    {"add_material", luau_trampoline<impl_add_material>, "add_material: (entity: Entity, r: number, g: number, b: number, roughness: number?, metallic: number?, er: number?, eg: number?, eb: number?, alpha: number?) -> ()"},
+    {"set_material", luau_trampoline<impl_set_material>, "set_material: (entity: Entity, r: number, g: number, b: number, roughness: number?, metallic: number?, er: number?, eg: number?, eb: number?, alpha: number?) -> ()"},
+    {"set_scale", luau_trampoline<impl_set_scale>, "set_scale: (entity: Entity, sx: number, sy: number, sz: number) -> ()"},
+    {"set_rotation", luau_trampoline<impl_set_rotation>, "set_rotation: (entity: Entity, qx: number, qy: number, qz: number, qw: number) -> ()"},
+    {"add_light", luau_trampoline<impl_add_light>, "add_light: (entity: Entity, r: number, g: number, b: number, intensity: number?, radius: number?) -> ()"},
+    {"remove_light", luau_trampoline<impl_remove_light>, "remove_light: (entity: Entity) -> ()"},
+    {"emit_particles", luau_trampoline<impl_emit_particles>, "emit_particles: (x: number, y: number, z: number, count: number, r: number, g: number, b: number, speedMin: number, speedMax: number, size: number?, life: number?) -> ()"},
+    {"particle_shockwave", luau_trampoline<impl_particle_shockwave>, "particle_shockwave: (x: number, y: number, z: number, radius: number, strength: number) -> ()"},
+    {"particle_count", luau_trampoline<impl_particle_count>, "particle_count: () -> number"},
+    {"submit_light", luau_trampoline<impl_submit_light>, "submit_light: (x: number, y: number, z: number, radius: number, r: number, g: number, b: number, intensity: number) -> ()"},
+    {"set_dir_light", luau_trampoline<impl_set_dir_light>, "set_dir_light: (dx: number, dy: number, dz: number, r: number, g: number, b: number, intensity: number) -> ()"},
+    {"set_post_fx", luau_trampoline<impl_set_post_fx>, "set_post_fx: (exposure: number, bloom: number, ssr: number, ibl: number) -> ()"},
+    {"set_shockwave_fx", luau_trampoline<impl_set_shockwave_fx>, "set_shockwave_fx: (uvX: number, uvY: number, radius: number, strength: number) -> ()"},
+    {"set_chromatic", luau_trampoline<impl_set_chromatic>, "set_chromatic: (amount: number) -> ()"},
+    {"set_clear_color", luau_trampoline<impl_set_clear_color>, "set_clear_color: (r: number, g: number, b: number, a: number?) -> ()"},
+    {"set_debug_view", luau_trampoline<impl_set_debug_view>, "set_debug_view: (mode: number) -> ()"},
+    {"set_time_scale", luau_trampoline<impl_set_time_scale>, "set_time_scale: (scale: number) -> ()"},
+    {"time", luau_trampoline<impl_time>, "time: () -> number"},
+    {"play_sound", luau_trampoline<impl_play_sound>, "play_sound: (vfsPath: string, x: number, y: number, z: number, gain: number?) -> number"},
+    {"play_tone", luau_trampoline<impl_play_tone>, "play_tone: (x: number, y: number, z: number, freqHz: number, durationSec: number?, gain: number?) -> number"},
+    {"set_bus_volume", luau_trampoline<impl_set_bus_volume>, "set_bus_volume: (bus: number, volume: number) -> ()"},
+    {"load_scene", luau_trampoline<impl_load_scene>, "load_scene: (vfsPath: string) -> boolean"},
+    {"switch_scene", luau_trampoline<impl_switch_scene>, "switch_scene: (vfsPath: string) -> boolean"},
+    {"unload_scene", luau_trampoline<impl_unload_scene>, "unload_scene: (name: string) -> boolean"},
+    {"instantiate_prefab", luau_trampoline<impl_instantiate_prefab>, "instantiate_prefab: (vfsPath: string, x: number, y: number, z: number) -> number"},
+    {"input", luau_trampoline<impl_input>, "input: () -> (state: InputState, available: boolean)"},
+    {"action", luau_trampoline<impl_action>, "action: (name: string) -> (axis: number, down: boolean, pressed: boolean)"},
+    {"viewport", luau_trampoline<impl_viewport>, "viewport: () -> (width: number, height: number)"},
+    {"dev_flag", luau_trampoline<impl_dev_flag>, "dev_flag: (name: string) -> string?"},
+    {"material", luau_trampoline<impl_material>, "material: (name: string) -> number"},
+    {"animator_create", luau_trampoline<impl_animator_create>, "animator_create: () -> number"},
+    {"animator_add_state", luau_trampoline<impl_animator_add_state>, "animator_add_state: (animatorId: number, state: string, clipVfsPath: string, speed: number?, loop: boolean?) -> boolean"},
+    {"animator_play", luau_trampoline<impl_animator_play>, "animator_play: (animatorId: number, state: string, blendSec: number?) -> boolean"},
+    {"log", luau_trampoline<impl_log>, "log: (message: string) -> ()"},
 };
 
 void install_stdlib_guards(lua_State* L) noexcept {
@@ -1084,6 +1625,9 @@ VoidResult LuauVm::initialize() noexcept {
     regs[kApiCount] = {nullptr, nullptr};
     luaL_register(L_, "moonlite", regs);
     lua_pop(L_, 1);
+
+    // Coroutine scheduler prelude must run before luaL_sandbox freezes the moonlite table
+    install_scheduler_prelude(L_);
 
     // Freeze globals and enable safeenv
     luaL_sandbox(L_);
@@ -1299,6 +1843,68 @@ VoidResult LuauVm::hot_reload_module(std::string_view module_name, uint8_t memca
     return res;
 }
 
+VoidResult LuauVm::step_scheduler(double dt, uint8_t memcat, double deadline_ms) noexcept {
+    if (!L_) return make_error(ErrorCode::InternalError, "LuauVm not initialized");
+
+    lua_State* thread = lua_newthread(L_);
+    lua_setmemcat(thread, memcat);
+    luaL_sandboxthread(thread);
+
+    // Fetch the step function *after* pushing the thread, so lua_xmove moves the function
+    // (not the thread itself) onto the thread stack.
+    lua_getfield(L_, LUA_REGISTRYINDEX, "_MOONLITE_SCHEDULER");
+    if (!lua_isfunction(L_, -1)) {
+        lua_pop(L_, 2); // function + thread
+        return {};
+    }
+
+    lua_xmove(L_, thread, 1); // move the scheduler step function onto the thread
+    lua_pushnumber(thread, dt);
+    auto res = run_protected_thread(thread, 1, memcat, deadline_ms);
+    lua_pop(L_, 1); // pop thread from L_
+    return res;
+}
+
+VoidResult LuauVm::call_entity_script(std::string_view module_name, std::string_view fn_name,
+                                      EntityId entity, double dt,
+                                      uint8_t memcat, double deadline_ms) noexcept {
+    if (!L_) return make_error(ErrorCode::InternalError, "LuauVm not initialized");
+
+    lua_State* thread = lua_newthread(L_);
+    lua_setmemcat(thread, memcat);
+    luaL_sandboxthread(thread);
+
+    lua_getglobal(thread, "require");
+    lua_pushlstring(thread, module_name.data(), module_name.size());
+    begin_budget(memcat, deadline_ms);
+    const int req_rc = lua_pcall(thread, 1, 1, 0);
+    end_budget();
+    if (req_rc != LUA_OK) {
+        if (const char* err = lua_tostring(thread, -1)) {
+            log_message(LogLevel::Error, "Luau", err);
+        }
+        lua_pop(L_, 1);
+        return make_error(ErrorCode::ScriptRuntimeError, "failed to require script module");
+    }
+    if (!lua_istable(thread, -1)) {
+        lua_pop(L_, 1);
+        return make_error(ErrorCode::ScriptRuntimeError, "script module did not return table");
+    }
+
+    const std::string fn(fn_name);
+    lua_getfield(thread, -1, fn.c_str());
+    if (!lua_isfunction(thread, -1)) {
+        lua_pop(L_, 1);
+        return make_error(ErrorCode::NotFound, "script function not found");
+    }
+
+    lua_pushlightuserdatatagged(thread, reinterpret_cast<void*>(entity.to_bits()), kTagEntity);
+    lua_pushnumber(thread, dt);
+    auto res = run_protected_thread(thread, 2, memcat, deadline_ms);
+    lua_pop(L_, 1);
+    return res;
+}
+
 void LuauVm::set_memcat_limit(uint8_t cat, size_t max_bytes) noexcept {
     watchdog_.memcat_limits[cat] = max_bytes;
 }
@@ -1443,6 +2049,17 @@ std::string LuauVm::generate_d_luau() noexcept {
 -- Auto-generated MoonLite Engine Luau Type Definitions (.d.luau)
 
 export type Entity = any
+export type InputState = {
+    move_x: number,
+    move_y: number,
+    look_dx: number,
+    look_dy: number,
+    mouse_x: number,
+    mouse_y: number,
+    buttons: number,
+    pressed: number,
+    viz: number,
+}
 export type ResourceHandle = {
     destroy: (self: ResourceHandle) -> (),
     is_alive: (self: ResourceHandle) -> boolean,
@@ -1469,7 +2086,12 @@ declare moonlite: {
         out += entry.d_luau_sig;
         out += ",\n";
     }
-    out += R"(    cloud_save: CloudSaveCapability?,
+    out += R"(    -- Coroutine scheduler installed by the embedded prelude (never shadows native bindings)
+    task: (fn: (...any) -> ...any, ...any) -> any,
+    wait: (seconds: number?) -> (),
+    cancel_task: (task: any) -> (),
+    task_count: () -> number,
+    cloud_save: CloudSaveCapability?,
     leaderboard: LeaderboardCapability?,
     iap: IapCapability?,
     multiplayer: MultiplayerCapability?,
@@ -1478,6 +2100,13 @@ declare moonlite: {
 declare persistent: { [string]: any }
 )";
     return out;
+}
+
+EmbeddedLuauModule scheduler_prelude() noexcept {
+    return EmbeddedLuauModule{
+        std::string_view(kSchedulerPreludeSource),
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(kSchedulerPreludeBytecode),
+                                   sizeof(kSchedulerPreludeBytecode))};
 }
 
 // ---------------- ModVmPool ----------------

@@ -149,6 +149,90 @@ struct IScriptEngineBridge {
         (void)out_events;
         return 0;
     }
+
+    // ---- M1 Luau-First bindings (GPU particles, lights, audio triggers, scene switching, input) ----
+    virtual void bridge_emit_particles(float x, float y, float z, uint32_t count,
+                                       float r, float g, float b,
+                                       float speed_min, float speed_max, float size, float life) noexcept {
+        (void)x; (void)y; (void)z; (void)count; (void)r; (void)g; (void)b;
+        (void)speed_min; (void)speed_max; (void)size; (void)life;
+    }
+    virtual void bridge_particle_shockwave(float x, float y, float z, float radius, float strength) noexcept {
+        (void)x; (void)y; (void)z; (void)radius; (void)strength;
+    }
+    virtual uint32_t bridge_particle_count() noexcept { return 0; }
+    virtual void bridge_submit_light(float x, float y, float z, float radius,
+                                     float r, float g, float b, float intensity) noexcept {
+        (void)x; (void)y; (void)z; (void)radius; (void)r; (void)g; (void)b; (void)intensity;
+    }
+    virtual void bridge_set_dir_light(float dx, float dy, float dz, float r, float g, float b, float intensity) noexcept {
+        (void)dx; (void)dy; (void)dz; (void)r; (void)g; (void)b; (void)intensity;
+    }
+    virtual void bridge_set_post_fx(float exposure, float bloom, float ssr, float ibl) noexcept {
+        (void)exposure; (void)bloom; (void)ssr; (void)ibl;
+    }
+    virtual void bridge_set_shockwave_fx(float uv_x, float uv_y, float radius, float strength) noexcept {
+        (void)uv_x; (void)uv_y; (void)radius; (void)strength;
+    }
+    virtual void bridge_set_chromatic(float amount) noexcept { (void)amount; }
+    virtual void bridge_set_clear_color(float r, float g, float b, float a) noexcept {
+        (void)r; (void)g; (void)b; (void)a;
+    }
+    virtual void bridge_set_debug_view(uint32_t mode) noexcept { (void)mode; }
+    virtual void bridge_set_time_scale(float scale) noexcept { (void)scale; }
+    virtual double bridge_time() noexcept { return 0.0; }
+    virtual uint32_t bridge_play_sound(std::string_view vfs_path, float x, float y, float z, float gain) noexcept {
+        (void)vfs_path; (void)x; (void)y; (void)z; (void)gain;
+        return 0;
+    }
+    virtual uint32_t bridge_play_tone(float x, float y, float z, float freq_hz, float duration_sec, float gain) noexcept {
+        (void)x; (void)y; (void)z; (void)freq_hz; (void)duration_sec; (void)gain;
+        return 0;
+    }
+    virtual void bridge_set_bus_volume(uint32_t bus, float volume) noexcept {
+        (void)bus; (void)volume;
+    }
+    virtual bool bridge_load_scene(std::string_view vfs_path, bool switch_scene) noexcept {
+        (void)vfs_path; (void)switch_scene;
+        return false;
+    }
+    virtual bool bridge_unload_scene(std::string_view scene_name) noexcept {
+        (void)scene_name;
+        return false;
+    }
+    virtual uint32_t bridge_instantiate_prefab(std::string_view vfs_path, float x, float y, float z) noexcept {
+        (void)vfs_path; (void)x; (void)y; (void)z;
+        return 0;
+    }
+    virtual bool bridge_read_input_state(InputStatePacket& out) noexcept {
+        (void)out;
+        return false;
+    }
+    virtual bool bridge_action_state(std::string_view action, float& axis, bool& down, bool& pressed) noexcept {
+        (void)action; (void)axis; (void)down; (void)pressed;
+        return false;
+    }
+    virtual void bridge_viewport(uint32_t& width, uint32_t& height) noexcept {
+        (void)width; (void)height;
+    }
+    virtual bool bridge_dev_flag(std::string_view name, std::string& out) noexcept {
+        (void)name; (void)out;
+        return false;
+    }
+    virtual uint32_t bridge_material(std::string_view name) noexcept {
+        (void)name;
+        return 0;
+    }
+    virtual uint32_t bridge_animator_create() noexcept { return 0; }
+    virtual bool bridge_animator_add_state(uint32_t id, std::string_view state,
+                                           std::string_view clip_vfs_path, float speed, bool loop) noexcept {
+        (void)id; (void)state; (void)clip_vfs_path; (void)speed; (void)loop;
+        return false;
+    }
+    virtual bool bridge_animator_play(uint32_t id, std::string_view state, float blend_sec) noexcept {
+        (void)id; (void)state; (void)blend_sec;
+        return false;
+    }
 };
 
 struct LuauSandboxConfig {
@@ -223,6 +307,14 @@ public:
     // Hot reload module from VFS (invalidates require cache, preserves @persistent table)
     VoidResult hot_reload_module(std::string_view module_name, uint8_t memcat = 0) noexcept;
 
+    // Advances the moonlite.task/wait coroutine scheduler installed by the embedded prelude
+    VoidResult step_scheduler(double dt, uint8_t memcat = 0, double deadline_ms = -1.0) noexcept;
+
+    // Calls module.fn(entity, dt) for entities carrying a ScriptComponent
+    VoidResult call_entity_script(std::string_view module_name, std::string_view fn_name,
+                                  EntityId entity, double dt,
+                                  uint8_t memcat = 0, double deadline_ms = -1.0) noexcept;
+
     // Memcat quota configuration (must be < global_memory_limit_bytes for Mod isolation)
     void set_memcat_limit(uint8_t cat, size_t max_bytes) noexcept;
     size_t memcat_bytes(uint8_t cat) const noexcept;
@@ -281,6 +373,15 @@ private:
     ResourceHandleTarget* audio_pool_{nullptr};
     IScriptEngineBridge* bridge_{nullptr};
 };
+
+// Luau module embedded into the runtime as source + precompiled bytecode (see forge embed-luau)
+struct EmbeddedLuauModule {
+    std::string_view source;
+    std::span<const std::byte> bytecode;
+};
+
+// Coroutine scheduler prelude providing moonlite.task / wait / cancel_task / task_count
+EmbeddedLuauModule scheduler_prelude() noexcept;
 
 // Isolated UGC / Mod VM pool: each mod runs in its own lua_State without platform capabilities
 class ModVmPool {

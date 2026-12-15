@@ -78,6 +78,21 @@ struct CollisionPacket {
 };
 static_assert(sizeof(CollisionPacket) == 32);
 
+// 40-byte full input snapshot packet for the script-facing moonlite.input() binding
+struct InputStatePacket {
+    float move_x{0.0f};
+    float move_y{0.0f};
+    float look_dx{0.0f};
+    float look_dy{0.0f};
+    float mouse_x{0.5f};
+    float mouse_y{0.5f};
+    uint32_t buttons{0};       // held button mask
+    uint32_t pressed{0};       // edge-triggered presses this frame
+    int32_t viz_mode_key{-1};  // 0..5 when a render pass key was pressed, else -1
+    uint32_t pad0{0};
+};
+static_assert(sizeof(InputStatePacket) == 40);
+
 inline bool all_finite(const TransformPacket& p) noexcept {
     return std::isfinite(p.pos[0]) && std::isfinite(p.pos[1]) && std::isfinite(p.pos[2]) &&
            std::isfinite(p.rot[0]) && std::isfinite(p.rot[1]) && std::isfinite(p.rot[2]) && std::isfinite(p.rot[3]);

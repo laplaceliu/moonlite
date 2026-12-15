@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace moonlite {
 
@@ -184,6 +185,160 @@ struct MoonLiteEngine::ScriptBridge final : script::IScriptEngineBridge, script:
         return static_cast<uint32_t>(n);
     }
 
+    // ---- M1 Luau-First bindings ----
+    void bridge_emit_particles(float x, float y, float z, uint32_t count, float r, float g, float b,
+                               float speed_min, float speed_max, float size, float life) noexcept override {
+        self->renderer_.particles().emit_burst({x, y, z}, count, {r, g, b}, speed_min, speed_max, size, life);
+    }
+    void bridge_particle_shockwave(float x, float y, float z, float radius, float strength) noexcept override {
+        self->script_shockwave_ = render::ParticleShockwave{{x, y, z}, radius, strength};
+    }
+    uint32_t bridge_particle_count() noexcept override {
+        return self->renderer_.particles().active_estimate();
+    }
+    void bridge_submit_light(float x, float y, float z, float radius,
+                             float r, float g, float b, float intensity) noexcept override {
+        if (self->frame_lights_.size() < 256) {
+            self->frame_lights_.push_back(render::PointLight{{x, y, z}, radius, {r, g, b}, intensity});
+        }
+    }
+    void bridge_set_dir_light(float dx, float dy, float dz, float r, float g, float b, float intensity) noexcept override {
+        self->script_fx_.dir_light_dir = Vec3{dx, dy, dz};
+        self->script_fx_.dir_light_color = Vec3{r, g, b};
+        self->script_fx_.dir_light_intensity = intensity;
+        self->script_fx_active_ = true;
+    }
+    void bridge_set_post_fx(float exposure, float bloom, float ssr, float ibl) noexcept override {
+        self->script_fx_.exposure = exposure;
+        self->script_fx_.bloom_intensity = bloom;
+        self->script_fx_.ssr_strength = ssr;
+        self->script_fx_.ibl_strength = ibl;
+        self->script_fx_active_ = true;
+    }
+    void bridge_set_shockwave_fx(float uv_x, float uv_y, float radius, float strength) noexcept override {
+        self->script_fx_.shockwave_uv[0] = uv_x;
+        self->script_fx_.shockwave_uv[1] = uv_y;
+        self->script_fx_.shockwave_radius = radius;
+        self->script_fx_.shockwave_strength = strength;
+        self->script_fx_active_ = true;
+    }
+    void bridge_set_chromatic(float amount) noexcept override {
+        self->script_fx_.chromatic_aberration = amount;
+        self->script_fx_active_ = true;
+    }
+    void bridge_set_clear_color(float r, float g, float b, float a) noexcept override {
+        self->script_fx_.clear_rgba[0] = r;
+        self->script_fx_.clear_rgba[1] = g;
+        self->script_fx_.clear_rgba[2] = b;
+        self->script_fx_.clear_rgba[3] = a;
+        self->script_fx_active_ = true;
+    }
+    void bridge_set_debug_view(uint32_t mode) noexcept override {
+        self->script_fx_.debug_view = static_cast<render::RenderDebugView>(mode);
+        self->script_fx_active_ = true;
+    }
+    void bridge_set_time_scale(float scale) noexcept override { self->set_time_scale(scale); }
+    double bridge_time() noexcept override { return self->elapsed_time_; }
+
+    uint32_t bridge_play_sound(std::string_view vfs_path, float x, float y, float z, float gain) noexcept override {
+        const std::string key(vfs_path);
+        uint32_t clip_id = 0;
+        if (const auto it = self->sound_clip_ids_.find(key); it != self->sound_clip_ids_.end()) {
+            clip_id = it->second;
+        } else {
+            auto bytes = self->vfs_.read_file(vfs_path);
+            if (!bytes) return 0;
+            auto clip = audio::AudioClipAsset::decode_wav(*bytes);
+            if (!clip) return 0;
+            clip_id = self->audio_.register_clip(std::move(*clip));
+            self->sound_clip_ids_.emplace(key, clip_id);
+        }
+        return self->audio_.play_one_shot(clip_id, {x, y, z}, gain, audio::AudioBus::Sfx);
+    }
+    uint32_t bridge_play_tone(float x, float y, float z, float freq_hz, float duration_sec, float gain) noexcept override {
+        audio::SoundEmitterDesc desc{};
+        desc.position = {x, y, z};
+        desc.frequency_hz = freq_hz;
+        desc.gain = gain;
+        desc.min_distance = 2.0f;
+        desc.max_distance = 60.0f;
+        return self->audio_.create_timed_emitter(desc, duration_sec);
+    }
+    void bridge_set_bus_volume(uint32_t bus, float volume) noexcept override {
+        if (bus < 4) self->audio_.set_bus_volume(static_cast<audio::AudioBus>(bus), volume);
+    }
+
+    bool bridge_load_scene(std::string_view vfs_path, bool switch_scene) noexcept override {
+        return self->load_scene_from_vfs(vfs_path, switch_scene);
+    }
+    bool bridge_unload_scene(std::string_view scene_name) noexcept override {
+        self->scenes_.unload_scene(self->world_, scene_name, self->scene_context());
+        return true;
+    }
+    uint32_t bridge_instantiate_prefab(std::string_view vfs_path, float x, float y, float z) noexcept override {
+        auto bytes = self->vfs_.read_file(vfs_path);
+        if (!bytes) return 0;
+        auto asset = SceneAsset::deserialize_binary(*bytes);
+        if (!asset) return 0;
+        const Prefab prefab{asset->name, asset->entities};
+        const auto spawned = self->scenes_.instantiate_prefab(self->world_, prefab, {x, y, z},
+                                                              EntityId::null(), self->scene_context());
+        self->dispatch_script_spawns(spawned);
+        return static_cast<uint32_t>(spawned.size());
+    }
+
+    bool bridge_read_input_state(script::InputStatePacket& out) noexcept override {
+        const auto in = self->host_.input_state();
+        out.move_x = in.move_x;
+        out.move_y = in.move_y;
+        out.look_dx = in.look_dx;
+        out.look_dy = in.look_dy;
+        out.mouse_x = in.mouse_x;
+        out.mouse_y = in.mouse_y;
+        out.buttons = in.buttons_mask;
+        out.pressed = in.pressed_mask;
+        out.viz_mode_key = in.viz_mode_key;
+        return true;
+    }
+    bool bridge_action_state(std::string_view action, float& axis, bool& down, bool& pressed) noexcept override {
+        axis = self->input_actions_.axis(action);
+        down = self->input_actions_.down(action);
+        pressed = self->input_actions_.pressed(action);
+        return true;
+    }
+    void bridge_viewport(uint32_t& width, uint32_t& height) noexcept override {
+        const auto vp = self->host_.viewport();
+        width = vp.width;
+        height = vp.height;
+    }
+    bool bridge_dev_flag(std::string_view name, std::string& out) noexcept override {
+        const auto it = self->dev_flags_.find(std::string(name));
+        if (it == self->dev_flags_.end()) return false;
+        out = it->second;
+        return true;
+    }
+
+    uint32_t bridge_material(std::string_view name) noexcept override {
+        return self->materials_->resolve(name);
+    }
+    uint32_t bridge_animator_create() noexcept override { return self->animators_.create(); }
+    bool bridge_animator_add_state(uint32_t id, std::string_view state,
+                                   std::string_view clip_vfs_path, float speed, bool loop) noexcept override {
+        auto bytes = self->vfs_.read_file(clip_vfs_path);
+        if (!bytes) return false;
+        auto clip = anim::AnimationClip::deserialize(*bytes);
+        if (!clip) return false;
+        anim::AnimState st;
+        st.name = std::string(state);
+        st.clip = std::move(*clip);
+        st.speed = speed;
+        st.looping = loop;
+        return self->animators_.add_state(id, std::move(st));
+    }
+    bool bridge_animator_play(uint32_t id, std::string_view state, float blend_sec) noexcept override {
+        return self->animators_.play(id, state, blend_sec);
+    }
+
     // ResourceHandleTarget for script mesh handles
     void add_script_ref(uint32_t resource_id) noexcept override {
         if (resource_id < mesh_refs_.size()) ++mesh_refs_[resource_id];
@@ -250,6 +405,28 @@ VoidResult MoonLiteEngine::initialize() noexcept {
         return r;
     }
 
+    materials_ = std::make_unique<MaterialRegistry>(vfs_, renderer_, rhi_);
+    for (const auto& [flag_name, flag_value] : config_.dev_flags) {
+        dev_flags_[flag_name] = flag_value;
+    }
+
+    // Default HDR overlay steps the GPU particle system so scripts can emit particles with no C++.
+    // Hosts that drive the swarm / bullet systems install their own overlay via set_hdr_overlay_callback().
+    renderer_.set_hdr_overlay_callback([this](rhi::RhiDevice& dev,
+                                              rhi::RhiTextureHandle hdr_tex,
+                                              rhi::RhiTextureHandle depth_tex,
+                                              const Mat4& view_proj,
+                                              const Vec3& cam_right,
+                                              const Vec3& cam_up) {
+        if (user_hdr_overlay_cb_) {
+            user_hdr_overlay_cb_(dev, hdr_tex, depth_tex, view_proj, cam_right, cam_up);
+            return;
+        }
+        const float sim_dt = static_cast<float>(last_tick_dt_) * time_scale_;
+        renderer_.particles().set_shockwave(script_shockwave_);
+        renderer_.particles().step_and_render(dev, hdr_tex, depth_tex, view_proj, cam_right, cam_up, sim_dt);
+    });
+
     input_actions_.register_default_actions();
     log_message(LogLevel::Info, "MoonLite", "Engine initialized");
     return {};
@@ -291,6 +468,7 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
     rhi_.reset_frame_counters();
     task_graph_.tick();
     input_actions_.update(host_.input_state());
+    last_tick_dt_ = dt_seconds;
 
     const auto vp = host_.viewport();
     const uint32_t width = vp.width > 0 ? vp.width : 1280;
@@ -308,6 +486,10 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
             if (has_entry_module_) {
                 (void)luau_->call_module_function(entry_module_, "on_update", fixed_dt);
             }
+            // Coroutine scheduler + ScriptComponent behaviours advance with game time
+            (void)luau_->step_scheduler(fixed_dt);
+            update_script_components(fixed_dt);
+            elapsed_time_ += fixed_dt;
             // Synchronization point: PostUpdate
             world_.flush_commands();
             if (phase_cb_) phase_cb_(SystemPhase::PostUpdate, fixed_dt);
@@ -336,14 +518,96 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
             if (phase_cb_) phase_cb_(SystemPhase::PreRender, alpha);
             world_.flush_commands();
 
+            // Script-driven environment takes over once any script setter has been used
+            if (script_fx_active_) {
+                script_fx_.time_sec = static_cast<float>(elapsed_time_);
+                renderer_.set_scene_fx(script_fx_);
+            }
+
+            // Entity LightComponents + per-frame lights submitted by scripts / C++ hosts
+            render_lights_.clear();
+            world_.each<Transform, LightComponent>([&](EntityId, Transform& t, LightComponent& light) {
+                if ((light.flags & 1u) == 0u || render_lights_.size() >= 255) return;
+                render_lights_.push_back(render::PointLight{t.position, light.radius, light.color, light.intensity});
+            });
+            for (const auto& light : frame_lights_) {
+                if (render_lights_.size() >= 256) break;
+                render_lights_.push_back(light);
+            }
+
+            update_animators(static_cast<float>(scaled_dt));
+
             transforms_.update(world_);
-            renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, frame_lights_, width, height);
+            renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, render_lights_, width, height);
             if (config_.render_to_surface) {
                 (void)rhi_.present_surface();
             }
+            frame_lights_.clear();
             float stereo_mix[512];
             audio_.mix_and_submit(stereo_mix);
         });
+}
+
+SceneSpawnContext MoonLiteEngine::scene_context() noexcept {
+    return SceneSpawnContext{&physics_, &audio_, &animators_, materials_.get()};
+}
+
+void MoonLiteEngine::dispatch_script_spawns(std::span<const EntityId> spawned) noexcept {
+    world_.flush_commands();
+    for (EntityId id : spawned) {
+        const auto* sc = world_.try_get<ScriptComponent>(id);
+        if (!sc || (sc->flags & 1u) == 0u || sc->module[0] == '\0') continue;
+        (void)luau_->call_entity_script(sc->module, "on_spawn", id, 0.0);
+    }
+    world_.flush_commands();
+}
+
+std::vector<EntityId> MoonLiteEngine::instantiate_scene(const SceneAsset& scene, bool switch_scene) noexcept {
+    const auto ctx = scene_context();
+    auto spawned = switch_scene ? scenes_.switch_scene(world_, scene, ctx)
+                                : scenes_.load_additive(world_, scene, ctx);
+    dispatch_script_spawns(spawned);
+    return spawned;
+}
+
+bool MoonLiteEngine::load_scene_from_vfs(std::string_view vfs_path, bool switch_scene) noexcept {
+    auto bytes = vfs_.read_file(vfs_path);
+    if (!bytes) return false;
+    auto scene = SceneAsset::deserialize_binary(*bytes);
+    if (!scene) return false;
+    (void)instantiate_scene(*scene, switch_scene);
+    return true;
+}
+
+void MoonLiteEngine::update_script_components(double dt) noexcept {
+    script_entity_scratch_.clear();
+    world_.each<ScriptComponent>([&](EntityId id, ScriptComponent& sc) {
+        if ((sc.flags & 1u) == 0u || sc.module[0] == '\0') return;
+        ScriptEntityRef ref{};
+        ref.id = id;
+        std::memcpy(ref.module, sc.module, sizeof(ref.module));
+        script_entity_scratch_.push_back(ref);
+    });
+    for (const auto& ref : script_entity_scratch_) {
+        (void)luau_->call_entity_script(ref.module, "on_update", ref.id, dt);
+    }
+    world_.flush_commands();
+}
+
+void MoonLiteEngine::update_animators(float dt) noexcept {
+    world_.each<AnimatorComponent>([&](EntityId id, AnimatorComponent& animator) {
+        if ((animator.flags & 1u) == 0u) return;
+        const auto* skel = animators_.skeleton(animator.animator_id);
+        if (!skel || skel->joints.empty()) return;
+        skin_scratch_.assign(skel->joints.size(), Mat4::identity());
+        Vec3 root_delta{};
+        if (!animators_.update(animator.animator_id, dt * animator.speed, skin_scratch_, root_delta)) return;
+        renderer_.set_bone_matrices(skin_scratch_);
+        if (Transform* t = world_.try_get_mut<Transform>(id)) {
+            t->position += root_delta;
+            t->dirty = 1;
+        }
+    });
 }
 
 VoidResult MoonLiteEngine::hot_reload_script(std::string_view module_name, std::vector<std::byte> new_data) noexcept {
