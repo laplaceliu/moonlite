@@ -23,6 +23,7 @@ enum class AssetType : uint8_t {
     Texture = 1,
     Animation = 2,
     Audio = 3,
+    Material = 4,
 };
 
 enum class AssetState : uint8_t {

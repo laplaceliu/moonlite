@@ -50,6 +50,8 @@ public:
     // Returns the material id for `name`, loading "materials/<name>.mat" on first use.
     // Unknown files still yield a valid id backed by a default PBR material.
     uint32_t resolve(std::string_view name) noexcept;
+    // Resolves a material by explicit VFS path (used by GUID asset references).
+    uint32_t resolve_path(std::string_view vfs_path) noexcept;
 
     // 0 when the name has never been resolved.
     uint32_t find(std::string_view name) const noexcept;

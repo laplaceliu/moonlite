@@ -384,6 +384,8 @@ void test_snapshot_ring() {
     EC_CHECK(selection.find("\"primary\":") != std::string::npos);
     EC_CHECK(profiler.find("\"scopes\":[") != std::string::npos);
     EC_CHECK(profiler.find("\"Render\"") != std::string::npos);
+    EC_CHECK(profiler.find("\"archetypes\":[") != std::string::npos);
+    EC_CHECK(profiler.find("\"passes\":[") != std::string::npos);
     auto advanced = editor::read_snapshot_records(ring, true);
     EC_CHECK(advanced.size() == records.size());
     EC_CHECK(editor::read_snapshot_records(ring, false).empty());
@@ -420,6 +422,295 @@ void test_snapshot_ring() {
     }
     EC_CHECK(writer.dropped() > 0);
 
+    runtime.shutdown();
+}
+
+void test_play_rollback_and_commands() {
+    using namespace moonlite;
+    editor::StudioRuntimeConfig cfg{};
+    cfg.width = 320;
+    cfg.height = 180;
+    cfg.enable_jolt = true;
+    cfg.enable_scripting = true;
+    editor::StudioRuntime runtime(cfg);
+    platform::HeadlessPlatformHost host(platform::ViewportConfig{320, 180, 1.0f, "play"});
+    EC_CHECK(runtime.initialize(host).has_value());
+
+    const char* script_src =
+        "local M = {}\n"
+        "function M.on_init(e, dt)\n"
+        "    persistent.count = (persistent.count or 0) + 1\n"
+        "    for i = 1, persistent.count do\n"
+        "        local x = moonlite.spawn()\n"
+        "        moonlite.add_transform(x, vector.create(i, 2, 3))\n"
+        "    end\n"
+        "end\n"
+        "function M.on_update(e, dt)\n"
+        "    persistent.updates = (persistent.updates or 0) + 1\n"
+        "end\n"
+        "return M\n";
+    runtime.vfs().put_overlay_file(
+        "scripts/spin.luau",
+        std::vector<std::byte>(reinterpret_cast<const std::byte*>(script_src),
+                               reinterpret_cast<const std::byte*>(script_src) + std::strlen(script_src)));
+
+    editor::SceneDocument doc;
+    doc.name = "PlayScene";
+    SceneEntityTemplate floor;
+    floor.name = "Floor";
+    floor.transform.position = {0.0f, 0.0f, 0.0f};
+    floor.has_physics_body = true;
+    floor.physics_body.shape = 1;
+    floor.physics_body.motion = 0; // Static
+    floor.physics_body.half_extents = {5.0f, 0.5f, 5.0f};
+    floor.physics_body.restitution = 0.1f;
+    floor.has_audio_emitter = true;
+    floor.audio_emitter.gain = 0.5f;
+    floor.audio_emitter.frequency_hz = 330.0f;
+    floor.audio_emitter.loop = 1;
+    floor.has_script = true;
+    floor.script.module = "spin";
+    doc.entities.push_back(floor);
+    auto bytes = doc.serialize();
+    EC_CHECK(bytes.has_value());
+    EC_CHECK(runtime.open_scene(*bytes));
+    EC_CHECK(runtime.editor().hierarchy().size() == 1);
+    const auto floor_id = runtime.editor().hierarchy().front().id;
+    const auto* floor_rb = runtime.world().try_get<RigidBodyComponent>(floor_id);
+    EC_CHECK(floor_rb != nullptr);
+    if (floor_rb) {
+        EC_CHECK(std::fabs(floor_rb->half_extents.x - 5.0f) < 1e-4f);
+        EC_CHECK(floor_rb->motion == 0);
+    }
+    const auto* floor_audio = runtime.world().try_get<AudioEmitterComponent>(floor_id);
+    EC_CHECK(floor_audio != nullptr);
+    if (floor_audio) EC_CHECK(std::fabs(floor_audio->gain - 0.5f) < 1e-4f);
+    if (runtime.physics().using_jolt()) EC_CHECK(runtime.physics().body_count() == 1);
+
+    runtime.editor().select(floor_id);
+
+    // Titlebar Play/Pause/Step/Eject through the command bus.
+    EC_CHECK(runtime.commands().dispatch_json(R"([{"type":"PlayEnter","label":"Play"}])").ok);
+    EC_CHECK(runtime.is_playing());
+    EC_CHECK(runtime.editor().hierarchy().size() == 2); // on_init spawned one entity
+    EC_CHECK(runtime.commands().dispatch_json(R"([{"type":"PlayPause"}])").ok);
+    EC_CHECK(runtime.is_paused());
+    EC_CHECK(runtime.commands().dispatch_json(R"([{"type":"PlayStep"}])").ok);
+    EC_CHECK(runtime.tick(1.0 / 60.0) >= 0);
+    EC_CHECK(runtime.commands().dispatch_json(R"([{"type":"ScriptReload","module":"spin"}])").ok);
+    if (const auto* tr = runtime.world().try_get<Transform>(floor_id)) {
+        EC_CHECK(std::fabs(tr->position.y) < 1e-4f);
+    }
+    EC_CHECK(runtime.commands().dispatch_json(R"([{"type":"PlayExit","label":"Eject"}])").ok);
+    EC_CHECK(!runtime.is_playing());
+    EC_CHECK(runtime.editor().hierarchy().size() == 1);
+    const auto restored = runtime.editor().hierarchy();
+    EC_CHECK(restored.size() == 1 && restored.front().name == "Floor");
+    EC_CHECK(runtime.editor().selected_valid());
+    if (runtime.editor().selected_valid()) EC_CHECK(runtime.editor().entity_name(runtime.editor().selected()) == "Floor");
+    const auto* restored_rb = runtime.world().try_get<RigidBodyComponent>(restored.front().id);
+    EC_CHECK(restored_rb != nullptr && restored_rb->body_id != 0);
+    if (runtime.physics().using_jolt()) EC_CHECK(runtime.physics().body_count() == 1);
+    const auto* restored_audio = runtime.world().try_get<AudioEmitterComponent>(restored.front().id);
+    EC_CHECK(restored_audio != nullptr && restored_audio->emitter_id == 0);
+    if (restored_audio) EC_CHECK(std::fabs(restored_audio->gain - 0.5f) < 1e-4f);
+    EC_CHECK(runtime.commands().undo_labels().empty());
+
+    // Second Play starts from a fresh Luau VM (persistent.count reset to 1).
+    EC_CHECK(runtime.play_control(1));
+    EC_CHECK(runtime.editor().hierarchy().size() == 2);
+    EC_CHECK(runtime.play_control(0));
+    EC_CHECK(runtime.editor().hierarchy().size() == 1);
+
+    runtime.shutdown();
+}
+
+void test_asset_resolver_and_scene_refs() {
+    using namespace moonlite;
+    editor::StudioRuntimeConfig cfg{};
+    cfg.enable_scripting = false;
+    cfg.enable_jolt = false;
+    editor::StudioRuntime runtime(cfg);
+    platform::HeadlessPlatformHost host(platform::ViewportConfig{320, 180, 1.0f, "assets"});
+    EC_CHECK(runtime.initialize(host).has_value());
+
+    auto mesh_bytes = render::MeshAsset::serialize(render::MeshAsset::make_unit_cube());
+    EC_CHECK(mesh_bytes.has_value());
+    runtime.vfs().put_overlay_file("assets/meshes/cube.mesh", *mesh_bytes);
+    MaterialAssetDoc mat_doc;
+    mat_doc.name = "HeroMat";
+    mat_doc.roughness = 0.3f;
+    mat_doc.metallic = 0.7f;
+    auto mat_bytes = mat_doc.serialize();
+    EC_CHECK(mat_bytes.has_value());
+    runtime.vfs().put_overlay_file("assets/mats/hero.mat", *mat_bytes);
+
+    const std::string mesh_guid = "0123456789abcdef0123456789abcdef";
+    const std::string mat_guid = "fedcba9876543210fedcba9876543210";
+    runtime.assets().bind(mesh_guid, "assets/meshes/cube.mesh", AssetType::Mesh);
+    runtime.assets().bind(mat_guid, "assets/mats/hero.mat", AssetType::Material);
+    auto mesh_id = runtime.assets().resolve_mesh(mesh_guid);
+    EC_CHECK(mesh_id.has_value() && *mesh_id != 0);
+    auto mat_id = runtime.assets().resolve_material(mat_guid);
+    EC_CHECK(mat_id.has_value() && *mat_id != 0);
+
+    editor::SceneDocument doc;
+    SceneEntityTemplate hero;
+    hero.name = "Hero";
+    hero.has_mesh = true;
+    hero.mesh_ref.guid = mesh_guid;
+    hero.mesh_ref.path = "assets/meshes/cube.mesh";
+    hero.material_ref.guid = mat_guid;
+    hero.material_ref.path = "assets/mats/hero.mat";
+    doc.entities.push_back(hero);
+    auto bytes = doc.serialize();
+    EC_CHECK(bytes.has_value());
+    EC_CHECK(runtime.open_scene(*bytes));
+    const auto rows = runtime.editor().hierarchy();
+    EC_CHECK(rows.size() == 1);
+    if (!rows.empty()) {
+        const auto* mr = runtime.world().try_get<MeshRenderer>(rows.front().id);
+        EC_CHECK(mr != nullptr && mr->mesh_id != 0 && mr->material_id != 0);
+        const auto* refs = runtime.world().try_get<AssetRefComponent>(rows.front().id);
+        EC_CHECK(refs != nullptr);
+        if (refs) {
+            EC_CHECK(std::string(refs->mesh_guid) == mesh_guid);
+            EC_CHECK(std::string(refs->material_guid) == mat_guid);
+        }
+    }
+    auto saved = runtime.editor().capture_scene("Saved").serialize();
+    EC_CHECK(saved.has_value());
+    if (saved) {
+        auto parsed = editor::SceneDocument::deserialize(*saved);
+        EC_CHECK(parsed.has_value());
+        if (parsed && !parsed->entities.empty()) {
+            EC_CHECK(parsed->entities[0].mesh_ref.guid == mesh_guid);
+            EC_CHECK(parsed->entities[0].material_ref.guid == mat_guid);
+            EC_CHECK(parsed->entities[0].mesh.mesh_id != 0);
+        }
+    }
+
+    // Moving the asset rebinds the same GUID to the new VFS path; scene GUID resolution follows it.
+    runtime.vfs().put_overlay_file("assets/meshes/moved_cube.mesh", *mesh_bytes);
+    runtime.assets().bind(mesh_guid, "assets/meshes/moved_cube.mesh", AssetType::Mesh);
+    EC_CHECK(runtime.assets().path_for(mesh_guid) == "assets/meshes/moved_cube.mesh");
+    editor::SceneDocument moved;
+    SceneEntityTemplate hero2;
+    hero2.name = "Hero2";
+    hero2.mesh_ref.guid = mesh_guid;
+    hero2.mesh_ref.path = "assets/meshes/old.mesh";
+    moved.entities.push_back(hero2);
+    auto moved_bytes = moved.serialize();
+    EC_CHECK(moved_bytes.has_value());
+    EC_CHECK(runtime.open_scene(*moved_bytes));
+    const auto moved_rows = runtime.editor().hierarchy();
+    EC_CHECK(moved_rows.size() == 1);
+    if (!moved_rows.empty()) {
+        const auto* mr2 = runtime.world().try_get<MeshRenderer>(moved_rows.front().id);
+        EC_CHECK(mr2 != nullptr && mr2->mesh_id != 0);
+    }
+    runtime.shutdown();
+}
+
+void test_debug_session_controller() {
+    using namespace moonlite;
+    editor::StudioRuntimeConfig cfg{};
+    cfg.width = 320;
+    cfg.height = 180;
+    cfg.enable_scripting = true;
+    cfg.enable_jolt = false;
+    editor::StudioRuntime runtime(cfg);
+    platform::HeadlessPlatformHost host(platform::ViewportConfig{320, 180, 1.0f, "debug"});
+    EC_CHECK(runtime.initialize(host).has_value());
+    auto* debug = runtime.debug_session();
+    EC_CHECK(debug != nullptr);
+    if (!debug) return;
+
+    const char* dbg_src =
+        "local M = {}\n"                    // 1
+        "function M.on_init(e, dt)\n"     // 2
+        "    local a = 10\n"               // 3
+        "    persistent.init = a\n"        // 4
+        "end\n"                            // 5
+        "function M.on_update(dt)\n"      // 6
+        "    local x = 41\n"               // 7
+        "    local y = x + 1\n"            // 8
+        "    persistent.dbg = y\n"         // 9
+        "end\n"                            // 10
+        "return M\n";
+    runtime.vfs().put_overlay_file(
+        "scripts/dbg.luau",
+        std::vector<std::byte>(reinterpret_cast<const std::byte*>(dbg_src),
+                               reinterpret_cast<const std::byte*>(dbg_src) + std::strlen(dbg_src)));
+    const EntityId actor = runtime.editor().create_entity(
+        "Actor", Transform{{0, 0, 0}, Quat::identity(), {1, 1, 1}, 1});
+    (void)actor;
+
+    auto has = [](const std::vector<std::string>& msgs, std::string_view needle) {
+        for (const auto& m : msgs) {
+            if (m.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    auto init_msgs = debug->handle_request(R"({"seq":1,"type":"request","command":"initialize","arguments":{}})");
+    EC_CHECK(has(init_msgs, "\"event\":\"initialized\""));
+    auto bp_msgs = debug->handle_request(
+        R"({"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"name":"dbg.luau","path":"scripts/dbg.luau"},"breakpoints":[{"line":9}]}})");
+    EC_CHECK(has(bp_msgs, "\"verified\":true"));
+    auto launch_msgs = debug->handle_request(
+        R"({"seq":3,"type":"request","command":"launch","arguments":{"program":"scripts/dbg.luau","function":"on_update","dt":0.0166667}})");
+    EC_CHECK(has(launch_msgs, "\"success\":true"));
+    EC_CHECK(runtime.is_playing());
+    auto cfg_msgs = debug->handle_request(
+        R"({"seq":4,"type":"request","command":"configurationDone","arguments":{}})");
+    EC_CHECK(has(cfg_msgs, "\"event\":\"stopped\""));
+    EC_CHECK(has(cfg_msgs, "\"reason\":\"breakpoint\""));
+    EC_CHECK(debug->paused());
+
+    auto stack_msgs = debug->handle_request(
+        R"({"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}})");
+    EC_CHECK(has(stack_msgs, "\"line\":9"));
+    EC_CHECK(has(stack_msgs, "dbg"));
+    auto vars_msgs = debug->handle_request(
+        R"({"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1}})");
+    EC_CHECK(has(vars_msgs, "\"name\":\"dt\""));
+    EC_CHECK(has(vars_msgs, "\"value\":\"0.0166667\""));
+
+    auto cont_msgs = debug->handle_request(
+        R"({"seq":7,"type":"request","command":"continue","arguments":{"threadId":1}})");
+    EC_CHECK(has(cont_msgs, "\"event\":\"terminated\""));
+    EC_CHECK(!debug->paused());
+    auto disc_msgs = debug->handle_request(
+        R"({"seq":8,"type":"request","command":"disconnect","arguments":{}})");
+    EC_CHECK(has(disc_msgs, "\"command\":\"disconnect\""));
+    EC_CHECK(!runtime.is_playing());
+    EC_CHECK(!debug->paused());
+    EC_CHECK(runtime.editor().hierarchy().size() == 1);
+    EC_CHECK(runtime.editor().attach_script(runtime.editor().hierarchy().front().id, "dbg"));
+
+    // PIE tick-driven breakpoint: set a breakpoint before Play and poll the async stop event.
+    auto init2 = debug->handle_request(R"({"seq":9,"type":"request","command":"initialize","arguments":{}})");
+    EC_CHECK(has(init2, "\"event\":\"initialized\""));
+    (void)debug->handle_request(
+        R"({"seq":10,"type":"request","command":"setBreakpoints","arguments":{"source":{"name":"dbg.luau","path":"scripts/dbg.luau"},"breakpoints":[{"line":4}]}})");
+    EC_CHECK(runtime.play_control(1));
+    EC_CHECK(debug->paused());
+    EC_CHECK(runtime.tick(1.0 / 60.0) >= 0);
+    std::string evt;
+    bool got_event = false;
+    while (debug->poll_event(evt)) {
+        if (evt.find("\"event\":\"stopped\"") != std::string::npos &&
+            evt.find("\"reason\":\"breakpoint\"") != std::string::npos) {
+            got_event = true;
+            break;
+        }
+    }
+    EC_CHECK(got_event);
+    EC_CHECK(runtime.play_control(0));
+    EC_CHECK(!runtime.is_playing());
+    EC_CHECK(!debug->paused());
+    EC_CHECK(runtime.editor().hierarchy().size() == 1);
     runtime.shutdown();
 }
 
@@ -461,6 +752,9 @@ int main() {
     test_editor_command_bus();
     test_mscn_v2_and_prefab();
     test_snapshot_ring();
+    test_play_rollback_and_commands();
+    test_asset_resolver_and_scene_refs();
+    test_debug_session_controller();
     test_studio_runtime_headless();
     test_worker_platform_host_input();
 

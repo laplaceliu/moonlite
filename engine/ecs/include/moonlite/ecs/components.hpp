@@ -87,7 +87,11 @@ struct RigidBodyComponent {
     uint32_t shape_type{0};
     float mass{1.0f};
     uint8_t is_kinematic{0};
-    uint8_t _pad[3]{};
+    uint8_t is_sensor{0};
+    uint8_t motion{1}; // 0=Static, 1=Dynamic, 2=Kinematic
+    uint8_t _pad{0};
+    Vec3 half_extents{0.5f, 0.5f, 0.5f};
+    float restitution{0.2f};
 };
 
 struct RenderMaterial {
@@ -130,6 +134,17 @@ struct ScriptComponent {
     uint32_t flags{1}; // bit 0: enabled
 };
 
+// Stable GUID/path references attached to an entity spawned from MSCN v2 so saving /
+// play rollback preserves `.meta` asset references without a side table.
+struct AssetRefComponent {
+    char mesh_guid[33]{};
+    char mesh_path[128]{};
+    uint32_t mesh_runtime_id{0};
+    char material_guid[33]{};
+    char material_path[128]{};
+    uint32_t material_runtime_id{0};
+};
+
 static_assert(sizeof(LightComponent) == 24);
 static_assert(sizeof(AudioEmitterComponent) == 24);
 static_assert(sizeof(AnimatorComponent) == 12);
@@ -138,5 +153,6 @@ static_assert(TrivialComponent<LightComponent>);
 static_assert(TrivialComponent<AudioEmitterComponent>);
 static_assert(TrivialComponent<AnimatorComponent>);
 static_assert(TrivialComponent<ScriptComponent>);
+static_assert(TrivialComponent<AssetRefComponent>);
 
 } // namespace moonlite

@@ -16,6 +16,7 @@ std::unique_ptr<moonlite::platform::WorkerPlatformHost> g_host;
 std::unique_ptr<moonlite::editor::StudioRuntime> g_runtime;
 moonlite::editor::StudioSnapshot g_snapshot_cache;
 bool g_snapshot_valid = false;
+std::string g_last_error;
 
 } // namespace
 
@@ -83,6 +84,7 @@ EMSCRIPTEN_KEEPALIVE void ml_studio_wasm_shutdown() noexcept {
     g_runtime.reset();
     g_host.reset();
     g_snapshot_valid = false;
+    g_last_error.clear();
 }
 
 // ---- Editor core command / scene / input bridge (Phase 0 subset) ----
@@ -166,7 +168,12 @@ EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_dispatch_commands(const uint8_t* json, u
     if (!g_runtime || (!json && len > 0)) return -1;
     const std::string_view text(reinterpret_cast<const char*>(json), len);
     const auto result = g_runtime->commands().dispatch_json(text);
+    g_last_error = result.error;
     return result.ok ? 0 : -1;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* ml_studio_wasm_last_error() noexcept {
+    return g_last_error.c_str();
 }
 
 EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_get_schema(uint8_t* out, uint32_t cap,
@@ -190,6 +197,7 @@ EMSCRIPTEN_KEEPALIVE uint32_t ml_studio_wasm_schema_version() noexcept {
 EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_dispatch_commands_json(const char* json) noexcept {
     if (!g_runtime || !json) return -1;
     const auto result = g_runtime->commands().dispatch_json(json);
+    g_last_error = result.error;
     return result.ok ? 0 : -1;
 }
 
@@ -254,6 +262,50 @@ EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_undo() noexcept {
 EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_redo() noexcept {
     if (!g_runtime) return -1;
     return g_runtime->commands().redo() ? 0 : 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_asset_bind(const char* guid, const char* vfs_path,
+                                                   uint32_t type) noexcept {
+    if (!g_runtime || !guid || !vfs_path) return -1;
+    if (type > static_cast<uint32_t>(moonlite::AssetType::Material)) return -1;
+    g_runtime->assets().bind(guid, vfs_path, static_cast<moonlite::AssetType>(type));
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_asset_unbind(const char* guid) noexcept {
+    if (!g_runtime || !guid) return -1;
+    g_runtime->assets().unbind(guid);
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_debug_request(const char* json, uint32_t len, char* out,
+                                                      uint32_t cap) noexcept {
+    if (!g_runtime) return -1;
+    auto* debug = g_runtime->debug_session();
+    if (!debug) return -1;
+    if (!json && len > 0) return -1;
+    const std::string_view request(json ? json : "", len);
+    auto messages = debug->handle_request(request);
+    std::string response = "[";
+    for (size_t i = 0; i < messages.size(); ++i) {
+        if (i > 0) response.push_back(',');
+        response += messages[i];
+    }
+    response.push_back(']');
+    if (!out || cap < response.size()) return -2;
+    std::memcpy(out, response.data(), response.size());
+    return static_cast<int>(response.size());
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t ml_studio_wasm_debug_poll_event(char* out, uint32_t cap) noexcept {
+    if (!g_runtime) return 0xFFFFFFFFu;
+    auto* debug = g_runtime->debug_session();
+    if (!debug) return 0xFFFFFFFFu;
+    std::string event;
+    if (!debug->poll_event(event)) return 0u;
+    if (!out || cap < event.size()) return 0xFFFFFFFEu;
+    std::memcpy(out, event.data(), event.size());
+    return static_cast<uint32_t>(event.size());
 }
 
 } // extern "C"

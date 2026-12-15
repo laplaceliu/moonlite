@@ -5,6 +5,8 @@
 #include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/editor/asset_resolver.hpp"
+#include "moonlite/editor/debug_session_controller.hpp"
 #include "moonlite/editor/editor_command_bus.hpp"
 #include "moonlite/editor/editor_session.hpp"
 #include "moonlite/editor/studio_snapshot.hpp"
@@ -81,6 +83,13 @@ public:
     const EditorSession& editor() const noexcept { return *editor_; }
     EditorCommandBus& commands() noexcept { return *commands_; }
     const EditorCommandBus& commands() const noexcept { return *commands_; }
+    AssetResolver& assets() noexcept { return assets_; }
+    const AssetResolver& assets() const noexcept { return assets_; }
+    MaterialRegistry& materials() noexcept { return materials_; }
+    const MaterialRegistry& materials() const noexcept { return materials_; }
+    DebugSessionController* debug_session() noexcept { return debug_.get(); }
+    const DebugSessionController* debug_session() const noexcept { return debug_.get(); }
+    DebugSessionController& debug() noexcept { return *debug_; }
     SceneManager& scenes() noexcept { return scenes_; }
     render::CameraState& camera() noexcept { return camera_; }
     const render::CameraState& camera() const noexcept { return camera_; }
@@ -91,6 +100,14 @@ private:
     void update_camera(const platform::InputSnapshot& input, float dt) noexcept;
     void collect_lights() noexcept;
     void tick_scripts(double dt) noexcept;
+    void reset_luau() noexcept;
+    void rebuild_physics_from_world() noexcept;
+    void start_play_scripts() noexcept;
+    bool handle_external_command(CommandType type, const EditorCommand& cmd) noexcept;
+    Result<uint32_t> load_mesh_asset(std::string_view path) noexcept;
+    Result<uint32_t> load_material_asset(std::string_view path) noexcept;
+    Result<uint32_t> load_texture_asset(std::string_view path) noexcept;
+    void resolve_scene_assets(SceneDocument& doc) noexcept;
 
     StudioRuntimeConfig cfg_;
     TaskGraph tasks_;
@@ -100,10 +117,13 @@ private:
     std::unique_ptr<script::LuauVm> luau_;
     std::unique_ptr<EditorSession> editor_;
     std::unique_ptr<EditorCommandBus> commands_;
+    std::unique_ptr<DebugSessionController> debug_;
+    AssetResolver assets_;
 
     rhi::RhiDevice rhi_;
     rhi::RenderGraph render_graph_;
     render::ForwardPlusRenderer renderer_;
+    MaterialRegistry materials_;
     physics::PhysicsWorld physics_;
     core::FrameProfiler profiler_;
     SceneManager scenes_;

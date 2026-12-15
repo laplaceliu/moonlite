@@ -12,6 +12,17 @@
 
 namespace moonlite::editor {
 
+namespace {
+
+template <size_t N>
+void copy_ref_string(char (&dst)[N], std::string_view src) noexcept {
+    const size_t n = std::min(src.size(), N - 1);
+    std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+} // namespace
+
 // ============================================================================
 // SceneDocument
 // ============================================================================
@@ -76,6 +87,35 @@ SceneDocument SceneDocument::capture_from_world(EcsWorld& world, std::string sce
             t.has_velocity = true;
             t.velocity = *vel;
         }
+        if (const auto* rb = world.try_get<RigidBodyComponent>(id)) {
+            t.has_physics_body = true;
+            t.physics_body.shape = static_cast<uint8_t>(rb->shape_type);
+            t.physics_body.motion = rb->motion <= 2 ? rb->motion : static_cast<uint8_t>(rb->is_kinematic ? 2 : 1);
+            t.physics_body.is_sensor = rb->is_sensor;
+            t.physics_body.half_extents = rb->half_extents;
+            t.physics_body.mass = rb->mass;
+            t.physics_body.restitution = rb->restitution;
+        }
+        if (const auto* emitter = world.try_get<AudioEmitterComponent>(id)) {
+            t.has_audio_emitter = true;
+            t.audio_emitter.gain = emitter->gain;
+            t.audio_emitter.frequency_hz = emitter->frequency_hz;
+            t.audio_emitter.min_distance = emitter->min_distance;
+            t.audio_emitter.max_distance = emitter->max_distance;
+            t.audio_emitter.loop = static_cast<uint8_t>(emitter->loop != 0 ? 1 : 0);
+        }
+        if (const auto* refs = world.try_get<AssetRefComponent>(id)) {
+            if (refs->mesh_guid[0] || refs->mesh_path[0] || refs->mesh_runtime_id != 0) {
+                t.mesh_ref.guid = refs->mesh_guid;
+                t.mesh_ref.path = refs->mesh_path;
+                t.mesh_ref.runtime_id = refs->mesh_runtime_id;
+            }
+            if (refs->material_guid[0] || refs->material_path[0] || refs->material_runtime_id != 0) {
+                t.material_ref.guid = refs->material_guid;
+                t.material_ref.path = refs->material_path;
+                t.material_ref.runtime_id = refs->material_runtime_id;
+            }
+        }
         if (const auto* light = world.try_get<LightComponent>(id)) {
             t.has_light = true;
             t.light.color = light->color;
@@ -124,6 +164,29 @@ std::vector<EntityId> SceneDocument::restore_to_world_ids(EcsWorld& world) const
         if (ed.has_mesh) (void)world.add_component<MeshRenderer>(id, ed.mesh);
         if (ed.has_material) (void)world.add_component<RenderMaterial>(id, ed.material);
         if (ed.has_velocity) (void)world.add_component<Velocity>(id, ed.velocity);
+        if (ed.has_physics_body) {
+            (void)world.add_component<RigidBodyComponent>(id, RigidBodyComponent{
+                0u, ed.physics_body.shape, ed.physics_body.mass,
+                static_cast<uint8_t>(ed.physics_body.motion == 2u ? 1 : 0),
+                ed.physics_body.is_sensor, ed.physics_body.motion, 0,
+                ed.physics_body.half_extents, ed.physics_body.restitution});
+        }
+        if (ed.has_audio_emitter) {
+            (void)world.add_component<AudioEmitterComponent>(id, AudioEmitterComponent{
+                0u, ed.audio_emitter.gain, ed.audio_emitter.frequency_hz,
+                ed.audio_emitter.min_distance, ed.audio_emitter.max_distance,
+                static_cast<uint32_t>(ed.audio_emitter.loop != 0 ? 1 : 0)});
+        }
+        if (!ed.mesh_ref.empty() || !ed.material_ref.empty()) {
+            AssetRefComponent refs{};
+            copy_ref_string(refs.mesh_guid, ed.mesh_ref.guid);
+            copy_ref_string(refs.mesh_path, ed.mesh_ref.path);
+            refs.mesh_runtime_id = ed.mesh_ref.runtime_id;
+            copy_ref_string(refs.material_guid, ed.material_ref.guid);
+            copy_ref_string(refs.material_path, ed.material_ref.path);
+            refs.material_runtime_id = ed.material_ref.runtime_id;
+            (void)world.add_component<AssetRefComponent>(id, refs);
+        }
         if (ed.has_light) {
             (void)world.add_component<LightComponent>(id, LightComponent{
                 ed.light.color, ed.light.intensity, ed.light.radius, ed.light.enabled ? 1u : 0u});
@@ -660,6 +723,7 @@ bool EditorSession::enter_play() noexcept {
     if (play_.is_playing()) return false;
     pre_play_names_.clear();
     world_.each<Transform>([&](EntityId id, Transform&) { pre_play_names_.push_back(entity_name(id)); });
+    pre_play_selection_index_ = selected_scene_index();
     const bool ok = play_.enter_play(world_);
     if (ok) {
         gizmo_dragging_ = false;
@@ -681,8 +745,13 @@ bool EditorSession::exit_play_rollback() noexcept {
         for (size_t i = 0; i < ids.size() && i < pre_play_names_.size(); ++i) {
             names_[entity_key(ids[i])] = pre_play_names_[i];
         }
+        if (pre_play_selection_index_ >= 0 &&
+            static_cast<size_t>(pre_play_selection_index_) < ids.size()) {
+            selected_ = ids[static_cast<size_t>(pre_play_selection_index_)];
+        }
     }
     pre_play_names_.clear();
+    pre_play_selection_index_ = -1;
     return ok;
 }
 
@@ -713,6 +782,35 @@ SceneDocument EditorSession::capture_scene(std::string_view name) const noexcept
         if (const auto* vel = world.try_get<Velocity>(id)) {
             t.has_velocity = true;
             t.velocity = *vel;
+        }
+        if (const auto* rb = world.try_get<RigidBodyComponent>(id)) {
+            t.has_physics_body = true;
+            t.physics_body.shape = static_cast<uint8_t>(rb->shape_type);
+            t.physics_body.motion = rb->motion <= 2 ? rb->motion : static_cast<uint8_t>(rb->is_kinematic ? 2 : 1);
+            t.physics_body.is_sensor = rb->is_sensor;
+            t.physics_body.half_extents = rb->half_extents;
+            t.physics_body.mass = rb->mass;
+            t.physics_body.restitution = rb->restitution;
+        }
+        if (const auto* emitter = world.try_get<AudioEmitterComponent>(id)) {
+            t.has_audio_emitter = true;
+            t.audio_emitter.gain = emitter->gain;
+            t.audio_emitter.frequency_hz = emitter->frequency_hz;
+            t.audio_emitter.min_distance = emitter->min_distance;
+            t.audio_emitter.max_distance = emitter->max_distance;
+            t.audio_emitter.loop = static_cast<uint8_t>(emitter->loop != 0 ? 1 : 0);
+        }
+        if (const auto* refs = world.try_get<AssetRefComponent>(id)) {
+            if (refs->mesh_guid[0] || refs->mesh_path[0] || refs->mesh_runtime_id != 0) {
+                t.mesh_ref.guid = refs->mesh_guid;
+                t.mesh_ref.path = refs->mesh_path;
+                t.mesh_ref.runtime_id = refs->mesh_runtime_id;
+            }
+            if (refs->material_guid[0] || refs->material_path[0] || refs->material_runtime_id != 0) {
+                t.material_ref.guid = refs->material_guid;
+                t.material_ref.path = refs->material_path;
+                t.material_ref.runtime_id = refs->material_runtime_id;
+            }
         }
         if (const auto* light = world.try_get<LightComponent>(id)) {
             t.has_light = true;
@@ -746,6 +844,7 @@ bool EditorSession::load_scene(const SceneDocument& doc) noexcept {
     undo_.clear();
     gizmo_dragging_ = false;
     play_ = PlayModeSession{};
+    scene_kind_ = doc.kind;
     for (size_t i = 0; i < ids.size() && i < doc.entities.size(); ++i) {
         names_[entity_key(ids[i])] = doc.entities[i].name.empty()
                                          ? ("Entity_" + std::to_string(ids[i].index))
@@ -792,6 +891,9 @@ void EditorSession::restore_history_snapshot(const SceneDocument& doc,
         (void)world_.remove_component<LightComponent>(id);
         (void)world_.remove_component<AnimatorComponent>(id);
         (void)world_.remove_component<ScriptComponent>(id);
+        (void)world_.remove_component<AudioEmitterComponent>(id);
+        (void)world_.remove_component<RigidBodyComponent>(id);
+        (void)world_.remove_component<AssetRefComponent>(id);
         (void)world_.remove_component<Parent>(id);
         const auto& ed = doc.entities[i];
         Transform tr = ed.transform;
@@ -801,6 +903,29 @@ void EditorSession::restore_history_snapshot(const SceneDocument& doc,
         if (ed.has_mesh) (void)world_.add_component<MeshRenderer>(id, ed.mesh);
         if (ed.has_material) (void)world_.add_component<RenderMaterial>(id, ed.material);
         if (ed.has_velocity) (void)world_.add_component<Velocity>(id, ed.velocity);
+        if (ed.has_physics_body) {
+            (void)world_.add_component<RigidBodyComponent>(id, RigidBodyComponent{
+                0u, ed.physics_body.shape, ed.physics_body.mass,
+                static_cast<uint8_t>(ed.physics_body.motion == 2u ? 1 : 0),
+                ed.physics_body.is_sensor, ed.physics_body.motion, 0,
+                ed.physics_body.half_extents, ed.physics_body.restitution});
+        }
+        if (ed.has_audio_emitter) {
+            (void)world_.add_component<AudioEmitterComponent>(id, AudioEmitterComponent{
+                0u, ed.audio_emitter.gain, ed.audio_emitter.frequency_hz,
+                ed.audio_emitter.min_distance, ed.audio_emitter.max_distance,
+                static_cast<uint32_t>(ed.audio_emitter.loop != 0 ? 1 : 0)});
+        }
+        if (!ed.mesh_ref.empty() || !ed.material_ref.empty()) {
+            AssetRefComponent refs{};
+            copy_ref_string(refs.mesh_guid, ed.mesh_ref.guid);
+            copy_ref_string(refs.mesh_path, ed.mesh_ref.path);
+            refs.mesh_runtime_id = ed.mesh_ref.runtime_id;
+            copy_ref_string(refs.material_guid, ed.material_ref.guid);
+            copy_ref_string(refs.material_path, ed.material_ref.path);
+            refs.material_runtime_id = ed.material_ref.runtime_id;
+            (void)world_.add_component<AssetRefComponent>(id, refs);
+        }
         if (ed.has_light) {
             (void)world_.add_component<LightComponent>(id, LightComponent{
                 ed.light.color, ed.light.intensity, ed.light.radius, ed.light.enabled ? 1u : 0u});

@@ -1,4 +1,5 @@
 add_library(moonlite_runtime STATIC
+    src/asset_database.cpp
     src/asset_manager.cpp
     src/engine.cpp
     src/material_asset.cpp

@@ -1,4 +1,6 @@
 add_library(moonlite_editor_core STATIC
+    src/asset_resolver.cpp
+    src/debug_session_controller.cpp
     src/editor_core.cpp
     src/reflection_export.cpp
     src/editor_command_bus.cpp

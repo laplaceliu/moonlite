@@ -118,6 +118,8 @@ public:
     bool enter_play() noexcept;
     bool exit_play_rollback() noexcept;
     bool is_playing() const noexcept { return play_.is_playing(); }
+    PlayModeSession& play_mode() noexcept { return play_; }
+    const PlayModeSession& play_mode() const noexcept { return play_; }
 
     // Scene persistence
     SceneDocument capture_scene(std::string_view name = "Scene") const noexcept;
@@ -149,6 +151,7 @@ private:
     UndoHistory undo_;
     PlayModeSession play_;
     std::vector<std::string> pre_play_names_;
+    int32_t pre_play_selection_index_{-1};
 
     GizmoMode gizmo_mode_{GizmoMode::Translate};
     bool gizmo_dragging_{false};

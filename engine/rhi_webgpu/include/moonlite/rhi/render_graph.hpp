@@ -35,6 +35,11 @@ struct RgCompileResult {
     uint32_t logical_transient_textures{0};
 };
 
+struct RgPassTiming {
+    std::string name;
+    double cpu_ms{0.0};
+};
+
 // Declarative Render Graph:
 // - Pass read/write dependency tracking
 // - Automatic dead-pass culling (unreachable from backbuffer/external output)
@@ -60,6 +65,7 @@ public:
     }
 
     const std::vector<RgPass>& passes() const noexcept { return passes_; }
+    const std::vector<RgPassTiming>& last_pass_timings() const noexcept { return last_pass_timings_; }
 
 private:
     struct Lifetime {
@@ -83,6 +89,7 @@ private:
     std::vector<bool> scratch_pass_alive_;
     std::vector<Lifetime> scratch_lifetimes_;
     std::vector<PoolSlot> scratch_aliased_slots_;
+    std::vector<RgPassTiming> last_pass_timings_;
 };
 
 } // namespace moonlite::rhi

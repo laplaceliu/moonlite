@@ -164,6 +164,11 @@ void AssetManager::decode_entry(uint32_t id) noexcept {
         }
         break;
     }
+    case AssetType::Material: {
+        std::lock_guard lock(mutex_);
+        if (id < entries_.size() && entries_[id]) entries_[id]->state = AssetState::Failed;
+        break;
+    }
     }
 }
 

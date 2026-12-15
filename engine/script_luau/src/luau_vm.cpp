@@ -1917,11 +1917,13 @@ Result<std::vector<std::byte>> LuauVm::compile_source(std::string_view source, i
     std::memcpy(res.data(), bc, out_sz);
     std::free(bc);
 
-    // Luau signals compile errors by encoding leading byte 0 in bytecode
+    // Luau signals compile errors by encoding leading byte 0 in bytecode.
     if (!res.empty() && static_cast<uint8_t>(res[0]) == 0) {
-        log_message(LogLevel::Error, "Luau",
-                    std::string_view(reinterpret_cast<const char*>(res.data() + 1), res.size() - 1));
-        return make_error(ErrorCode::ScriptCompileError, "luau syntax/compile error");
+        const std::string message(
+            reinterpret_cast<const char*>(res.data() + 1), res.size() - 1);
+        log_message(LogLevel::Error, "Luau", message);
+        return make_error(ErrorCode::ScriptCompileError,
+                          message.empty() ? "luau syntax/compile error" : message);
     }
     return res;
 #else

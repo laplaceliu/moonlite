@@ -322,6 +322,12 @@ public:
         return out;
     }
 
+    void clear() noexcept {
+        std::lock_guard lock(mutex_);
+        events_.clear();
+        id_map_.clear();
+    }
+
 private:
     void push_manifold_event(const JPH::Body& b1, const JPH::Body& b2,
                              const JPH::ContactManifold& manifold,
@@ -509,6 +515,22 @@ void PhysicsWorld::destroy_body(uint32_t body_id) noexcept {
     rec.alive = false;
 }
 
+void PhysicsWorld::clear() noexcept {
+    if (!impl_) return;
+    JPH::BodyInterface& bi = impl_->system.GetBodyInterface();
+    for (size_t i = 1; i < impl_->bodies.size(); ++i) {
+        auto& rec = impl_->bodies[i];
+        if (!rec.alive) continue;
+        impl_->contact_listener.unregister_body(rec.jph_id);
+        bi.RemoveBody(rec.jph_id);
+        bi.DestroyBody(rec.jph_id);
+        rec.alive = false;
+    }
+    impl_->contact_listener.clear();
+    impl_->bodies.clear();
+    impl_->bodies.push_back(Impl::BodyRecord{}); // slot 0 is reserved as invalid handle
+}
+
 void PhysicsWorld::set_linear_velocity(uint32_t body_id, const Vec3& v) noexcept {
     if (body_id == 0 || body_id >= impl_->bodies.size() || !impl_->bodies[body_id].alive) return;
     impl_->system.GetBodyInterface().SetLinearVelocity(impl_->bodies[body_id].jph_id, to_jph3(v));
@@ -679,6 +701,7 @@ PhysicsWorld::PhysicsWorld(JobSystem*) noexcept : impl_(std::make_unique<Impl>()
 PhysicsWorld::~PhysicsWorld() noexcept = default;
 uint32_t PhysicsWorld::create_body(const BodyDesc&) noexcept { return 0; }
 void PhysicsWorld::destroy_body(uint32_t) noexcept {}
+void PhysicsWorld::clear() noexcept {}
 void PhysicsWorld::set_linear_velocity(uint32_t, const Vec3&) noexcept {}
 void PhysicsWorld::set_angular_velocity(uint32_t, const Vec3&) noexcept {}
 void PhysicsWorld::add_force(uint32_t, const Vec3&) noexcept {}

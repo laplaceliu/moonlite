@@ -1,4 +1,10 @@
 #include "daemon.hpp"
+#include "asset_database_service.hpp"
+
+#include "moonlite/runtime/asset_database.hpp"
+
+#include <stb_image.h>
+#include <stb_image_write.h>
 
 #include <chrono>
 #include <cstdio>
@@ -79,6 +85,7 @@ int main() {
         DAEMON_CHECK(resp.find("\"protocolVersion\":1") != std::string::npos);
         DAEMON_CHECK(resp.find("\"shader.compile\"") != std::string::npos);
         DAEMON_CHECK(resp.find("\"watch\"") != std::string::npos);
+        DAEMON_CHECK(resp.find("\"asset.importTexture\"") != std::string::npos);
     }
 
     // types.generate writes the declaration file
@@ -143,6 +150,82 @@ int main() {
         const std::string unknown = server.handle_json(
             R"({"jsonrpc":"2.0","id":7,"method":"nope.method","params":{}})");
         DAEMON_CHECK(unknown.find("-32601") != std::string::npos);
+    }
+
+    // AssetDatabase .meta GUID / BLAKE3 / thumbnail / rename behavior
+    {
+        const fs::path asset_root = root / "asset_db_workspace";
+        fs::create_directories(asset_root, ec);
+        std::vector<uint8_t> pixels(32 * 32 * 4);
+        for (size_t i = 0; i < pixels.size(); i += 4) {
+            pixels[i + 0] = 200;
+            pixels[i + 1] = 80;
+            pixels[i + 2] = 40;
+            pixels[i + 3] = 255;
+        }
+        const fs::path png_path = asset_root / "hero.png";
+        DAEMON_CHECK(stbi_write_png(png_path.string().c_str(), 32, 32, 4, pixels.data(), 32 * 4) != 0);
+
+        std::string guid;
+        {
+            moonlite::forge::AssetDatabase db(asset_root);
+            auto stats = db.scan();
+            DAEMON_CHECK(stats.total == 1);
+            DAEMON_CHECK(stats.created_meta == 1);
+            guid = db.guid_for_path(png_path);
+            DAEMON_CHECK(moonlite::asset::is_valid_asset_guid(guid));
+            const auto* rec = db.find_by_guid(guid);
+            DAEMON_CHECK(rec != nullptr);
+            if (rec) {
+                DAEMON_CHECK(rec->type == "texture.image");
+                DAEMON_CHECK(rec->blake3.size() == 64);
+                DAEMON_CHECK(fs::exists(png_path.string() + ".meta"));
+                const fs::path thumb_path = asset_root / rec->thumbnail;
+                DAEMON_CHECK(fs::exists(thumb_path));
+                int w = 0, h = 0, comp = 0;
+                stbi_uc* thumb = stbi_load(thumb_path.string().c_str(), &w, &h, &comp, 4);
+                DAEMON_CHECK(thumb != nullptr && w == 128 && h == 128);
+                if (thumb) stbi_image_free(thumb);
+            }
+            const std::string old_hash = rec ? rec->blake3 : "";
+            pixels[0] ^= 0xff;
+            DAEMON_CHECK(stbi_write_png(png_path.string().c_str(), 32, 32, 4, pixels.data(), 32 * 4) != 0);
+            bool changed = false;
+            DAEMON_CHECK(db.refresh_asset(png_path, &changed));
+            DAEMON_CHECK(changed);
+            const auto* rec2 = db.find_by_guid(guid);
+            DAEMON_CHECK(rec2 != nullptr && rec2->blake3 != old_hash);
+            DAEMON_CHECK(db.guid_for_path(png_path) == guid);
+
+            // Missing .meta can be regenerated without changing the known GUID.
+            fs::remove(png_path.string() + ".meta", ec);
+            DAEMON_CHECK(db.ensure_meta(png_path));
+            DAEMON_CHECK(fs::exists(png_path.string() + ".meta"));
+            DAEMON_CHECK(db.guid_for_path(png_path) == guid);
+
+            // PNG -> KTX2 import generates its own .meta + thumbnail.
+            auto imported = db.import_texture(png_path, asset_root / "textures");
+            DAEMON_CHECK(imported.has_value());
+            if (imported) {
+                DAEMON_CHECK(moonlite::asset::is_valid_asset_guid(imported->guid));
+                DAEMON_CHECK(imported->guid != guid);
+                DAEMON_CHECK(fs::exists(asset_root / imported->path));
+                DAEMON_CHECK(fs::exists(asset_root / (imported->path + ".meta")));
+                DAEMON_CHECK(!imported->thumbnail.empty());
+            }
+        }
+
+        // Moving an asset together with its .meta keeps the GUID resolvable at the new path.
+        fs::create_directories(asset_root / "moved", ec);
+        fs::rename(png_path, asset_root / "moved" / "renamed.png", ec);
+        DAEMON_CHECK(!ec);
+        fs::rename(png_path.string() + ".meta", (asset_root / "moved" / "renamed.png").string() + ".meta", ec);
+        DAEMON_CHECK(!ec);
+        moonlite::forge::AssetDatabase moved_db(asset_root);
+        (void)moved_db.scan();
+        const auto* moved = moved_db.find_by_guid(guid);
+        DAEMON_CHECK(moved != nullptr);
+        DAEMON_CHECK(moved_db.path_for_guid(guid) == "moved/renamed.png");
     }
 
     // daemon.shutdown

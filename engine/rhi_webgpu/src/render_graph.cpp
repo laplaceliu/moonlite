@@ -1,6 +1,7 @@
 #include "moonlite/rhi/render_graph.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <queue>
 
 namespace moonlite::rhi {
@@ -8,6 +9,7 @@ namespace moonlite::rhi {
 void RenderGraph::reset() noexcept {
     resources_.clear();
     passes_.clear();
+    last_pass_timings_.clear();
 }
 
 RgResourceId RenderGraph::create_transient_texture(RgTextureDesc desc) noexcept {
@@ -141,9 +143,15 @@ RgCompileResult RenderGraph::compile(RhiDevice& device) noexcept {
 }
 
 void RenderGraph::execute(const RgCompileResult& compiled) noexcept {
+    last_pass_timings_.clear();
+    last_pass_timings_.reserve(compiled.execution_order.size());
     for (uint32_t idx : compiled.execution_order) {
         if (idx < passes_.size() && !passes_[idx].culled && passes_[idx].execute) {
+            const auto t0 = std::chrono::steady_clock::now();
             passes_[idx].execute();
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            last_pass_timings_.push_back(RgPassTiming{passes_[idx].name, ms});
         }
     }
 }

@@ -382,6 +382,7 @@ std::string DapSession::make_json_event(std::string_view event, std::string_view
 
 void DapSession::queue_stopped_for_current_state() {
     if (!vm_ || !vm_->debug_paused()) return;
+    vm_pause_event_sent_ = true;
     const auto& st = vm_->debug_state();
     std::string reason = "pause";
     if (st.reason == DebugPauseReason::Breakpoint) reason = "breakpoint";
@@ -497,7 +498,10 @@ std::string DapSession::handle_json(std::string_view json) {
             } else {
                 queue_response(request_seq, command, true, "\"allThreadsContinued\":true");
                 if (vm_->debug_paused()) queue_stopped_for_current_state();
-                else queue_event("terminated");
+                else {
+                    vm_pause_event_sent_ = false;
+                    queue_event("terminated");
+                }
             }
         } else {
             queue_response(request_seq, command, true, "\"allThreadsContinued\":true");
@@ -512,7 +516,10 @@ std::string DapSession::handle_json(std::string_view json) {
         } else {
             queue_response(request_seq, command, true);
             if (vm_->debug_paused()) queue_stopped_for_current_state();
-            else queue_event("terminated");
+            else {
+                vm_pause_event_sent_ = false;
+                queue_event("terminated");
+            }
         }
     } else if (command == "pause") {
         vm_->debug_request_pause();
@@ -557,6 +564,7 @@ std::string DapSession::handle_json(std::string_view json) {
     } else if (command == "disconnect" || command == "terminate") {
         if (vm_) vm_->debug_abort();
         if (vm_) vm_->set_debugger_enabled(false);
+        vm_pause_event_sent_ = false;
         queue_response(request_seq, command, true);
         queue_event("terminated");
     } else if (command == "threads") {
@@ -565,12 +573,46 @@ std::string DapSession::handle_json(std::string_view json) {
                        ",\"name\":\"Luau main\"}]");
     } else if (command == "launch" || command == "attach") {
         vm_->set_debugger_enabled(true);
+        if (const JValue* module = args.find("module"); module && module->type == JValue::Type::String) {
+            launch_module_ = module->str;
+        } else if (const JValue* program = args.find("program"); program && program->type == JValue::Type::String) {
+            std::string path = program->str;
+            const auto scripts_pos = path.find("scripts/");
+            if (scripts_pos != std::string::npos) path = path.substr(scripts_pos + 8);
+            const auto slash = path.find_last_of("/\\");
+            if (slash != std::string::npos) path = path.substr(slash + 1);
+            const auto dot = path.find_last_of('.');
+            if (dot != std::string::npos) path = path.substr(0, dot);
+            launch_module_ = path;
+        }
+        if (const JValue* fn = args.find("function"); fn && fn->type == JValue::Type::String && !fn->str.empty()) {
+            launch_fn_ = fn->str;
+        }
+        if (const JValue* dt = args.find("dt"); dt && dt->type == JValue::Type::Number && dt->number > 0.0) {
+            launch_arg_dt_ = dt->number;
+        }
+        launch_configured_ = !launch_module_.empty();
         launch_requested_ = true;
+        launch_started_ = false;
+        vm_pause_event_sent_ = false;
         queue_response(request_seq, command, true);
     } else {
         queue_response(request_seq, command, false, {}, "unsupported command");
     }
 
+    std::string out;
+    drain_events(out);
+    return out;
+}
+
+std::string DapSession::poll_vm_pause_event() {
+    if (!vm_) return {};
+    if (!vm_->debug_paused()) {
+        vm_pause_event_sent_ = false;
+        return {};
+    }
+    if (vm_pause_event_sent_) return {};
+    queue_stopped_for_current_state();
     std::string out;
     drain_events(out);
     return out;

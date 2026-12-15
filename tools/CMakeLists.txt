@@ -3,6 +3,7 @@ add_subdirectory(editor_core)
 if(NOT EMSCRIPTEN)
     set(MOONLITE_FORGE_SOURCES
         forge/asset_importer.cpp
+        forge/asset_database_service.cpp
         forge/hot_reload_ws.cpp
         forge/project_scaffold.cpp
         forge/scene_editor.cpp

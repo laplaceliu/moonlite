@@ -121,6 +121,27 @@ uint32_t MaterialRegistry::resolve(std::string_view name) noexcept {
     return id;
 }
 
+uint32_t MaterialRegistry::resolve_path(std::string_view vfs_path) noexcept {
+    if (vfs_path.empty()) return 0;
+    const std::string path(vfs_path);
+    if (const auto it = path_to_id_.find(path); it != path_to_id_.end()) {
+        return it->second;
+    }
+    const std::string name = stem_of(path);
+    if (const auto it = ids_.find(name); it != ids_.end()) {
+        path_to_id_[path] = it->second;
+        (void)load_and_apply(it->second, path);
+        return it->second;
+    }
+    const uint32_t id = next_id_++;
+    ids_.emplace(name, id);
+    if (id_to_name_.size() <= id) id_to_name_.resize(id + 1);
+    id_to_name_[id] = name;
+    path_to_id_[path] = id;
+    (void)load_and_apply(id, path);
+    return id;
+}
+
 bool MaterialRegistry::apply(uint32_t id, const MaterialAssetDoc& doc) noexcept {
     if (id == 0) return false;
 

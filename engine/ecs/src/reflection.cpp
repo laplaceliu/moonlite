@@ -102,6 +102,14 @@ const FieldDesc kRigidBodyFields[] = {
      FieldType::Float, 1, 0, nullptr, 0.0f, 0.0f, 0.1f, 0u},
     {"is_kinematic", "Kinematic", static_cast<uint16_t>(offsetof(RigidBodyComponent, is_kinematic)), sizeof(uint8_t),
      FieldType::Bool, 1, 0, nullptr, 0.0f, 0.0f, 0.0f, 0u},
+    {"is_sensor", "Sensor", static_cast<uint16_t>(offsetof(RigidBodyComponent, is_sensor)), sizeof(uint8_t),
+     FieldType::Bool, 1, 0, nullptr, 0.0f, 0.0f, 0.0f, 0u},
+    {"motion", "Motion", static_cast<uint16_t>(offsetof(RigidBodyComponent, motion)), sizeof(uint8_t),
+     FieldType::Bool, 1, 0, nullptr, 0.0f, 0.0f, 0.0f, kFieldFlagHidden},
+    {"half_extents", "Half Extents", static_cast<uint16_t>(offsetof(RigidBodyComponent, half_extents)), sizeof(Vec3),
+     FieldType::Vec3, 1, 0, nullptr, 0.05f, 0.0f, 0.05f, 0u},
+    {"restitution", "Restitution", static_cast<uint16_t>(offsetof(RigidBodyComponent, restitution)), sizeof(float),
+     FieldType::Float, 1, 0, nullptr, 0.0f, 1.0f, 0.01f, 0u},
 };
 
 #undef ML_FIELD

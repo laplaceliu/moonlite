@@ -46,6 +46,10 @@ public:
     // Parses one or more framed DAP messages and returns concatenated framed replies.
     std::string handle_framed(std::string_view framed);
 
+    // Polls the VM for an asynchronous breakpoint/step stop that occurred outside a DAP
+    // request (e.g. during a Worker tick), returning zero or more framed DAP messages.
+    std::string poll_vm_pause_event();
+
     // Framing helpers.
     static std::string frame(std::string_view json);
     static Result<std::string> unframe_one(std::string_view data, size_t& consumed) noexcept;
@@ -70,6 +74,7 @@ private:
     bool launch_configured_{false};
     bool launch_requested_{false};
     bool launch_started_{false};
+    bool vm_pause_event_sent_{false};
     std::string launch_module_;
     std::string launch_fn_{"on_update"};
     double launch_arg_dt_{1.0 / 60.0};

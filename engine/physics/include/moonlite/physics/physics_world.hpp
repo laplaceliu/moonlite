@@ -108,6 +108,8 @@ public:
 
     uint32_t create_body(const BodyDesc& desc) noexcept;
     void destroy_body(uint32_t body_id) noexcept;
+    // Destroys every body and resets body slots/contact map (used by Play-Mode rollback).
+    void clear() noexcept;
     void set_linear_velocity(uint32_t body_id, const Vec3& v) noexcept;
     void set_angular_velocity(uint32_t body_id, const Vec3& w) noexcept;
     void add_force(uint32_t body_id, const Vec3& force) noexcept;

@@ -486,6 +486,20 @@ std::string default_label(const EditorCommand& cmd) noexcept {
     return "Command";
 }
 
+bool is_undoable_command(CommandType type) noexcept {
+    switch (type) {
+        case CommandType::SelectionSet:
+        case CommandType::PlayEnter:
+        case CommandType::PlayExit:
+        case CommandType::PlayPause:
+        case CommandType::PlayStep:
+        case CommandType::ScriptReload:
+            return false;
+        default:
+            return true;
+    }
+}
+
 } // namespace
 
 EditorCommandBus::EditorCommandBus(EcsWorld& world, EditorSession& editor) noexcept
@@ -613,7 +627,12 @@ bool EditorCommandBus::execute_one(const EditorCommand& cmd, std::string& error)
         return true;
     }
 
-    if (editor_.is_playing()) {
+    const bool runtime_control = cmd.type == CommandType::PlayEnter ||
+                                cmd.type == CommandType::PlayExit ||
+                                cmd.type == CommandType::PlayPause ||
+                                cmd.type == CommandType::PlayStep ||
+                                cmd.type == CommandType::ScriptReload;
+    if (editor_.is_playing() && !runtime_control) {
         error = "commands are disabled during Play mode";
         return false;
     }
@@ -770,13 +789,31 @@ bool EditorCommandBus::execute_one(const EditorCommand& cmd, std::string& error)
         case CommandType::SelectionSet:
             return true;
         case CommandType::SceneLoad:
+            error = "SceneLoad is not supported in this build";
+            return false;
         case CommandType::PlayEnter:
         case CommandType::PlayExit:
         case CommandType::PlayPause:
         case CommandType::PlayStep:
-        case CommandType::ScriptReload:
-        case CommandType::Custom:
+        case CommandType::ScriptReload: {
+            if (command_hook_) {
+                if (command_hook_(cmd.type, cmd)) return true;
+                error = "command failed: " + std::string(command_type_name(cmd.type));
+                return false;
+            }
+            if (cmd.type == CommandType::PlayEnter) {
+                if (!editor_.enter_play()) { error = "PlayEnter failed"; return false; }
+                return true;
+            }
+            if (cmd.type == CommandType::PlayExit) {
+                if (!editor_.exit_play_rollback()) { error = "PlayExit failed"; return false; }
+                return true;
+            }
             error = "unsupported command type in this build: " + std::string(command_type_name(cmd.type));
+            return false;
+        }
+        case CommandType::Custom:
+            error = "unsupported command type in this build: Custom";
             return false;
     }
     error = "unknown command";
@@ -797,7 +834,7 @@ CommandBatchResult EditorCommandBus::dispatch(const EditorCommand& cmd) noexcept
         return result;
     }
 
-    const bool record = cmd.record_undo && cmd.type != CommandType::SelectionSet;
+    const bool record = cmd.record_undo && is_undoable_command(cmd.type);
     SceneDocument before;
     std::vector<EntityId> before_ids;
     int32_t before_selection = -1;
@@ -892,6 +929,23 @@ CommandBatchResult EditorCommandBus::dispatch_json(std::string_view json_array) 
                 return result;
             }
             cmd.field = field->str;
+        }
+        if (const JsonValue* module = item.find("module")) {
+            if (!module->is_string()) {
+                result.ok = false;
+                result.error = "'module' must be string";
+                return result;
+            }
+            cmd.module = module->str;
+        }
+        if (cmd.module.empty()) {
+            if (const JsonValue* args_obj = item.find("jsonArgs")) {
+                if (args_obj->is_object()) {
+                    if (const JsonValue* module = args_obj->find("module")) {
+                        if (module->is_string()) cmd.module = module->str;
+                    }
+                }
+            }
         }
         if (const JsonValue* merge = item.find("mergeKey")) {
             if (merge->is_string()) cmd.merge_key = merge->str;

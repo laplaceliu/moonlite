@@ -5,6 +5,7 @@
 #include "moonlite/ecs/world.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,6 +46,7 @@ struct EditorCommand {
     EntityRef parent{};
     std::string component;
     std::string field;
+    std::string module;
     std::string json_args{"{}"};
     std::string merge_key;
     bool record_undo{true};
@@ -65,6 +67,11 @@ public:
 
     // Configurable merge window for tests; defaults to 300ms.
     void set_merge_window_ms(uint64_t ms) noexcept { merge_window_ms_ = ms; }
+
+    // Host hook for runtime-owned commands (PlayEnter/PlayExit/PlayPause/PlayStep/ScriptReload).
+    // Return value reports whether the command was handled successfully.
+    using CommandHook = std::function<bool(CommandType, const EditorCommand&)>;
+    void set_command_hook(CommandHook hook) noexcept { command_hook_ = std::move(hook); }
 
     // Transactions combine multiple commands into a single Undo unit.
     bool begin_transaction(std::string_view label) noexcept;
@@ -108,6 +115,7 @@ private:
     std::vector<HistoryEntry> history_;
     size_t cursor_{0};
     uint64_t merge_window_ms_{300};
+    CommandHook command_hook_;
 
     bool in_transaction_{false};
     std::string txn_label_;

@@ -2,6 +2,9 @@
 
 #include "moonlite/core/log.hpp"
 #include "moonlite/ecs/reflection.hpp"
+#include "moonlite/render/ktx2_asset.hpp"
+#include "moonlite/render/mesh_asset.hpp"
+#include "moonlite/runtime/material_asset.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -51,9 +54,29 @@ StudioRuntime::StudioRuntime(StudioRuntimeConfig cfg) noexcept
                 : nullptr),
       editor_(std::make_unique<EditorSession>(world_)),
       commands_(std::make_unique<EditorCommandBus>(world_, *editor_)),
+      materials_(vfs_, renderer_, rhi_),
       physics_(nullptr),
       width_(cfg.width ? cfg.width : 1280u),
       height_(cfg.height ? cfg.height : 720u) {
+    if (commands_) {
+        commands_->set_command_hook([this](CommandType type, const EditorCommand& cmd) {
+            return handle_external_command(type, cmd);
+        });
+    }
+    assets_.set_mesh_loader([this](std::string_view path, std::string_view) {
+        return load_mesh_asset(path);
+    });
+    assets_.set_material_loader([this](std::string_view path, std::string_view) {
+        return load_material_asset(path);
+    });
+    assets_.set_texture_loader([this](std::string_view path, std::string_view) {
+        return load_texture_asset(path);
+    });
+    if (luau_ && editor_) {
+        debug_ = std::make_unique<DebugSessionController>(*luau_, editor_->play_mode());
+        debug_->set_play_callbacks([this] { return play_control(1); },
+                                   [this] { return play_control(0); });
+    }
 }
 
 StudioRuntime::~StudioRuntime() noexcept {
@@ -159,14 +182,168 @@ void StudioRuntime::collect_lights() noexcept {
 
 void StudioRuntime::tick_scripts(double dt) noexcept {
     if (!luau_ || !editor_ || !editor_->is_playing()) return;
+    if (luau_->debug_paused()) return;
     if (auto r = luau_->step_scheduler(dt); !r) {
         // Script errors are reported through the sandboxed VM; keep the editor alive.
     }
+    if (luau_->debug_paused()) return;
     world_.each<ScriptComponent>([&](EntityId id, ScriptComponent& sc) {
+        if (luau_->debug_paused()) return;
         if ((sc.flags & 1u) == 0u || sc.module[0] == '\0') return;
         (void)luau_->call_entity_script(sc.module, "on_update", id, dt);
     });
     world_.flush_commands();
+}
+
+void StudioRuntime::reset_luau() noexcept {
+    if (!cfg_.enable_scripting) return;
+    if (debug_) debug_->reset();
+    luau_.reset();
+    luau_ = std::make_unique<script::LuauVm>(world_, vfs_, cfg_.script_config);
+    if (luau_) {
+        if (auto r = luau_->initialize(); !r) {
+            log_message(LogLevel::Warn, "StudioRuntime", r.error().message);
+        }
+        if (debug_) debug_->attach_vm(*luau_);
+    }
+}
+
+void StudioRuntime::rebuild_physics_from_world() noexcept {
+    physics_.clear();
+    if (!cfg_.enable_jolt) return;
+    world_.each<Transform, RigidBodyComponent>([&](EntityId id, Transform& tr, RigidBodyComponent& rb) {
+        physics::BodyDesc desc{};
+        desc.entity = id;
+        desc.shape = rb.shape_type <= 4u ? static_cast<physics::ShapeType>(rb.shape_type)
+                                          : physics::ShapeType::Box;
+        desc.motion = rb.motion <= 2u ? static_cast<physics::MotionType>(rb.motion)
+                                      : (rb.is_kinematic ? physics::MotionType::Kinematic
+                                                         : physics::MotionType::Dynamic);
+        desc.position = tr.position;
+        desc.rotation = tr.rotation;
+        desc.half_extents = rb.half_extents;
+        desc.mass = rb.mass;
+        desc.restitution = rb.restitution;
+        desc.is_sensor = rb.is_sensor != 0;
+        rb.body_id = physics_.create_body(desc);
+    });
+}
+
+void StudioRuntime::start_play_scripts() noexcept {
+    if (!luau_ || !editor_ || !editor_->is_playing()) return;
+    world_.each<ScriptComponent>([&](EntityId id, ScriptComponent& sc) {
+        if (luau_->debug_paused()) return;
+        if ((sc.flags & 1u) == 0u || sc.module[0] == '\0') return;
+        // on_init is optional; pure update scripts simply return NotFound.
+        (void)luau_->call_entity_script(sc.module, "on_init", id, 0.0);
+    });
+    world_.flush_commands();
+}
+
+Result<uint32_t> StudioRuntime::load_mesh_asset(std::string_view path) noexcept {
+    auto bytes = vfs_.read_file(path);
+    if (!bytes) return make_error(ErrorCode::NotFound, "mesh asset not found in VFS");
+    auto mesh = render::MeshAsset::deserialize(*bytes);
+    if (!mesh) return std::unexpected(mesh.error());
+    const uint32_t id = renderer_.register_mesh(rhi_, *mesh);
+    if (id == 0) return make_error(ErrorCode::InternalError, "failed to register mesh");
+    return id;
+}
+
+Result<uint32_t> StudioRuntime::load_material_asset(std::string_view path) noexcept {
+    if (!vfs_.exists(path)) return make_error(ErrorCode::NotFound, "material asset not found in VFS");
+    const uint32_t id = materials_.resolve_path(path);
+    if (id == 0) return make_error(ErrorCode::InternalError, "failed to resolve material");
+    return id;
+}
+
+Result<uint32_t> StudioRuntime::load_texture_asset(std::string_view path) noexcept {
+    auto bytes = vfs_.read_file(path);
+    if (!bytes) return make_error(ErrorCode::NotFound, "texture asset not found in VFS");
+    auto ktx = render::Ktx2Texture::parse(*bytes);
+    if (!ktx) return std::unexpected(ktx.error());
+    const uint32_t id = renderer_.register_ktx2_texture(rhi_, *ktx);
+    if (id == 0) return make_error(ErrorCode::InternalError, "failed to register texture");
+    return id;
+}
+
+void StudioRuntime::resolve_scene_assets(SceneDocument& doc) noexcept {
+    for (auto& ed : doc.entities) {
+        if (!ed.mesh_ref.empty()) {
+            uint32_t id = 0;
+            if (!ed.mesh_ref.guid.empty()) {
+                if (auto res = assets_.resolve_mesh(ed.mesh_ref.guid)) id = *res;
+            }
+            if (id == 0 && !ed.mesh_ref.path.empty()) {
+                if (auto res = load_mesh_asset(ed.mesh_ref.path)) id = *res;
+            }
+            if (id == 0) id = ed.mesh_ref.runtime_id;
+            if (id != 0) {
+                ed.mesh_ref.runtime_id = id;
+                ed.has_mesh = true;
+                ed.mesh.mesh_id = id;
+            }
+        }
+        if (!ed.material_ref.empty()) {
+            uint32_t id = 0;
+            if (!ed.material_ref.guid.empty()) {
+                if (auto res = assets_.resolve_material(ed.material_ref.guid)) id = *res;
+            }
+            if (id == 0 && !ed.material_ref.path.empty()) {
+                if (auto res = load_material_asset(ed.material_ref.path)) id = *res;
+            }
+            if (id == 0) id = ed.material_ref.runtime_id;
+            if (id != 0) {
+                ed.material_ref.runtime_id = id;
+                if (ed.has_mesh) {
+                    ed.mesh.material_id = id;
+                } else if (!ed.material_ref.path.empty()) {
+                    if (auto bytes = vfs_.read_file(ed.material_ref.path)) {
+                        if (auto mat = MaterialAssetDoc::deserialize(*bytes)) {
+                            ed.has_material = true;
+                            ed.material.base_color = {mat->base_color[0], mat->base_color[1], mat->base_color[2]};
+                            ed.material.alpha = mat->base_color[3];
+                            ed.material.roughness = mat->roughness;
+                            ed.material.metallic = mat->metallic;
+                        }
+                    }
+                }
+            }
+        }
+        if (ed.has_mesh && !ed.material_name.empty()) {
+            ed.mesh.material_id = materials_.resolve(ed.material_name);
+        }
+    }
+}
+
+bool StudioRuntime::handle_external_command(CommandType type, const EditorCommand& cmd) noexcept {
+    switch (type) {
+        case CommandType::PlayEnter: return play_control(1);
+        case CommandType::PlayExit: return play_control(0);
+        case CommandType::PlayPause: return play_control(2);
+        case CommandType::PlayStep: return play_control(3);
+        case CommandType::ScriptReload: {
+            if (!luau_) return false;
+            if (!cmd.module.empty()) {
+                return luau_->hot_reload_module(cmd.module).has_value();
+            }
+            std::vector<std::string> modules;
+            world_.each<ScriptComponent>([&](EntityId, ScriptComponent& sc) {
+                if (sc.module[0] == '\0') return;
+                std::string name(sc.module);
+                if (std::find(modules.begin(), modules.end(), name) == modules.end()) {
+                    modules.push_back(std::move(name));
+                }
+            });
+            bool ok = true;
+            for (const auto& module : modules) {
+                if (!luau_->hot_reload_module(module).has_value()) ok = false;
+            }
+            return ok;
+        }
+        default:
+            return false;
+    }
 }
 
 int StudioRuntime::tick(double dt_seconds) noexcept {
@@ -195,7 +372,8 @@ int StudioRuntime::tick(double dt_seconds) noexcept {
     }
 
     const bool playing = editor_ && editor_->is_playing();
-    const bool simulate = playing && (!paused_ || step_once_);
+    const bool debug_paused = luau_ && luau_->debug_paused();
+    const bool simulate = playing && (!paused_ || step_once_) && !debug_paused;
     if (simulate) {
         if (cfg_.enable_jolt) {
             physics_.step(static_cast<float>(dt), nullptr);
@@ -207,6 +385,7 @@ int StudioRuntime::tick(double dt_seconds) noexcept {
 
     transforms_.update(world_);
     collect_lights();
+    if (debug_) debug_->tick(dt);
 
     if (renderer_ready_) {
         render::EditorGizmoState gizmo{};
@@ -257,12 +436,14 @@ void StudioRuntime::resize(uint32_t width, uint32_t height) noexcept {
 
 void StudioRuntime::shutdown() noexcept {
     if (!initialized_) {
+        debug_.reset();
         luau_.reset();
         commands_.reset();
         editor_.reset();
         return;
     }
     // Destroy script VM and editor session before ECS world/VFS/storage members.
+    debug_.reset();
     luau_.reset();
     commands_.reset();
     editor_.reset();
@@ -331,9 +512,49 @@ StudioSnapshot StudioRuntime::build_snapshot() noexcept {
     snapshot.profiler_json += ",\"dtMs\":";
     append_snapshot_float(snapshot.profiler_json, frame.dt_ms > 0.0 ? frame.dt_ms : last_dt_ * 1000.0);
     snapshot.profiler_json += ",\"entities\":" + std::to_string(world_.alive_count());
-    snapshot.profiler_json += ",\"archetypes\":" + std::to_string(world_.archetype_count());
+    snapshot.profiler_json += ",\"archetypeCount\":" + std::to_string(world_.archetype_count());
+    snapshot.profiler_json += ",\"archetypes\":[";
+    const auto archetypes = world_.archetype_stats();
+    const auto& registry = ComponentRegistry::instance();
+    for (size_t i = 0; i < archetypes.size(); ++i) {
+        if (i > 0) snapshot.profiler_json.push_back(',');
+        std::string name;
+        for (size_t c = 0; c < archetypes[i].components.size(); ++c) {
+            if (c > 0) name.push_back('+');
+            const ComponentTypeInfo* info = registry.find(archetypes[i].components[c]);
+            if (info && info->name && info->name[0] != '\0') name += info->name;
+            else name += "Component";
+        }
+        snapshot.profiler_json += "{\"name\":";
+        append_snapshot_string(snapshot.profiler_json, name);
+        snapshot.profiler_json += ",\"count\":" + std::to_string(archetypes[i].entity_count) + "}";
+    }
+    snapshot.profiler_json += "]";
     snapshot.profiler_json += ",\"visibleInstances\":" + std::to_string(renderer_.last_stats().visible_instances);
     snapshot.profiler_json += ",\"executedPasses\":" + std::to_string(renderer_.last_stats().executed_passes);
+    snapshot.profiler_json += ",\"passes\":[";
+    const auto& pass_timings = render_graph_.last_pass_timings();
+    for (size_t i = 0; i < pass_timings.size(); ++i) {
+        if (i > 0) snapshot.profiler_json.push_back(',');
+        snapshot.profiler_json += "{\"name\":";
+        append_snapshot_string(snapshot.profiler_json, pass_timings[i].name);
+        snapshot.profiler_json += ",\"cpuMs\":";
+        append_snapshot_float(snapshot.profiler_json, pass_timings[i].cpu_ms);
+        snapshot.profiler_json += ",\"gpuMs\":0}";
+    }
+    snapshot.profiler_json += "]";
+    snapshot.profiler_json += ",\"scripts\":[";
+    for (size_t i = 0; i < frame.scripts.size(); ++i) {
+        if (i > 0) snapshot.profiler_json.push_back(',');
+        snapshot.profiler_json += "{\"module\":";
+        append_snapshot_string(snapshot.profiler_json, frame.scripts[i].module);
+        snapshot.profiler_json += ",\"selfMs\":";
+        append_snapshot_float(snapshot.profiler_json, frame.scripts[i].self_ms);
+        snapshot.profiler_json += ",\"totalMs\":";
+        append_snapshot_float(snapshot.profiler_json, frame.scripts[i].total_ms);
+        snapshot.profiler_json.push_back('}');
+    }
+    snapshot.profiler_json += "]";
     snapshot.profiler_json += ",\"scopes\":[";
     for (size_t i = 0; i < frame.scopes.size(); ++i) {
         if (i > 0) snapshot.profiler_json.push_back(',');
@@ -366,8 +587,13 @@ bool StudioRuntime::open_scene(std::span<const std::byte> data) noexcept {
     if (!editor_) return false;
     auto doc = SceneDocument::deserialize(data);
     if (!doc) return false;
+    resolve_scene_assets(*doc);
     const bool ok = editor_->load_scene(*doc);
-    if (ok && commands_) commands_->clear_history();
+    if (ok) {
+        rebuild_physics_from_world();
+        reset_luau();
+        if (commands_) commands_->clear_history();
+    }
     return ok;
 }
 
@@ -383,14 +609,23 @@ bool StudioRuntime::play_control(uint32_t op) noexcept {
             paused_ = false;
             step_once_ = false;
             const bool ok = editor_->exit_play_rollback();
-            if (commands_) commands_->clear_history();
+            if (ok) {
+                rebuild_physics_from_world();
+                reset_luau();
+                if (commands_) commands_->clear_history();
+            }
             return ok;
         }
         case 1: { // Play
             paused_ = false;
             step_once_ = false;
-            const bool ok = editor_->is_playing() ? true : editor_->enter_play();
-            if (ok && commands_) commands_->clear_history();
+            if (editor_->is_playing()) return true;
+            rebuild_physics_from_world();
+            const bool ok = editor_->enter_play();
+            if (ok) {
+                start_play_scripts();
+                if (commands_) commands_->clear_history();
+            }
             return ok;
         }
         case 2: // Pause

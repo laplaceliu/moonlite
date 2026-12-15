@@ -185,6 +185,21 @@ public:
     size_t quarantined_count() const noexcept { return quarantined_count_; }
     size_t archetype_count() const noexcept { return archetypes_.size(); }
 
+    struct ArchetypeStat {
+        std::vector<ComponentId> components;
+        size_t entity_count{0};
+    };
+    std::vector<ArchetypeStat> archetype_stats() const noexcept {
+        std::vector<ArchetypeStat> out;
+        out.reserve(archetypes_.size());
+        for (const Archetype& arch : archetypes_) {
+            size_t count = 0;
+            for (uint16_t c : arch.chunk_counts) count += c;
+            out.push_back(ArchetypeStat{arch.signature.ids, count});
+        }
+        return out;
+    }
+
     CommandQueue& commands() noexcept { return command_queue_; }
     const CommandQueue& commands() const noexcept { return command_queue_; }
 

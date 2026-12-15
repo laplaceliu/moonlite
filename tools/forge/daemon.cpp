@@ -1,5 +1,6 @@
 #include "daemon.hpp"
 
+#include "asset_database_service.hpp"
 #include "asset_importer.hpp"
 #include "scene_editor.hpp"
 
@@ -707,6 +708,7 @@ std::string DaemonServer::handle_json(std::string_view json) {
         return ok_response(
             "{\"protocolVersion\":1,\"engineVersion\":\"0.1.0\",\"capabilities\":["
             "\"watch\",\"shader.compile\",\"script.compile\",\"asset.importGltf\","
+            "\"asset.importTexture\",\"asset.scan\","
             "\"types.generate\",\"publish.bundle\"]}");
     }
 
@@ -776,7 +778,13 @@ std::string DaemonServer::handle_json(std::string_view json) {
         (void)get_number_member(params, "optimize", optimize);
         auto compiled = script::LuauVm::compile_source(source, static_cast<int>(optimize));
         if (!compiled) {
-            return error_response(-32003, "luau compile failed");
+            std::string msg(compiled.error().message);
+            std::string out = "{\"jsonrpc\":\"2.0\",\"id\":";
+            out += id_json;
+            out += ",\"error\":{\"code\":-32003,\"message\":";
+            append_json_string(out, msg.empty() ? "luau compile failed" : msg);
+            out += "}}";
+            return has_id ? out : std::string();
         }
         std::string res = "{\"bytecodeBase64\":";
         append_json_string(res, base64_encode(*compiled));
@@ -798,19 +806,90 @@ std::string DaemonServer::handle_json(std::string_view json) {
         if (compression_text == "bc7") compression = render::Ktx2Compression::BC7;
         else if (compression_text == "astc") compression = render::Ktx2Compression::ASTC4x4;
         else if (compression_text != "none") return error_response(-32001, "invalid compression");
-        auto summary = import_gltf_to_dir(input_path, out_dir, compression);
-        if (!summary) {
-            std::string msg(summary.error().message);
+        AssetDatabase db(default_workspace_.empty() ? out_dir : default_workspace_);
+        auto imported = db.import_gltf(fs::path(input_path), fs::path(out_dir), compression);
+        if (!imported) {
+            std::string msg(imported.error().message);
             return error_response(-32003, msg.empty() ? "glTF import failed" : msg);
         }
-        std::string res = "{\"meshes\":" + std::to_string(summary->meshes_exported) +
-                          ",\"animations\":" + std::to_string(summary->animations_exported) +
-                          ",\"textures\":" + std::to_string(summary->textures_exported) +
-                          ",\"materials\":" + std::to_string(summary->materials_exported) +
+        // Reuse the importer summary counters while exposing the new .meta/GUID outputs.
+        uint32_t meshes = 0, anims = 0, textures = 0, materials = 0;
+        for (const auto& asset : *imported) {
+            if (asset.path.size() >= 5 && asset.path.compare(asset.path.size() - 5, 5, ".mesh") == 0) ++meshes;
+            else if (asset.path.size() >= 5 && asset.path.compare(asset.path.size() - 5, 5, ".anim") == 0) ++anims;
+            else if (asset.path.size() >= 5 && asset.path.compare(asset.path.size() - 5, 5, ".ktx2") == 0) ++textures;
+            else if (asset.path.size() >= 4 && asset.path.compare(asset.path.size() - 4, 4, ".mat") == 0) ++materials;
+        }
+        std::string res = "{\"meshes\":" + std::to_string(meshes) +
+                          ",\"animations\":" + std::to_string(anims) +
+                          ",\"textures\":" + std::to_string(textures) +
+                          ",\"materials\":" + std::to_string(materials) +
                           ",\"outputFiles\":[";
-        for (size_t i = 0; i < summary->output_files.size(); ++i) {
+        for (size_t i = 0; i < imported->size(); ++i) {
             if (i > 0) res.push_back(',');
-            append_json_string(res, summary->output_files[i]);
+            append_json_string(res, (*imported)[i].path);
+        }
+        res += "],\"assets\":[";
+        for (size_t i = 0; i < imported->size(); ++i) {
+            if (i > 0) res.push_back(',');
+            const auto& asset = (*imported)[i];
+            res += "{\"path\":";
+            append_json_string(res, asset.path);
+            res += ",\"guid\":";
+            append_json_string(res, asset.guid);
+            res += ",\"thumbnail\":";
+            append_json_string(res, asset.thumbnail);
+            res += "}";
+        }
+        res += "]}";
+        return ok_response(res);
+    }
+
+    if (method == "asset.importTexture") {
+        if (!require_object_params()) return error_response(-32001, "params must be object");
+        std::string input_path;
+        std::string out_dir;
+        std::string compression_text = "none";
+        if (!get_string_member(params, "inputPath", input_path) || input_path.empty() ||
+            !get_string_member(params, "outDir", out_dir) || out_dir.empty()) {
+            return error_response(-32001, "inputPath and outDir required");
+        }
+        (void)get_string_member(params, "compression", compression_text);
+        auto compression = render::Ktx2Compression::None;
+        if (compression_text == "bc7") compression = render::Ktx2Compression::BC7;
+        else if (compression_text == "astc") compression = render::Ktx2Compression::ASTC4x4;
+        else if (compression_text != "none") return error_response(-32001, "invalid compression");
+        AssetDatabase db(default_workspace_.empty() ? out_dir : default_workspace_);
+        auto imported = db.import_texture(fs::path(input_path), fs::path(out_dir), compression);
+        if (!imported) {
+            std::string msg(imported.error().message);
+            return error_response(-32003, msg.empty() ? "texture import failed" : msg);
+        }
+        std::string res = "{\"path\":";
+        append_json_string(res, imported->path);
+        res += ",\"guid\":";
+        append_json_string(res, imported->guid);
+        res += ",\"thumbnail\":";
+        append_json_string(res, imported->thumbnail);
+        res += "}";
+        return ok_response(res);
+    }
+
+    if (method == "asset.scan") {
+        if (!require_object_params()) return error_response(-32001, "params must be object");
+        std::string root_path;
+        (void)get_string_member(params, "root", root_path);
+        if (root_path.empty()) root_path = default_workspace_;
+        if (root_path.empty()) return error_response(-32001, "root or daemon workspace required");
+        AssetDatabase db(root_path);
+        auto stats = db.scan();
+        std::string res = "{\"total\":" + std::to_string(stats.total) +
+                          ",\"createdMeta\":" + std::to_string(stats.created_meta) +
+                          ",\"updatedMeta\":" + std::to_string(stats.updated_meta) +
+                          ",\"changedGuids\":[";
+        for (size_t i = 0; i < stats.changed_guids.size(); ++i) {
+            if (i > 0) res.push_back(',');
+            append_json_string(res, stats.changed_guids[i]);
         }
         res += "]}";
         return ok_response(res);

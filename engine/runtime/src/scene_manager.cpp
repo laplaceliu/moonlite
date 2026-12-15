@@ -292,8 +292,11 @@ std::vector<EntityId> SceneManager::spawn_templates(EcsWorld& world,
 
         if (tpl.has_mesh) {
             MeshRenderer mr = tpl.mesh;
+            if (tpl.mesh_ref.runtime_id != 0) mr.mesh_id = tpl.mesh_ref.runtime_id;
             if (!tpl.material_name.empty() && ctx.materials) {
                 mr.material_id = ctx.materials->resolve(tpl.material_name);
+            } else if (tpl.material_ref.runtime_id != 0) {
+                mr.material_id = tpl.material_ref.runtime_id;
             }
             world.add_component(id, mr);
         }
@@ -327,7 +330,9 @@ std::vector<EntityId> SceneManager::spawn_templates(EcsWorld& world,
             }
             world.add_component(id, RigidBodyComponent{
                 body_id, tpl.physics_body.shape, tpl.physics_body.mass,
-                static_cast<uint8_t>(tpl.physics_body.motion == 2u ? 1 : 0), {0, 0, 0}});
+                static_cast<uint8_t>(tpl.physics_body.motion == 2u ? 1 : 0),
+                tpl.physics_body.is_sensor, tpl.physics_body.motion, 0,
+                tpl.physics_body.half_extents, tpl.physics_body.restitution});
         }
 
         if (tpl.has_audio_emitter) {
