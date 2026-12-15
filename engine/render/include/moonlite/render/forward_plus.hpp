@@ -4,6 +4,7 @@
 #include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/render/font_atlas.hpp"
 #include "moonlite/render/gpu_compute_systems.hpp"
 #include "moonlite/render/ktx2_asset.hpp"
 #include "moonlite/render/mesh_asset.hpp"
@@ -99,7 +100,8 @@ struct UiQuadCmd {
     float x{0.0f}, y{0.0f}, w{32.0f}, h{32.0f};
     float u0{0.0f}, v0{0.0f}, u1{1.0f}, v1{1.0f};
     float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    bool is_msdf{false};
+    // 0 = solid color rect, 1 = MSDF built-in ASCII atlas, 2 = RGBA/alpha TTF font atlas.
+    uint8_t text_mode{0};
 };
 
 struct RenderFrameStats {
@@ -138,6 +140,18 @@ public:
                                                   const Vec3& cam_up)>;
 
     VoidResult initialize(rhi::RhiDevice& device, bool render_to_surface = false) noexcept;
+
+    // Replaces the built-in ASCII MSDF UI font with a TrueType/OpenType atlas (including CJK
+    // glyphs rasterized on demand from the provided font file).
+    bool load_ui_font_ttf(rhi::RhiDevice& device, std::span<const std::byte> ttf_bytes,
+                          float pixel_height = 16.0f, uint32_t atlas_w = 512,
+                          uint32_t atlas_h = 512) noexcept;
+    // Loads the first available OS font (prefers a CJK-capable font on native desktop).
+    bool load_ui_font_system(rhi::RhiDevice& device, float pixel_height = 16.0f) noexcept;
+    bool ui_font_loaded() const noexcept { return ui_font_ttf_active_; }
+    const FontAtlas* ui_font_atlas() const noexcept {
+        return ui_font_ttf_active_ ? &ui_font_atlas_ : nullptr;
+    }
 
     uint32_t register_mesh(rhi::RhiDevice& device, const MeshAsset& mesh) noexcept;
     uint32_t register_ktx2_texture(rhi::RhiDevice& device, const Ktx2Texture& ktx) noexcept;
@@ -403,6 +417,10 @@ private:
     bool bones_dirty_{false};
     // Hot-reloaded WGSL overrides keyed by shader stem (see reload_shader)
     std::unordered_map<std::string, std::string> shader_overrides_;
+    FontAtlas ui_font_atlas_{};
+    bool ui_font_ttf_active_{false};
+    bool ui_font_atlas_dirty_{false};
+    float ui_font_pixel_height_{16.0f};
     RenderFrameStats last_stats_{};
 };
 

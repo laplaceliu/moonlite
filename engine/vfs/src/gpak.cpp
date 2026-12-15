@@ -497,6 +497,9 @@ Result<GpakStreamSession> GpakStreamSession::open_url(std::string_view url, uint
     });
     if (!sess) return sess;
     sess->cache_ = cache;
+    if (url_copy.rfind("http://", 0) == 0 || url_copy.rfind("https://", 0) == 0) {
+        sess->url_ = url_copy;
+    }
     return sess;
 }
 
@@ -591,6 +594,47 @@ VoidResult GpakStreamSession::fetch_essential() noexcept {
 
 TaskId GpakStreamSession::request_chunk_async(TaskGraph& tg, std::string_view path) noexcept {
     std::string pstr(path);
+#if defined(__EMSCRIPTEN__)
+    if (!url_.empty()) {
+        struct BrowserFetchState {
+            bool started{false};
+            uint32_t request_id{0};
+        };
+        auto state = std::make_shared<BrowserFetchState>();
+        return tg.add_task("Gpak.StreamChunkAsync", [this, pstr, state]() -> Result<TaskState> {
+            if (fetched_chunks_.find(pstr) != fetched_chunks_.end()) return TaskState::Completed;
+            for (const auto& e : entries_) {
+                if (e.path != pstr) continue;
+                std::vector<std::byte> raw;
+                if (!cache_ || !cache_->try_get(e.content_hash, raw) || raw.size() != e.size) {
+                    if (!state->started) {
+                        state->request_id = http_range_prefetch_start(url_, e.offset, e.size);
+                        state->started = true;
+                        if (state->request_id == 0) {
+                            return make_error(ErrorCode::IoError, "browser async range fetch failed to start");
+                        }
+                    }
+                    raw.resize(static_cast<size_t>(e.size));
+                    const HttpRangePrefetchStatus st = http_range_prefetch_poll(state->request_id, raw);
+                    if (st == HttpRangePrefetchStatus::Pending) return TaskState::Running;
+                    if (st != HttpRangePrefetchStatus::Ready) {
+                        return make_error(ErrorCode::IoError, "browser async range fetch failed");
+                    }
+                    if (raw.size() != e.size) {
+                        return make_error(ErrorCode::OutOfBounds, "browser async range returned short body");
+                    }
+                    bytes_streamed_ += raw.size();
+                    if (cache_) cache_->put(e.content_hash, raw);
+                }
+                auto dec = GpakPackage::decode_chunk_bytes(e, raw, true);
+                if (!dec) return std::unexpected(dec.error());
+                fetched_chunks_[pstr] = std::move(*dec);
+                return TaskState::Completed;
+            }
+            return make_error(ErrorCode::NotFound, "streaming chunk missing from manifest");
+        });
+    }
+#endif
     return tg.add_task("Gpak.StreamChunk", [this, pstr]() -> Result<TaskState> {
         if (fetched_chunks_.find(pstr) != fetched_chunks_.end()) return TaskState::Completed;
         for (const auto& e : entries_) {

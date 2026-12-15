@@ -72,6 +72,8 @@ struct EngineConfig {
     bool enable_script_profiling{false};
     // Generic key/value flags exposed to scripts through moonlite.dev_flag(name)
     std::vector<std::pair<std::string, std::string>> dev_flags{};
+    // Optional project-bundled TTF/OTF path (VFS-relative) used for CJK-capable UI text.
+    std::string ui_font_vfs_path{};
 };
 
 // MoonLite Engine Runtime Facade.
@@ -138,6 +140,11 @@ public:
     MaterialRegistry& materials() noexcept { return *materials_; }
     double elapsed_time() const noexcept { return elapsed_time_; }
 
+    // ---- M3 UI font / CJK glyph fallback ----
+    bool load_ui_font_ttf(std::span<const std::byte> ttf_bytes, float pixel_height = 16.0f) noexcept;
+    bool load_ui_font_system(float pixel_height = 16.0f) noexcept;
+    bool load_ui_font_from_vfs(std::string_view vfs_path, float pixel_height = 16.0f) noexcept;
+
     // ---- M4 NavMesh runtime integration ----
     bool build_navmesh_from_grid(uint32_t width, uint32_t depth, float cell_size,
                                  std::span<const uint8_t> blocked, float origin_x = 0.0f,
@@ -159,6 +166,7 @@ public:
     // ---- M5 multiplayer runtime lifecycle ----
     // Binds a UDP/WebTransport-authored server on `port` (0 = ephemeral) and returns the bound port.
     uint16_t net_host(uint16_t port) noexcept;
+    uint16_t net_host_ws(uint16_t port) noexcept;
     bool net_join(std::string_view url) noexcept;
     void net_disconnect() noexcept;
     bool net_send_input(float move_x, float move_z) noexcept;

@@ -156,6 +156,7 @@ struct MoonLiteEngine::ScriptBridge final : script::IScriptEngineBridge, script:
     }
 
     uint16_t bridge_net_host(uint16_t port) noexcept override { return self->net_host(port); }
+    uint16_t bridge_net_host_ws(uint16_t port) noexcept override { return self->net_host_ws(port); }
     bool bridge_net_join(std::string_view url) noexcept override { return self->net_join(url); }
     void bridge_net_disconnect() noexcept override { self->net_disconnect(); }
     bool bridge_net_send_input(float move_x, float move_z) noexcept override {
@@ -457,6 +458,9 @@ VoidResult MoonLiteEngine::initialize() noexcept {
     if (auto r = renderer_.initialize(rhi_, config_.render_to_surface); !r) {
         return r;
     }
+    if (config_.render_to_surface || rhi_.has_webgpu_device()) {
+        (void)renderer_.load_ui_font_system(rhi_, 16.0f);
+    }
     (void)renderer_.register_pipeline_prewarm(task_graph_, rhi_);
 
     luau_->set_mesh_pool(script_bridge_.get());
@@ -516,6 +520,9 @@ VoidResult MoonLiteEngine::boot_gpak(GpakPackage pkg) noexcept {
     if (auto r = vfs_.mount_gpak(std::move(pkg)); !r) {
         return r;
     }
+    if (!config_.ui_font_vfs_path.empty()) {
+        (void)load_ui_font_from_vfs(config_.ui_font_vfs_path);
+    }
 
     if (!entry_module_.empty()) {
         has_entry_module_ = true;
@@ -534,6 +541,9 @@ VoidResult MoonLiteEngine::boot_project_dir(std::string_view project_dir,
         return make_error(ErrorCode::InvalidArgument, "project dir required");
     }
     vfs_.mount_host_root(std::string(project_dir));
+    if (!config_.ui_font_vfs_path.empty()) {
+        (void)load_ui_font_from_vfs(config_.ui_font_vfs_path);
+    }
     entry_module_ = std::string(entry_module);
     if (entry_module_.empty()) return {};
 
@@ -706,6 +716,20 @@ bool MoonLiteEngine::load_scene_from_vfs(std::string_view vfs_path, bool switch_
     return true;
 }
 
+bool MoonLiteEngine::load_ui_font_ttf(std::span<const std::byte> ttf_bytes, float pixel_height) noexcept {
+    return renderer_.load_ui_font_ttf(rhi_, ttf_bytes, pixel_height);
+}
+
+bool MoonLiteEngine::load_ui_font_system(float pixel_height) noexcept {
+    return renderer_.load_ui_font_system(rhi_, pixel_height);
+}
+
+bool MoonLiteEngine::load_ui_font_from_vfs(std::string_view vfs_path, float pixel_height) noexcept {
+    auto bytes = vfs_.read_file(vfs_path);
+    if (!bytes) return false;
+    return renderer_.load_ui_font_ttf(rhi_, *bytes, pixel_height);
+}
+
 bool MoonLiteEngine::build_navmesh_from_grid(uint32_t width, uint32_t depth, float cell_size,
                                              std::span<const uint8_t> blocked, float origin_x,
                                              float origin_z) noexcept {
@@ -770,12 +794,36 @@ uint16_t MoonLiteEngine::net_host(uint16_t port) noexcept {
     return bound;
 }
 
+uint16_t MoonLiteEngine::net_host_ws(uint16_t port) noexcept {
+    net_disconnect();
+    auto ws = std::make_unique<net::WebSocketTransport>(true, 0);
+    if (!ws->start_server(port)) return 0;
+    const uint16_t bound = ws->bound_port();
+    net_transport_ = std::move(ws);
+    net_server_ = std::make_unique<net::NetServer>(*net_transport_, net::kMaxPlayers);
+    if (!net_server_->start(bound)) {
+        net_server_.reset();
+        net_transport_.reset();
+        return 0;
+    }
+    net_bound_port_ = bound;
+    return bound;
+}
+
 bool MoonLiteEngine::net_join(std::string_view url) noexcept {
     net_disconnect();
+    std::unique_ptr<net::NetTransport> transport;
+    if (url.rfind("ws://", 0) == 0 || url.rfind("wss://", 0) == 0) {
+        transport = std::make_unique<net::WebSocketTransport>(false, 0);
+    }
 #if defined(__EMSCRIPTEN__)
-    auto transport = std::make_unique<net::WebTransportTransport>();
+    else {
+        transport = std::make_unique<net::WebTransportTransport>();
+    }
 #else
-    auto transport = std::make_unique<net::UdpTransport>(false, 0);
+    else {
+        transport = std::make_unique<net::UdpTransport>(false, 0);
+    }
 #endif
     if (!transport->connect(url)) return false;
     net_transport_ = std::move(transport);

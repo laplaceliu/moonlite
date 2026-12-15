@@ -42,12 +42,16 @@ float median3(float r, float g, float b) {
 
 [shader("fragment")]
 float4 fs_main(UiVarying input) : SV_Target0 {
-    float3 msd = msdfAtlas.SampleLevel(uiSampler, input.uv, 0.0).rgb;
+    float4 tex = msdfAtlas.SampleLevel(uiSampler, input.uv, 0.0);
     if (input.isMsdf < 0.5) {
         return input.color;
     }
-    float sd = median3(msd.r, msd.g, msd.b);
-    float screenPxDist = max(uUi.pxRange, 2.0) * (sd - 0.5);
-    float alpha = clamp(screenPxDist + 0.5, 0.0, 1.0);
-    return float4(input.color.rgb, input.color.a * alpha);
+    if (input.isMsdf < 1.5) {
+        float sd = median3(tex.r, tex.g, tex.b);
+        float screenPxDist = max(uUi.pxRange, 2.0) * (sd - 0.5);
+        float alpha = clamp(screenPxDist + 0.5, 0.0, 1.0);
+        return float4(input.color.rgb, input.color.a * alpha);
+    }
+    // TTF glyph atlas: RGB is white coverage, alpha stores the rasterized glyph mask.
+    return float4(input.color.rgb, input.color.a * tex.a);
 }

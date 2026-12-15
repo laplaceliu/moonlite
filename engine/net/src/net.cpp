@@ -1,6 +1,7 @@
 #include "moonlite/net/net.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -9,12 +10,16 @@
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #elif defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
 #endif
+
+#include <array>
+#include <random>
 
 namespace moonlite::net {
 
@@ -74,6 +79,56 @@ EM_JS(void, ml_wt_close, (), {
         try { if (st.wt) st.wt.close(); } catch (e) {}
         st.closed = true;
         window.__mlWebTransport = null;
+    }
+});
+EM_JS(int, ml_ws_connect, (const char* url), {
+    if (typeof WebSocket === 'undefined') return 0;
+    try {
+        const ws = new WebSocket(UTF8ToString(url));
+        ws.binaryType = 'arraybuffer';
+        const st = { ws: ws, open: false, closed: false, q: [] };
+        window.__mlWsNet = st;
+        ws.onopen = () => { st.open = true; };
+        ws.onclose = () => { st.closed = true; };
+        ws.onerror = () => { st.closed = true; };
+        ws.onmessage = (e) => {
+            if (e.data instanceof ArrayBuffer && st.q.length < 512) st.q.push(new Uint8Array(e.data));
+        };
+        return 1;
+    } catch (e) {
+        return 0;
+    }
+});
+EM_JS(int, ml_ws_open, (), {
+    const st = window.__mlWsNet;
+    return (st && st.open && !st.closed) ? 1 : 0;
+});
+EM_JS(int, ml_ws_send, (int ptr, int len), {
+    const st = window.__mlWsNet;
+    if (!st || !st.open || st.closed || st.ws.readyState !== 1) return 0;
+    try {
+        const arr = new Uint8Array(len);
+        for (let i = 0; i < len; ++i) arr[i] = HEAPU8[ptr + i];
+        st.ws.send(arr);
+        return 1;
+    } catch (e) {
+        return 0;
+    }
+});
+EM_JS(int, ml_ws_recv, (int ptr, int cap), {
+    const st = window.__mlWsNet;
+    if (!st || !st.q || st.q.length === 0) return -1;
+    const arr = st.q.shift();
+    const n = Math.min(arr.length, cap);
+    HEAPU8.set(arr.subarray(0, n), ptr);
+    return n;
+});
+EM_JS(void, ml_ws_close, (), {
+    const st = window.__mlWsNet;
+    if (st) {
+        try { if (st.ws) st.ws.close(); } catch (e) {}
+        st.closed = true;
+        window.__mlWsNet = null;
     }
 });
 #endif
@@ -154,6 +209,150 @@ bool decode_header(std::span<const std::byte> data, size_t& pos, WireHeader& out
     if (!read_pod(data, pos, out)) return false;
     return out.magic == kWireMagic && out.version == kWireVersion;
 }
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+inline uint32_t ws_rotl32(uint32_t v, int n) noexcept { return (v << n) | (v >> (32 - n)); }
+
+std::array<uint8_t, 20> ws_sha1(std::string_view msg) noexcept {
+    uint32_t h0 = 0x67452301u, h1 = 0xEFCDAB89u, h2 = 0x98BADCFEu, h3 = 0x10325476u, h4 = 0xC3D2E1F0u;
+    std::vector<uint8_t> buf(msg.begin(), msg.end());
+    const uint64_t bit_len = static_cast<uint64_t>(buf.size()) * 8ULL;
+    buf.push_back(0x80u);
+    while ((buf.size() % 64) != 56) buf.push_back(0);
+    for (int i = 7; i >= 0; --i) buf.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFF));
+    for (size_t off = 0; off < buf.size(); off += 64) {
+        uint32_t w[80]{};
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (uint32_t(buf[off + i * 4]) << 24) | (uint32_t(buf[off + i * 4 + 1]) << 16) |
+                   (uint32_t(buf[off + i * 4 + 2]) << 8) | uint32_t(buf[off + i * 4 + 3]);
+        }
+        for (int i = 16; i < 80; ++i) w[i] = ws_rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f = 0, k = 0;
+            if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+            const uint32_t temp = ws_rotl32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = ws_rotl32(b, 30); b = a; a = temp;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+    std::array<uint8_t, 20> out{};
+    const uint32_t hs[5] = {h0, h1, h2, h3, h4};
+    for (int i = 0; i < 5; ++i) {
+        out[i * 4 + 0] = static_cast<uint8_t>(hs[i] >> 24);
+        out[i * 4 + 1] = static_cast<uint8_t>(hs[i] >> 16);
+        out[i * 4 + 2] = static_cast<uint8_t>(hs[i] >> 8);
+        out[i * 4 + 3] = static_cast<uint8_t>(hs[i]);
+    }
+    return out;
+}
+
+std::string ws_base64(const uint8_t* data, size_t len) noexcept {
+    static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        const uint32_t b0 = data[i];
+        const uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0;
+        const uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0;
+        const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kTbl[(triple >> 18) & 0x3F]);
+        out.push_back(kTbl[(triple >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTbl[(triple >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTbl[triple & 0x3F] : '=');
+    }
+    return out;
+}
+
+std::string ws_accept_key(std::string_view client_key) {
+    std::string combined(client_key);
+    combined += "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    const auto digest = ws_sha1(combined);
+    return ws_base64(digest.data(), digest.size());
+}
+
+bool ws_send_all(int fd, const void* data, size_t len) noexcept {
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    size_t sent = 0;
+    while (sent < len) {
+        const ssize_t n = ::send(fd, ptr + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+std::vector<uint8_t> ws_build_frame(std::span<const std::byte> payload, bool mask_client) noexcept {
+    std::vector<uint8_t> frame;
+    frame.reserve(payload.size() + 14);
+    frame.push_back(0x82u);
+    const uint8_t mask_bit = mask_client ? 0x80u : 0x00u;
+    if (payload.size() < 126) {
+        frame.push_back(mask_bit | static_cast<uint8_t>(payload.size()));
+    } else if (payload.size() <= 65535) {
+        frame.push_back(mask_bit | 126u);
+        frame.push_back(static_cast<uint8_t>((payload.size() >> 8) & 0xFF));
+        frame.push_back(static_cast<uint8_t>(payload.size() & 0xFF));
+    } else {
+        frame.push_back(mask_bit | 127u);
+        const uint64_t sz = payload.size();
+        for (int i = 7; i >= 0; --i) frame.push_back(static_cast<uint8_t>((sz >> (i * 8)) & 0xFF));
+    }
+    if (mask_client) {
+        thread_local std::mt19937 rng{std::random_device{}()};
+        const uint32_t r = rng();
+        const uint8_t mkey[4]{static_cast<uint8_t>(r & 0xFF), static_cast<uint8_t>((r >> 8) & 0xFF),
+                              static_cast<uint8_t>((r >> 16) & 0xFF), static_cast<uint8_t>((r >> 24) & 0xFF)};
+        frame.insert(frame.end(), mkey, mkey + 4);
+        for (size_t i = 0; i < payload.size(); ++i) {
+            frame.push_back(static_cast<uint8_t>(payload[i]) ^ mkey[i & 3]);
+        }
+    } else {
+        const auto* b = reinterpret_cast<const uint8_t*>(payload.data());
+        frame.insert(frame.end(), b, b + payload.size());
+    }
+    return frame;
+}
+
+void ws_parse_frames(std::vector<uint8_t>& buf, std::vector<std::vector<std::byte>>& out) noexcept {
+    size_t pos = 0;
+    while (buf.size() - pos >= 2) {
+        const uint8_t opcode = buf[pos] & 0x0Fu;
+        const uint8_t b1 = buf[pos + 1];
+        const bool masked = (b1 & 0x80u) != 0;
+        uint64_t plen = (b1 & 0x7Fu);
+        size_t hdr = 2;
+        if (plen == 126) {
+            if (buf.size() - pos < 4) break;
+            plen = (uint64_t(buf[pos + 2]) << 8) | buf[pos + 3];
+            hdr = 4;
+        } else if (plen == 127) {
+            if (buf.size() - pos < 10) break;
+            plen = 0;
+            for (int i = 0; i < 8; ++i) plen = (plen << 8) | buf[pos + 2 + i];
+            hdr = 10;
+        }
+        const size_t mask_len = masked ? 4 : 0;
+        if (buf.size() - pos < hdr + mask_len + plen) break;
+        if (opcode == 2 || opcode == 1) {
+            const uint8_t* payload = buf.data() + pos + hdr + mask_len;
+            const uint8_t* mask = masked ? buf.data() + pos + hdr : nullptr;
+            std::vector<std::byte> msg(static_cast<size_t>(plen));
+            for (size_t i = 0; i < static_cast<size_t>(plen); ++i) {
+                const uint8_t v = mask ? (payload[i] ^ mask[i & 3]) : payload[i];
+                msg[i] = static_cast<std::byte>(v);
+            }
+            out.push_back(std::move(msg));
+        }
+        pos += hdr + mask_len + static_cast<size_t>(plen);
+        if (opcode == 8) break;
+    }
+    if (pos > 0) buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(pos));
+}
+#endif
 
 } // namespace
 
@@ -756,6 +955,322 @@ bool NetClient::sample_remote(uint64_t peer_id, uint32_t now_ms, uint32_t render
         }
     }
     return find_player(snapshots_.back(), out_position);
+}
+
+// ---------------- WebSocketTransport (native RFC 6455 server/client + browser client) ----------------
+
+struct WebSocketTransport::Impl {
+    bool server{false};
+    uint64_t local_id{0};
+    bool connected{false};
+    uint16_t bound_port{0};
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    int listen_fd{-1};
+    struct ServerConn {
+        int fd{-1};
+        uint64_t peer_id{0};
+        std::vector<uint8_t> recv_buf;
+    };
+    std::vector<ServerConn> conns;
+    uint64_t next_peer_id{1};
+    int client_fd{-1};
+    std::vector<uint8_t> client_recv_buf;
+#endif
+};
+
+WebSocketTransport::WebSocketTransport(bool server, uint64_t local_peer_id) noexcept
+    : impl_(std::make_unique<Impl>()) {
+    impl_->server = server;
+    impl_->local_id = local_peer_id;
+}
+
+WebSocketTransport::~WebSocketTransport() noexcept {
+    disconnect();
+}
+
+bool WebSocketTransport::start_server(uint16_t port) noexcept {
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    if (impl_->listen_fd >= 0) return true;
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int yes = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return false;
+    }
+    sockaddr_in actual{};
+    socklen_t alen = sizeof(actual);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&actual), &alen) == 0) {
+        impl_->bound_port = ntohs(actual.sin_port);
+    }
+    if (::listen(fd, 16) != 0) {
+        ::close(fd);
+        return false;
+    }
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    impl_->listen_fd = fd;
+    impl_->connected = true;
+    return true;
+#else
+    (void)port;
+    return false;
+#endif
+}
+
+bool WebSocketTransport::connect(std::string_view url) noexcept {
+    disconnect();
+#if defined(__EMSCRIPTEN__)
+    if (url.rfind("ws://", 0) != 0 && url.rfind("wss://", 0) != 0) return false;
+    const std::string u(url);
+    impl_->connected = ml_ws_connect(u.c_str()) != 0;
+    return impl_->connected;
+#elif !defined(_WIN32)
+    if (url.rfind("ws://", 0) != 0) return false; // native wss:// requires TLS proxy
+    url.remove_prefix(5);
+    const size_t slash = url.find('/');
+    const std::string_view hostport = (slash == std::string_view::npos) ? url : url.substr(0, slash);
+    const std::string path = (slash == std::string_view::npos) ? "/" : std::string(url.substr(slash));
+    std::string host(hostport);
+    std::string port = "80";
+    if (const size_t colon = hostport.rfind(':'); colon != std::string_view::npos) {
+        host = std::string(hostport.substr(0, colon));
+        port = std::string(hostport.substr(colon + 1));
+    }
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
+    int fd = -1;
+    for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+        fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        ::close(fd);
+        fd = -1;
+    }
+    ::freeaddrinfo(res);
+    if (fd < 0) return false;
+    timeval tv{2, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    const std::string req =
+        "GET " + path + " HTTP/1.1\r\n"
+        "Host: " + std::string(hostport) + "\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if (!ws_send_all(fd, req.data(), req.size())) {
+        ::close(fd);
+        return false;
+    }
+    std::string resp;
+    char buf[1024];
+    while (resp.find("\r\n\r\n") == std::string::npos) {
+        const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+        if (r <= 0) break;
+        resp.append(buf, static_cast<size_t>(r));
+    }
+    if (resp.find("101") == std::string::npos) {
+        ::close(fd);
+        return false;
+    }
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    impl_->client_fd = fd;
+    impl_->connected = true;
+    return true;
+#else
+    (void)url;
+    return false;
+#endif
+}
+
+void WebSocketTransport::disconnect() noexcept {
+#if defined(__EMSCRIPTEN__)
+    if (impl_->connected) ml_ws_close();
+#elif !defined(_WIN32)
+    if (impl_->listen_fd >= 0) {
+        ::close(impl_->listen_fd);
+        impl_->listen_fd = -1;
+    }
+    for (auto& c : impl_->conns) {
+        if (c.fd >= 0) ::close(c.fd);
+    }
+    impl_->conns.clear();
+    if (impl_->client_fd >= 0) {
+        ::close(impl_->client_fd);
+        impl_->client_fd = -1;
+    }
+    impl_->client_recv_buf.clear();
+    impl_->next_peer_id = 1;
+#endif
+    impl_->connected = false;
+}
+
+bool WebSocketTransport::send(uint64_t peer_id, std::span<const std::byte> data, bool reliable) noexcept {
+    (void)reliable;
+    if (!impl_->connected || data.empty()) return false;
+#if defined(__EMSCRIPTEN__)
+    (void)peer_id;
+    return ml_ws_send(reinterpret_cast<int>(data.data()), static_cast<int>(data.size())) != 0;
+#elif !defined(_WIN32)
+    if (impl_->server) {
+        for (auto& c : impl_->conns) {
+            if (c.peer_id != peer_id || c.fd < 0) continue;
+            const auto frame = ws_build_frame(data, false);
+            if (!ws_send_all(c.fd, frame.data(), frame.size())) return false;
+            return true;
+        }
+        return false;
+    }
+    if (impl_->client_fd < 0) return false;
+    const auto frame = ws_build_frame(data, true);
+    return ws_send_all(impl_->client_fd, frame.data(), frame.size());
+#else
+    (void)peer_id;
+    (void)data;
+    return false;
+#endif
+}
+
+void WebSocketTransport::poll(std::vector<NetPacket>& out) noexcept {
+#if defined(__EMSCRIPTEN__)
+    if (!impl_->connected) return;
+    for (;;) {
+        std::byte buf[4096];
+        const int n = ml_ws_recv(reinterpret_cast<int>(buf), static_cast<int>(sizeof(buf)));
+        if (n < 0) break;
+        NetPacket pkt{};
+        pkt.from = 0;
+        pkt.data.assign(buf, buf + static_cast<size_t>(n));
+        out.push_back(std::move(pkt));
+    }
+#elif !defined(_WIN32)
+    if (impl_->server) {
+        if (impl_->listen_fd >= 0) {
+            for (;;) {
+                const int cfd = ::accept(impl_->listen_fd, nullptr, nullptr);
+                if (cfd < 0) break;
+                timeval tv{1, 0};
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                std::string req;
+                char buf[2048];
+                while (req.find("\r\n\r\n") == std::string::npos) {
+                    const ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+                    if (r <= 0) break;
+                    req.append(buf, static_cast<size_t>(r));
+                }
+                const size_t kpos = req.find("Sec-WebSocket-Key:");
+                if (kpos == std::string::npos) {
+                    ::close(cfd);
+                    continue;
+                }
+                size_t vstart = kpos + std::strlen("Sec-WebSocket-Key:");
+                while (vstart < req.size() && (req[vstart] == ' ' || req[vstart] == '\t')) ++vstart;
+                const size_t vend = req.find("\r\n", vstart);
+                if (vend == std::string::npos || vend <= vstart) {
+                    ::close(cfd);
+                    continue;
+                }
+                const std::string accept = ws_accept_key(std::string_view(req).substr(vstart, vend - vstart));
+                const std::string resp =
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+                if (!ws_send_all(cfd, resp.data(), resp.size())) {
+                    ::close(cfd);
+                    continue;
+                }
+                const int flags = ::fcntl(cfd, F_GETFL, 0);
+                ::fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+                Impl::ServerConn conn{};
+                conn.fd = cfd;
+                conn.peer_id = impl_->next_peer_id++;
+                impl_->conns.push_back(std::move(conn));
+            }
+        }
+        for (size_t i = 0; i < impl_->conns.size();) {
+            auto& c = impl_->conns[i];
+            bool closed = false;
+            uint8_t buf[4096];
+            for (;;) {
+                const ssize_t n = ::recv(c.fd, buf, sizeof(buf), MSG_DONTWAIT);
+                if (n > 0) {
+                    c.recv_buf.insert(c.recv_buf.end(), buf, buf + n);
+                } else if (n == 0) {
+                    closed = true;
+                    break;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    closed = true;
+                    break;
+                }
+            }
+            std::vector<std::vector<std::byte>> frames;
+            ws_parse_frames(c.recv_buf, frames);
+            for (auto& payload : frames) {
+                NetPacket pkt{};
+                pkt.from = c.peer_id;
+                pkt.data = std::move(payload);
+                out.push_back(std::move(pkt));
+            }
+            if (closed) {
+                ::close(c.fd);
+                impl_->conns.erase(impl_->conns.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+        return;
+    }
+    if (impl_->client_fd < 0) return;
+    uint8_t buf[4096];
+    for (;;) {
+        const ssize_t n = ::recv(impl_->client_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n > 0) {
+            impl_->client_recv_buf.insert(impl_->client_recv_buf.end(), buf, buf + n);
+        } else if (n == 0) {
+            impl_->connected = false;
+            break;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            impl_->connected = false;
+            break;
+        }
+    }
+    std::vector<std::vector<std::byte>> frames;
+    ws_parse_frames(impl_->client_recv_buf, frames);
+    for (auto& payload : frames) {
+        NetPacket pkt{};
+        pkt.from = 0;
+        pkt.data = std::move(payload);
+        out.push_back(std::move(pkt));
+    }
+#else
+    (void)out;
+#endif
+}
+
+bool WebSocketTransport::is_connected() const noexcept {
+    return impl_->connected;
+}
+
+uint64_t WebSocketTransport::local_peer_id() const noexcept {
+    return impl_->local_id;
+}
+
+uint16_t WebSocketTransport::bound_port() const noexcept {
+    return impl_->bound_port;
 }
 
 } // namespace moonlite::net

@@ -1,6 +1,7 @@
 #include "moonlite/render/ktx2_asset.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #if MOONLITE_HAS_ZSTD
@@ -108,6 +109,57 @@ void quantize_bc7_endpoint(const int target[4], uint8_t stored[4], uint8_t& out_
     for (int c = 0; c < 4; ++c) stored[c] = static_cast<uint8_t>(best_q[c] >> 1);
 }
 
+void quantize_bc7_endpoint_float(const float target[4], uint8_t stored[4], uint8_t& out_pbit) noexcept {
+    float best_err = 1e30f;
+    uint8_t best_stored[4]{0, 0, 0, 0};
+    uint8_t best_p = 0;
+    for (int p = 0; p < 2; ++p) {
+        uint8_t candidate[4]{};
+        float err = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            const float v = std::clamp(target[c], 0.0f, 255.0f);
+            int k = static_cast<int>(std::lround((v - static_cast<float>(p)) * 0.5f));
+            k = std::clamp(k, 0, 127);
+            candidate[c] = static_cast<uint8_t>(k);
+            const float rec = static_cast<float>((k << 1) | p);
+            const float d = v - rec;
+            err += d * d;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_p = static_cast<uint8_t>(p);
+            for (int c = 0; c < 4; ++c) best_stored[c] = candidate[c];
+        }
+    }
+    out_pbit = best_p;
+    for (int c = 0; c < 4; ++c) stored[c] = best_stored[c];
+}
+
+int bc7_choose_indices(const uint8_t pixels[16][4], const int lo8[4], const int hi8[4],
+                       uint8_t indices[16]) noexcept {
+    int total_err = 0;
+    for (int i = 0; i < 16; ++i) {
+        int best_w = 0;
+        int best_err = 0x7fffffff;
+        for (int wi = 0; wi < 16; ++wi) {
+            const int w = kBc7Weights4[wi];
+            int err = 0;
+            for (int c = 0; c < 4; ++c) {
+                const int interp = (lo8[c] * (64 - w) + hi8[c] * w + 32) >> 6;
+                const int d = static_cast<int>(pixels[i][c]) - interp;
+                err += d * d;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_w = wi;
+            }
+        }
+        indices[i] = static_cast<uint8_t>(best_w);
+        total_err += best_err;
+    }
+    return total_err;
+}
+
 void bc7_encode_block_mode6(const uint8_t pixels[16][4], uint8_t block[16]) noexcept {
     int lo[4]{255, 255, 255, 255};
     int hi[4]{0, 0, 0, 0};
@@ -127,26 +179,67 @@ void bc7_encode_block_mode6(const uint8_t pixels[16][4], uint8_t block[16]) noex
         lo8[c] = (lo7[c] << 1) | p_lo;
         hi8[c] = (hi7[c] << 1) | p_hi;
     }
-
     uint8_t indices[16]{};
-    for (int i = 0; i < 16; ++i) {
-        int best_w = 0;
-        int best_err = 0x7fffffff;
-        for (int wi = 0; wi < 16; ++wi) {
-            const int w = kBc7Weights4[wi];
-            int err = 0;
+    int best_err = bc7_choose_indices(pixels, lo8, hi8, indices);
+    uint8_t best_lo7[4]{}, best_hi7[4]{};
+    uint8_t best_p_lo = p_lo, best_p_hi = p_hi;
+    for (int c = 0; c < 4; ++c) {
+        best_lo7[c] = lo7[c];
+        best_hi7[c] = hi7[c];
+    }
+
+    // Least-squares endpoint refinement (3 iterations) with p-bit re-quantization.
+    for (int iter = 0; iter < 3; ++iter) {
+        float a00 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+        float b0[4]{}, b1[4]{};
+        for (int i = 0; i < 16; ++i) {
+            const float a = static_cast<float>(kBc7Weights4[indices[i] & 15u]) / 64.0f;
+            const float ia = 1.0f - a;
+            a00 += ia * ia;
+            a01 += ia * a;
+            a11 += a * a;
             for (int c = 0; c < 4; ++c) {
-                const int interp = (lo8[c] * (64 - w) + hi8[c] * w + 32) >> 6;
-                const int d = static_cast<int>(pixels[i][c]) - interp;
-                err += d * d;
-            }
-            if (err < best_err) {
-                best_err = err;
-                best_w = wi;
+                const float p = static_cast<float>(pixels[i][c]);
+                b0[c] += p * ia;
+                b1[c] += p * a;
             }
         }
-        indices[i] = static_cast<uint8_t>(best_w);
+        const float det = a00 * a11 - a01 * a01;
+        if (std::fabs(det) < 1e-6f) break;
+        float lo_f[4]{}, hi_f[4]{};
+        for (int c = 0; c < 4; ++c) {
+            lo_f[c] = std::clamp((b0[c] * a11 - b1[c] * a01) / det, 0.0f, 255.0f);
+            hi_f[c] = std::clamp((b1[c] * a00 - b0[c] * a01) / det, 0.0f, 255.0f);
+        }
+        uint8_t q_lo7[4]{}, q_hi7[4]{};
+        uint8_t q_p_lo = 0, q_p_hi = 0;
+        quantize_bc7_endpoint_float(lo_f, q_lo7, q_p_lo);
+        quantize_bc7_endpoint_float(hi_f, q_hi7, q_p_hi);
+        int q_lo8[4]{}, q_hi8[4]{};
+        for (int c = 0; c < 4; ++c) {
+            q_lo8[c] = (q_lo7[c] << 1) | q_p_lo;
+            q_hi8[c] = (q_hi7[c] << 1) | q_p_hi;
+        }
+        uint8_t q_indices[16]{};
+        const int q_err = bc7_choose_indices(pixels, q_lo8, q_hi8, q_indices);
+        if (q_err < best_err) {
+            best_err = q_err;
+            for (int i = 0; i < 16; ++i) indices[i] = q_indices[i];
+            for (int c = 0; c < 4; ++c) {
+                best_lo7[c] = q_lo7[c];
+                best_hi7[c] = q_hi7[c];
+            }
+            best_p_lo = q_p_lo;
+            best_p_hi = q_p_hi;
+        } else {
+            break;
+        }
     }
+
+    lo7[0] = best_lo7[0]; lo7[1] = best_lo7[1]; lo7[2] = best_lo7[2]; lo7[3] = best_lo7[3];
+    hi7[0] = best_hi7[0]; hi7[1] = best_hi7[1]; hi7[2] = best_hi7[2]; hi7[3] = best_hi7[3];
+    p_lo = best_p_lo;
+    p_hi = best_p_hi;
 
     // Anchor texel 0 stores only 3 index bits (MSB implied zero): flip when needed.
     if (indices[0] & 8u) {

@@ -265,6 +265,10 @@ struct IScriptEngineBridge {
         (void)port;
         return 0;
     }
+    virtual uint16_t bridge_net_host_ws(uint16_t port) noexcept {
+        (void)port;
+        return 0;
+    }
     virtual bool bridge_net_join(std::string_view url) noexcept {
         (void)url;
         return false;

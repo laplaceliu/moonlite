@@ -28,7 +28,7 @@ namespace {
 void print_usage() {
     std::printf(
         "Usage: moonlite_app_runner <project_dir> [--entry main] [--frames N] [--sdl] "
-        "[--hot-reload PORT] [--dev-flag name=value]...\n");
+        "[--hot-reload PORT] [--ui-font path.ttf] [--dev-flag name=value]...\n");
 }
 
 } // namespace
@@ -46,6 +46,7 @@ int main(int argc, char** argv) {
     int max_frames = 0;
     bool use_sdl = false;
     uint16_t hot_reload_port = 0;
+    std::string ui_font_path;
     std::vector<std::pair<std::string, std::string>> dev_flags;
 
     for (int i = 2; i < argc; ++i) {
@@ -57,6 +58,8 @@ int main(int argc, char** argv) {
             use_sdl = true;
         } else if (std::strcmp(argv[i], "--hot-reload") == 0 && i + 1 < argc) {
             hot_reload_port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--ui-font") == 0 && i + 1 < argc) {
+            ui_font_path = argv[++i];
         } else if (std::strcmp(argv[i], "--dev-flag") == 0 && i + 1 < argc) {
             const std::string kv = argv[++i];
             const size_t eq = kv.find('=');
@@ -75,6 +78,7 @@ int main(int argc, char** argv) {
     EngineConfig cfg;
     cfg.enable_webgpu = true;
     cfg.dev_flags = std::move(dev_flags);
+    cfg.ui_font_vfs_path = ui_font_path;
 
 #if MOONLITE_ENABLE_SDL3
     if (use_sdl) {

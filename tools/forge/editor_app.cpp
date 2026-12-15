@@ -94,6 +94,7 @@ VoidResult EditorApp::initialize(EditorOptions opts) noexcept {
         }
     }
     frame_camera_on_scene();
+    ui_.set_font_atlas(const_cast<render::FontAtlas*>(engine_->renderer().ui_font_atlas()));
     set_profiler_visible(true);
     return {};
 }

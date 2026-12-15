@@ -116,6 +116,27 @@ private:
     uint64_t local_id_{0};
 };
 
+// Reliable WebSocket transport: native POSIX RFC 6455 server/client and browser WebSocket client.
+// Enables browser clients to join a native authoritative server without requiring QUIC/WebTransport.
+class WebSocketTransport final : public NetTransport {
+public:
+    explicit WebSocketTransport(bool server = false, uint64_t local_peer_id = 0) noexcept;
+    ~WebSocketTransport() noexcept override;
+
+    bool start_server(uint16_t port) noexcept override;
+    bool connect(std::string_view url) noexcept override;
+    void disconnect() noexcept override;
+    bool send(uint64_t peer_id, std::span<const std::byte> data, bool reliable) noexcept override;
+    void poll(std::vector<NetPacket>& out) noexcept override;
+    bool is_connected() const noexcept override;
+    uint64_t local_peer_id() const noexcept override;
+    uint16_t bound_port() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // Authoritative server: up to 16 peers, input application, snapshots each tick.
 class NetServer {
 public:

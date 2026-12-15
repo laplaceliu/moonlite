@@ -1442,6 +1442,19 @@ BindResult impl_net_host(lua_State* L) noexcept {
     return 1;
 }
 
+BindResult impl_net_host_ws(lua_State* L) noexcept {
+    float port_f = 0.0f;
+    if (!read_f32(L, 1, port_f) || port_f < 0.0f || port_f > 65535.0f) {
+        return std::unexpected("net_host_ws expects port 0..65535");
+    }
+    uint16_t bound = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bound = bridge->bridge_net_host_ws(static_cast<uint16_t>(port_f));
+    }
+    lua_pushnumber(L, static_cast<double>(bound));
+    return 1;
+}
+
 BindResult impl_net_join(lua_State* L) noexcept {
     size_t len = 0;
     const char* url = lua_tolstring(L, 1, &len);
@@ -1674,6 +1687,7 @@ constexpr ApiRegEntry kMoonliteApiRegistry[] = {
     {"navmesh_walkable", luau_trampoline<impl_navmesh_walkable>, "navmesh_walkable: (x: number, z: number) -> boolean"},
     {"navmesh_path", luau_trampoline<impl_navmesh_path>, "navmesh_path: (sx: number, sy: number, sz: number, tx: number, ty: number, tz: number) -> any"},
     {"net_host", luau_trampoline<impl_net_host>, "net_host: (port: number) -> number"},
+    {"net_host_ws", luau_trampoline<impl_net_host_ws>, "net_host_ws: (port: number) -> number"},
     {"net_join", luau_trampoline<impl_net_join>, "net_join: (address: string) -> boolean"},
     {"net_disconnect", luau_trampoline<impl_net_disconnect>, "net_disconnect: () -> ()"},
     {"net_send_input", luau_trampoline<impl_net_send_input>, "net_send_input: (moveX: number, moveZ: number) -> boolean"},

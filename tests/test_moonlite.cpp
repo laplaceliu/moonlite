@@ -2987,6 +2987,16 @@ void test_m3_pbr_compression_and_ui() {
                 ML_CHECK(atlas->dynamic_glyph_count() == dyn_before + 1);
                 ML_CHECK(atlas->glyph(0x00E9) == g);
                 ML_CHECK(atlas->measure_text("caf\xC3\xA9").x > before.x);
+
+                // Engine VFS font loading path (used by bundled Web/store projects).
+                platform::HeadlessPlatformHost host;
+                EngineConfig cfg;
+                cfg.enable_webgpu = false;
+                MoonLiteEngine engine(host, cfg);
+                ML_CHECK(engine.initialize().has_value());
+                engine.vfs().put_overlay_file("fonts/ui.ttf", ttf);
+                ML_CHECK(engine.load_ui_font_from_vfs("fonts/ui.ttf", 16.0f));
+                ML_CHECK(engine.renderer().ui_font_loaded());
             }
         }
         const char* cjk_fonts[] = {
@@ -3034,6 +3044,45 @@ void test_m3_pbr_compression_and_ui() {
             }
             ML_CHECK(has_ink);
             break;
+        }
+    }
+
+    // 4b. Renderer TTF/CJK UI font pipeline: alpha glyph atlas replaces built-in MSDF ASCII table.
+    {
+        rhi::RhiDevice font_rhi;
+        render::ForwardPlusRenderer font_renderer;
+        ML_CHECK(font_renderer.initialize(font_rhi, false).has_value());
+        ML_CHECK(!font_renderer.ui_font_loaded());
+        const bool loaded = font_renderer.load_ui_font_system(font_rhi, 16.0f);
+        const std::string ui_wgsl(render::shaders::kUiOverlayWgsl);
+        ML_CHECK(ui_wgsl.find("tex_0.w") != std::string::npos);
+        if (loaded) {
+            ML_CHECK(font_renderer.ui_font_loaded());
+            const render::FontAtlas* fatlas = font_renderer.ui_font_atlas();
+            ML_CHECK(fatlas != nullptr);
+            font_renderer.queue_ui_text(8.0f, 8.0f, 1.0f, "\xE4\xB8\xAD\xE6\x96\x87 HUD", 1.0f, 1.0f, 1.0f, 1.0f);
+            if (fatlas) ML_CHECK(fatlas->dynamic_glyph_count() >= 2);
+        } else {
+            // Native Linux CI images may omit system CJK fonts; VFS-loaded project fonts still work.
+            const std::filesystem::path latin = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+            if (std::filesystem::exists(latin)) {
+                std::vector<std::byte> ttf;
+                if (std::FILE* f = std::fopen(latin.string().c_str(), "rb")) {
+                    std::fseek(f, 0, SEEK_END);
+                    const long sz = std::ftell(f);
+                    std::rewind(f);
+                    if (sz > 0) {
+                        ttf.resize(static_cast<size_t>(sz));
+                        const size_t got = std::fread(ttf.data(), 1, ttf.size(), f);
+                        if (got != ttf.size()) ttf.clear();
+                    }
+                    std::fclose(f);
+                }
+                if (!ttf.empty()) {
+                    ML_CHECK(font_renderer.load_ui_font_ttf(font_rhi, ttf, 16.0f));
+                    ML_CHECK(font_renderer.ui_font_loaded());
+                }
+            }
         }
     }
 
@@ -3855,6 +3904,7 @@ void test_m5_host_protocol_netcode_and_mods() {
             engine.luau().grant_capability("iap", true);
             engine.luau().grant_capability("multiplayer", true);
             ML_CHECK(engine.boot_project_dir(sample.string(), "main").has_value());
+            ML_CHECK(engine.scenes().scene_entity_count("RelayArena") == 14);
             for (int f = 0; f < 60; ++f) engine.tick(1.0 / 60.0);
             auto check = engine.luau().exec_source(
                 "assert(persistent.relay_ticks == 60, 'relay update ticks')\n"
@@ -3863,6 +3913,53 @@ void test_m5_host_protocol_netcode_and_mods() {
             ML_CHECK(check.has_value());
         }
     }
+
+    // 5b. Native WebSocket transport (browser-compatible reliable path): full server/client roundtrip.
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    {
+        using namespace net;
+        WebSocketTransport server_transport(true);
+        ML_CHECK(server_transport.start_server(0));
+        const uint16_t ws_port = server_transport.bound_port();
+        ML_CHECK(ws_port > 0);
+        NetServer ws_server(server_transport);
+        ML_CHECK(ws_server.start(ws_port));
+        std::atomic<bool> stop_pump{false};
+        std::thread pump([&]() {
+            while (!stop_pump.load()) {
+                ws_server.tick(1.0f / 60.0f);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        WebSocketTransport client_transport(false);
+        ML_CHECK(client_transport.connect("ws://127.0.0.1:" + std::to_string(ws_port) + "/"));
+        ML_CHECK(client_transport.is_connected());
+        NetClient ws_client(client_transport);
+        ML_CHECK(ws_client.connect(0));
+        for (int i = 0; i < 300 && ws_client.latest_snapshot() == nullptr; ++i) {
+            ws_client.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ML_CHECK(ws_client.local_peer_id() != 0);
+        ML_CHECK(ws_client.latest_snapshot() != nullptr);
+        NetInput ws_in{};
+        ws_in.dt = 1.0f / 60.0f;
+        ws_in.move_x = 1.0f;
+        ML_CHECK(ws_client.send_input(ws_in));
+        for (int i = 0; i < 300 && ws_client.last_ack_seq() == 0; ++i) {
+            ws_client.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ML_CHECK(ws_client.last_ack_seq() >= 1);
+        ML_CHECK(ws_client.predicted_local().position.x > 0.0f);
+        stop_pump.store(true);
+        pump.join();
+        ws_client.disconnect();
+        client_transport.disconnect();
+        ws_server.stop();
+        ML_CHECK(!client_transport.is_connected());
+    }
+#endif
 
     // 6. Engine multiplayer runtime + Luau net bindings: host/join/tick/inputs/players over UDP.
     {

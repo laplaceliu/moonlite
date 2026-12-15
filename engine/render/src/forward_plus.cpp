@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace moonlite::render {
 
@@ -708,7 +710,7 @@ void ForwardPlusRenderer::set_bone_matrices(std::span<const Mat4> bones) noexcep
 }
 
 void ForwardPlusRenderer::queue_ui_rect(float x, float y, float w, float h, float r, float g, float b, float a) noexcept {
-    queued_ui_quads_.push_back(UiQuadCmd{x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, {r, g, b, a}, false});
+    queued_ui_quads_.push_back(UiQuadCmd{x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, {r, g, b, a}, 0});
 }
 
 void ForwardPlusRenderer::queue_ui_text(float x, float y, float scale, std::string_view text, float r, float g, float b, float a) noexcept {
@@ -739,7 +741,24 @@ void ForwardPlusRenderer::queue_ui_text(float x, float y, float scale, std::stri
         i += n;
         if (cp == '\n') {
             pen_x = x;
-            pen_y += gh * 1.2f;
+            pen_y += ui_font_ttf_active_ ? ui_font_atlas_.line_height() * scale : gh * 1.2f;
+            continue;
+        }
+        if (ui_font_ttf_active_) {
+            const GlyphMetrics* gm = ui_font_atlas_.ensure_glyph(cp);
+            if (!gm) gm = ui_font_atlas_.ensure_glyph('?');
+            if (!gm) continue;
+            ui_font_atlas_dirty_ = true;
+            if (gm->width > 0.0f && gm->height > 0.0f) {
+                queued_ui_quads_.push_back(UiQuadCmd{
+                    pen_x + gm->x_offset * scale,
+                    pen_y + gm->y_offset * scale,
+                    gm->width * scale,
+                    gm->height * scale,
+                    gm->u0, gm->v0, gm->u1, gm->v1,
+                    {r, g, b, a}, 2});
+            }
+            pen_x += gm->advance * scale;
             continue;
         }
         // Built-in 16x6 atlas covers ASCII; CJK/non-ASCII falls back to the '?' glyph cell
@@ -751,9 +770,83 @@ void ForwardPlusRenderer::queue_ui_text(float x, float y, float scale, std::stri
         queued_ui_quads_.push_back(UiQuadCmd{
             pen_x, pen_y, gw * 0.9f, gh,
             u0, v0, u0 + (1.0f / 16.0f), v0 + (1.0f / 6.0f),
-            {r, g, b, a}, true});
+            {r, g, b, a}, 1});
         pen_x += ascii ? gw : gw * 1.3f;
     }
+}
+
+bool ForwardPlusRenderer::load_ui_font_ttf(rhi::RhiDevice& device, std::span<const std::byte> ttf_bytes,
+                                           float pixel_height, uint32_t atlas_w, uint32_t atlas_h) noexcept {
+    auto loaded = FontAtlas::load_ttf(ttf_bytes, pixel_height, atlas_w, atlas_h);
+    if (!loaded) return false;
+    ui_font_atlas_ = std::move(*loaded);
+    ui_font_pixel_height_ = pixel_height;
+    ui_font_ttf_active_ = true;
+    ui_font_atlas_dirty_ = false;
+
+    if (device.is_texture_alive(msdf_atlas_tex_)) {
+        device.destroy_texture(msdf_atlas_tex_);
+    }
+    msdf_atlas_tex_ = device.create_texture(rhi::TextureDesc{
+        "UiTtfFontAtlas", ui_font_atlas_.width(), ui_font_atlas_.height(), 1, 1,
+        rhi::TextureFormat::RGBA8Unorm, false, false, false, true});
+    (void)device.write_texture_rgba8(msdf_atlas_tex_, ui_font_atlas_.width(), ui_font_atlas_.height(),
+                                     ui_font_atlas_.rgba8());
+    if (ui_bg_) device.destroy_bind_group(ui_bg_);
+    ui_bg_ = device.create_bind_group({
+        "UiOverlayBG", ui_bgl_,
+        {
+            {0, ui_ubo_, 0, sizeof(GpuUiUniforms), {}, {}},
+            {1, {}, 0, 0, msdf_atlas_tex_, {}},
+            {2, {}, 0, 0, {}, clamp_sampler_},
+        },
+    });
+    return true;
+}
+
+bool ForwardPlusRenderer::load_ui_font_system(rhi::RhiDevice& device, float pixel_height) noexcept {
+#if defined(__EMSCRIPTEN__)
+    (void)device;
+    (void)pixel_height;
+    return false;
+#else
+    static const char* const kCandidates[] = {
+#if defined(_WIN32)
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simsun.ttc",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+#elif defined(__APPLE__)
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+#else
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-DemiLight.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+#endif
+    };
+    for (const char* path : kCandidates) {
+        std::FILE* f = std::fopen(path, "rb");
+        if (!f) continue;
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        std::rewind(f);
+        if (sz <= 0) {
+            std::fclose(f);
+            continue;
+        }
+        std::vector<std::byte> bytes(static_cast<size_t>(sz));
+        const size_t got = std::fread(bytes.data(), 1, bytes.size(), f);
+        std::fclose(f);
+        if (got != bytes.size()) continue;
+        if (load_ui_font_ttf(device, bytes, pixel_height)) return true;
+    }
+    return false;
+#endif
 }
 
 void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
@@ -1299,6 +1392,13 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     pfu.aa_params[2] = scene_fx_.taa_enabled ? 1.0f : 0.0f;
     (void)device.write_buffer(post_fx_ubo_, 0, std::as_bytes(std::span{&pfu, 1}));
 
+    // Upload newly rasterized TTF/CJK glyphs into the UI font atlas before drawing text.
+    if (ui_font_ttf_active_ && ui_font_atlas_dirty_ && device.is_texture_alive(msdf_atlas_tex_)) {
+        (void)device.write_texture_rgba8(msdf_atlas_tex_, ui_font_atlas_.width(), ui_font_atlas_.height(),
+                                         ui_font_atlas_.rgba8());
+        ui_font_atlas_dirty_ = false;
+    }
+
     // Build 2D/MSDF UI vertex/index buffers if any UI quads queued
     scratch_ui_verts_.clear();
     scratch_ui_indices_.clear();
@@ -1309,7 +1409,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         for (uint32_t q = 0; q < ui_quad_count; ++q) {
             const auto& c = queued_ui_quads_[q];
             const uint32_t base = static_cast<uint32_t>(scratch_ui_verts_.size());
-            const float mflag = c.is_msdf ? 1.0f : 0.0f;
+            const float mflag = static_cast<float>(c.text_mode);
             scratch_ui_verts_.push_back({{c.x, c.y}, mflag, {c.u0, c.v0}, {c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]}});
             scratch_ui_verts_.push_back({{c.x + c.w, c.y}, mflag, {c.u1, c.v0}, {c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]}});
             scratch_ui_verts_.push_back({{c.x + c.w, c.y + c.h}, mflag, {c.u1, c.v1}, {c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]}});

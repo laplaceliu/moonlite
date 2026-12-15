@@ -154,6 +154,7 @@ private:
     std::vector<GpakChunkEntry> entries_;
     RangeFetchFn fetcher_;
     OpfsCacheBridge* cache_{nullptr};
+    std::string url_;
     std::unordered_map<std::string, std::vector<std::byte>> fetched_chunks_;
     uint64_t bytes_streamed_{0};
     std::shared_ptr<uint64_t> network_bytes_;

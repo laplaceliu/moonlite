@@ -3,16 +3,28 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
-#elif !defined(_WIN32)
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winhttp.h>
+#else
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if MOONLITE_HAS_OPENSSL
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#endif
 #endif
 
 namespace moonlite {
@@ -116,6 +128,50 @@ EM_JS(double, ml_web_range_total_size, (const char* url), {
     return 0;
 });
 
+EM_JS(int, ml_web_range_prefetch_start, (const char* url, double off, double size), {
+    if (typeof fetch === 'undefined') return 0;
+    if (!window.__mlAsyncRanges) window.__mlAsyncRanges = { next: 1, reqs: {} };
+    const store = window.__mlAsyncRanges;
+    const id = store.next++;
+    const req = { state: 0, data: null };
+    store.reqs[id] = req;
+    try {
+        fetch(UTF8ToString(url), {
+            headers: { 'Range': 'bytes=' + off + '-' + (off + size - 1) }
+        }).then((r) => {
+            if (!r.ok && r.status !== 206) throw new Error('http ' + r.status);
+            return r.arrayBuffer();
+        }).then((buf) => {
+            req.data = new Uint8Array(buf);
+            req.state = 1;
+        }).catch(() => { req.state = 2; });
+    } catch (e) {
+        req.state = 2;
+    }
+    return id;
+});
+
+EM_JS(int, ml_web_range_prefetch_poll, (int id, void* out, int cap), {
+    const store = window.__mlAsyncRanges;
+    const req = store && store.reqs[id];
+    if (!req) return -1;
+    if (req.state === 0) return 0;
+    if (req.state === 2) {
+        delete store.reqs[id];
+        return -1;
+    }
+    const data = req.data || new Uint8Array(0);
+    const n = Math.min(data.length, cap);
+    HEAPU8.set(data.subarray(0, n), out);
+    delete store.reqs[id];
+    return n;
+});
+
+EM_JS(void, ml_web_range_prefetch_cancel, (int id), {
+    const store = window.__mlAsyncRanges;
+    if (store && store.reqs && store.reqs[id]) delete store.reqs[id];
+});
+
 #elif !defined(_WIN32)
 
 std::string lower_ascii(std::string_view s) {
@@ -161,19 +217,26 @@ std::vector<std::byte> decode_chunked_body(std::string_view body) {
 
 Result<std::vector<std::byte>> http_get_range_posix(std::string_view url, uint64_t offset,
                                                     uint64_t size, uint64_t* out_total) noexcept {
-    if (!starts_with(url, "http://")) {
-        return make_error(ErrorCode::UnsupportedVersion, "only HTTP range URLs are supported natively");
+    const bool https = starts_with(url, "https://");
+    if (!https && !starts_with(url, "http://")) {
+        return make_error(ErrorCode::UnsupportedVersion, "only HTTP(S) range URLs are supported natively");
     }
-    const size_t host_begin = 7;
+#if !MOONLITE_HAS_OPENSSL
+    if (https) {
+        return make_error(ErrorCode::UnsupportedVersion, "HTTPS range support requires OpenSSL");
+    }
+#endif
+    const size_t host_begin = https ? 8 : 7;
     const size_t path_begin = url.find('/', host_begin);
-    const std::string_view hostport =
+    const std::string_view hostport_view =
         (path_begin == std::string_view::npos) ? url.substr(host_begin) : url.substr(host_begin, path_begin - host_begin);
+    const std::string hostport(hostport_view);
     const std::string path = (path_begin == std::string_view::npos) ? "/" : std::string(url.substr(path_begin));
     std::string host(hostport);
-    std::string port = "80";
+    std::string port = https ? "443" : "80";
     if (const size_t colon = hostport.rfind(':'); colon != std::string_view::npos) {
-        host = std::string(hostport.substr(0, colon));
-        port = std::string(hostport.substr(colon + 1));
+        host = hostport.substr(0, colon);
+        port = hostport.substr(colon + 1);
     }
 
     addrinfo hints{};
@@ -195,30 +258,93 @@ Result<std::vector<std::byte>> http_get_range_posix(std::string_view url, uint64
     if (fd < 0) return make_error(ErrorCode::IoError, "HTTP range connect failed");
 
     std::string req;
-    req += "GET " + path + " HTTP/1.0\r\n";
-    req += "Host: " + host + "\r\n";
+    req += "GET " + path + " HTTP/1.1\r\n";
+    req += "Host: " + hostport + "\r\n";
     req += "Range: bytes=" + std::to_string(offset) + "-" + std::to_string(offset + size - 1) + "\r\n";
     req += "Accept-Encoding: identity\r\n";
     req += "Connection: close\r\n\r\n";
-    if (!send_all(fd, req)) {
-        ::close(fd);
-        return make_error(ErrorCode::IoError, "HTTP range send failed");
-    }
 
     std::string response;
-    char buf[4096];
-    for (;;) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n > 0) {
-            response.append(buf, static_cast<size_t>(n));
-        } else if (n == 0) {
-            break;
-        } else {
+    if (https) {
+#if MOONLITE_HAS_OPENSSL
+        SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) {
             ::close(fd);
-            return make_error(ErrorCode::IoError, "HTTP range recv failed");
+            return make_error(ErrorCode::InternalError, "failed to create TLS context");
         }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+        (void)SSL_CTX_set_default_verify_paths(ctx);
+        const char* ca_file = std::getenv("MOONLITE_TLS_CA_FILE");
+        if (ca_file && *ca_file) {
+            (void)SSL_CTX_load_verify_locations(ctx, ca_file, nullptr);
+        }
+        SSL* ssl = SSL_new(ctx);
+        bool ok = ssl != nullptr;
+        if (ssl) {
+            SSL_set_fd(ssl, fd);
+            (void)SSL_set_tlsext_host_name(ssl, host.c_str());
+            (void)SSL_set1_host(ssl, host.c_str());
+            ok = SSL_connect(ssl) == 1 && SSL_get_verify_result(ssl) == X509_V_OK;
+        }
+        if (ok) {
+            size_t sent = 0;
+            while (sent < req.size()) {
+                const int n = SSL_write(ssl, req.data() + sent, static_cast<int>(req.size() - sent));
+                if (n <= 0) {
+                    ok = false;
+                    break;
+                }
+                sent += static_cast<size_t>(n);
+            }
+        }
+        if (ok) {
+            char buf[4096];
+            for (;;) {
+                const int n = SSL_read(ssl, buf, sizeof(buf));
+                if (n > 0) {
+                    response.append(buf, static_cast<size_t>(n));
+                    continue;
+                }
+                const int err = SSL_get_error(ssl, n);
+                if (err == SSL_ERROR_ZERO_RETURN || err == SSL_ERROR_SYSCALL) break;
+                if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
+                if (!response.empty()) break; // tolerate servers closing TLS without close_notify
+                ok = false;
+                break;
+            }
+        }
+        if (ssl) {
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+        }
+        SSL_CTX_free(ctx);
+        ::close(fd);
+        if (!ok) {
+            return make_error(ErrorCode::IoError, "HTTPS range request failed (TLS handshake/verify/read)");
+        }
+#else
+        ::close(fd);
+        return make_error(ErrorCode::UnsupportedVersion, "HTTPS range support requires OpenSSL");
+#endif
+    } else {
+        if (!send_all(fd, req)) {
+            ::close(fd);
+            return make_error(ErrorCode::IoError, "HTTP range send failed");
+        }
+        char buf[4096];
+        for (;;) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n > 0) {
+                response.append(buf, static_cast<size_t>(n));
+            } else if (n == 0) {
+                break;
+            } else {
+                ::close(fd);
+                return make_error(ErrorCode::IoError, "HTTP range recv failed");
+            }
+        }
+        ::close(fd);
     }
-    ::close(fd);
 
     const size_t hdr_end = response.find("\r\n\r\n");
     if (hdr_end == std::string::npos) {
@@ -284,6 +410,121 @@ Result<std::vector<std::byte>> http_get_range_posix(std::string_view url, uint64
     return out;
 }
 
+#elif defined(_WIN32)
+
+std::wstring widen_utf8(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    return out;
+}
+
+Result<std::vector<std::byte>> http_get_range_winhttp(std::string_view url, uint64_t offset,
+                                                      uint64_t size, uint64_t* out_total) noexcept {
+    const bool https = starts_with(url, "https://");
+    if (!https && !starts_with(url, "http://")) {
+        return make_error(ErrorCode::UnsupportedVersion, "only HTTP(S) range URLs are supported natively");
+    }
+    const size_t host_begin = https ? 8 : 7;
+    const size_t path_begin = url.find('/', host_begin);
+    const std::string_view hostport =
+        (path_begin == std::string_view::npos) ? url.substr(host_begin) : url.substr(host_begin, path_begin - host_begin);
+    const std::string path = (path_begin == std::string_view::npos) ? "/" : std::string(url.substr(path_begin));
+    std::string host(hostport);
+    INTERNET_PORT port = https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+    if (const size_t colon = hostport.rfind(':'); colon != std::string_view::npos) {
+        host = std::string(hostport.substr(0, colon));
+        port = static_cast<INTERNET_PORT>(std::strtoul(std::string(hostport.substr(colon + 1)).c_str(), nullptr, 10));
+    }
+
+    const std::wstring whost = widen_utf8(host);
+    const std::wstring wpath = widen_utf8(path);
+    HINTERNET session = WinHttpOpen(L"MoonLite/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return make_error(ErrorCode::IoError, "WinHttpOpen failed");
+    HINTERNET connect = WinHttpConnect(session, whost.c_str(), port, 0);
+    if (!connect) {
+        WinHttpCloseHandle(session);
+        return make_error(ErrorCode::IoError, "WinHttpConnect failed");
+    }
+    HINTERNET req = WinHttpOpenRequest(connect, L"GET", wpath.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                       https ? WINHTTP_FLAG_SECURE : 0);
+    if (!req) {
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        return make_error(ErrorCode::IoError, "WinHttpOpenRequest failed");
+    }
+    std::wstring range_headers = L"Range: bytes=" + std::to_wstring(offset) + L"-" +
+                                 std::to_wstring(offset + size - 1) +
+                                 L"\r\nAccept-Encoding: identity\r\n";
+    bool ok = (WinHttpSendRequest(req, range_headers.c_str(), static_cast<DWORD>(-1L),
+                                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) != 0);
+    if (ok) ok = (WinHttpReceiveResponse(req, nullptr) != 0);
+    DWORD status = 0;
+    if (ok) {
+        DWORD status_size = sizeof(status);
+        ok = WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX) != 0;
+    }
+    if (ok && status != 206 && status != 200) ok = false;
+    if (ok && out_total) {
+        wchar_t header[256]{};
+        DWORD header_len = sizeof(header);
+        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX,
+                                header, &header_len, WINHTTP_NO_HEADER_INDEX)) {
+            std::wstring value(header, header_len / sizeof(wchar_t));
+            const size_t slash = value.rfind(L'/');
+            if (slash != std::wstring::npos) {
+                const uint64_t total = _wcstoui64(value.c_str() + slash + 1, nullptr, 10);
+                if (total > 0) *out_total = total;
+            }
+        }
+    }
+    std::string body;
+    if (ok) {
+        for (;;) {
+            DWORD available = 0;
+            if (!WinHttpQueryDataAvailable(req, &available)) {
+                ok = false;
+                break;
+            }
+            if (available == 0) break;
+            std::vector<char> chunk(available);
+            DWORD read = 0;
+            if (!WinHttpReadData(req, chunk.data(), available, &read)) {
+                ok = false;
+                break;
+            }
+            if (read == 0) break;
+            body.append(chunk.data(), read);
+        }
+    }
+    WinHttpCloseHandle(req);
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    if (!ok) return make_error(ErrorCode::IoError, "WinHTTP range request failed");
+
+    if (status == 206) {
+        if (body.size() > size) body.resize(static_cast<size_t>(size));
+        if (body.size() != static_cast<size_t>(size)) {
+            return make_error(ErrorCode::OutOfBounds, "HTTP 206 returned a short range");
+        }
+        std::vector<std::byte> bytes(body.size());
+        if (!body.empty()) std::memcpy(bytes.data(), body.data(), body.size());
+        return bytes;
+    }
+    if (offset + size > body.size()) {
+        return make_error(ErrorCode::OutOfBounds, "HTTP 200 body smaller than requested range");
+    }
+    if (out_total && *out_total == 0) *out_total = body.size();
+    std::vector<std::byte> out(static_cast<size_t>(size));
+    if (size > 0) std::memcpy(out.data(), body.data() + offset, static_cast<size_t>(size));
+    return out;
+}
+
 #endif
 
 } // namespace
@@ -304,7 +545,7 @@ Result<std::vector<std::byte>> http_range_fetch(std::string_view url, uint64_t o
 #elif !defined(_WIN32)
     return http_get_range_posix(url, offset, size, nullptr);
 #else
-    return make_error(ErrorCode::UnsupportedVersion, "HTTP range fetch is not available on native Windows");
+    return http_get_range_winhttp(url, offset, size, nullptr);
 #endif
 }
 
@@ -322,7 +563,51 @@ Result<uint64_t> http_range_total_size(std::string_view url) noexcept {
     if (total == 0) return make_error(ErrorCode::InvalidFormat, "HTTP content length missing");
     return total;
 #else
-    return make_error(ErrorCode::UnsupportedVersion, "HTTP range fetch is not available on native Windows");
+    uint64_t total = 0;
+    auto probe = http_get_range_winhttp(url, 0, 1, &total);
+    if (!probe) return std::unexpected(probe.error());
+    if (total == 0) return make_error(ErrorCode::InvalidFormat, "HTTP content length missing");
+    return total;
+#endif
+}
+
+uint32_t http_range_prefetch_start(std::string_view url, uint64_t offset, uint64_t size) noexcept {
+#if defined(__EMSCRIPTEN__)
+    if (size == 0 || url.empty()) return 0;
+    const std::string u(url);
+    return static_cast<uint32_t>(ml_web_range_prefetch_start(
+        u.c_str(), static_cast<double>(offset), static_cast<double>(size)));
+#else
+    (void)url;
+    (void)offset;
+    (void)size;
+    return 0;
+#endif
+}
+
+HttpRangePrefetchStatus http_range_prefetch_poll(uint32_t request_id,
+                                                 std::vector<std::byte>& out) noexcept {
+#if defined(__EMSCRIPTEN__)
+    if (request_id == 0) return HttpRangePrefetchStatus::Unsupported;
+    if (out.size() > 2147483647u) return HttpRangePrefetchStatus::Failed;
+    const int n = ml_web_range_prefetch_poll(static_cast<int>(request_id), out.data(),
+                                             static_cast<int>(out.size()));
+    if (n == 0) return HttpRangePrefetchStatus::Pending;
+    if (n < 0) return HttpRangePrefetchStatus::Failed;
+    out.resize(static_cast<size_t>(n));
+    return HttpRangePrefetchStatus::Ready;
+#else
+    (void)request_id;
+    (void)out;
+    return HttpRangePrefetchStatus::Unsupported;
+#endif
+}
+
+void http_range_prefetch_cancel(uint32_t request_id) noexcept {
+#if defined(__EMSCRIPTEN__)
+    if (request_id != 0) ml_web_range_prefetch_cancel(static_cast<int>(request_id));
+#else
+    (void)request_id;
 #endif
 }
 
