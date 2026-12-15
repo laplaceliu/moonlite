@@ -14,6 +14,82 @@ namespace moonlite {
 
 namespace {
 
+bool find_json_member_pos(std::string_view json, std::string_view key, size_t& out_pos) {
+    size_t search = 0;
+    while (search < json.size()) {
+        const size_t p = json.find('"', search);
+        if (p == std::string_view::npos) return false;
+        const size_t q = json.find('"', p + 1);
+        if (q == std::string_view::npos) return false;
+        if (json.substr(p + 1, q - p - 1) == key) {
+            size_t v = q + 1;
+            while (v < json.size() && (json[v] == ' ' || json[v] == '\t' || json[v] == '\r' || json[v] == '\n')) ++v;
+            if (v < json.size() && json[v] == ':') {
+                ++v;
+                while (v < json.size() && (json[v] == ' ' || json[v] == '\t' || json[v] == '\r' || json[v] == '\n')) ++v;
+                out_pos = v;
+                return true;
+            }
+        }
+        search = q + 1;
+    }
+    return false;
+}
+
+bool parse_json_string_at(std::string_view json, size_t pos, std::string& out) {
+    if (pos >= json.size() || json[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < json.size()) {
+        const char c = json[pos++];
+        if (c == '"') return true;
+        if (c != '\\') {
+            out.push_back(c);
+            continue;
+        }
+        if (pos >= json.size()) return false;
+        const char e = json[pos++];
+        switch (e) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            default: out.push_back(e); break;
+        }
+    }
+    return false;
+}
+
+bool parse_json_u64_at(std::string_view json, size_t pos, uint64_t& out) {
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size() || json[pos] < '0' || json[pos] > '9') return false;
+    uint64_t value = 0;
+    while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
+        value = value * 10u + static_cast<uint64_t>(json[pos++] - '0');
+    }
+    out = value;
+    return true;
+}
+
+bool parse_hex_hash(std::string_view hex, Hash256& out) {
+    if (hex.size() != out.size() * 2u) return false;
+    for (size_t i = 0; i < out.size(); ++i) {
+        auto nibble = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        const int hi = nibble(hex[i * 2u]);
+        const int lo = nibble(hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
 void write_u8(std::vector<std::byte>& out, uint8_t v) noexcept {
     out.push_back(static_cast<std::byte>(v));
 }
@@ -141,6 +217,44 @@ VoidResult parse_header_and_index(std::span<const std::byte> bytes,
 }
 
 } // namespace
+
+Result<GpakPublishManifest> GpakPublishManifest::parse_json(std::string_view json) noexcept {
+    GpakPublishManifest out;
+    size_t pos = 0;
+    if (find_json_member_pos(json, "size", pos)) (void)parse_json_u64_at(json, pos, out.total_size);
+    if (find_json_member_pos(json, "gpak", pos)) (void)parse_json_string_at(json, pos, out.gpak);
+    if (find_json_member_pos(json, "integrity", pos)) (void)parse_json_string_at(json, pos, out.integrity);
+    if (find_json_member_pos(json, "title", pos)) (void)parse_json_string_at(json, pos, out.title);
+    if (!find_json_member_pos(json, "fastcdc_chunks", pos) || pos >= json.size() || json[pos] != '[') {
+        return make_error(ErrorCode::InvalidFormat, "publish manifest missing fastcdc_chunks array");
+    }
+    size_t scan = pos + 1;
+    while (scan < json.size()) {
+        const size_t brace = json.find('{', scan);
+        const size_t close_array = json.find(']', scan);
+        if (brace == std::string_view::npos || (close_array != std::string_view::npos && close_array < brace)) break;
+        const size_t end = json.find('}', brace);
+        if (end == std::string_view::npos) return make_error(ErrorCode::InvalidFormat, "truncated fastcdc chunk object");
+        const std::string_view obj = json.substr(brace, end - brace + 1);
+        GpakCdcChunk chunk{};
+        size_t cpos = 0;
+        std::string hash_hex;
+        if (!find_json_member_pos(obj, "offset", cpos) || !parse_json_u64_at(obj, cpos, chunk.offset) ||
+            !find_json_member_pos(obj, "size", cpos) || !parse_json_u64_at(obj, cpos, chunk.size) ||
+            !find_json_member_pos(obj, "blake3", cpos) || !parse_json_string_at(obj, cpos, hash_hex) ||
+            !parse_hex_hash(hash_hex, chunk.blake3)) {
+            return make_error(ErrorCode::InvalidFormat, "invalid fastcdc chunk entry");
+        }
+        out.chunks.push_back(chunk);
+        scan = end + 1;
+    }
+    if (out.chunks.empty()) return make_error(ErrorCode::InvalidFormat, "publish manifest has no fastcdc chunks");
+    if (out.total_size == 0) {
+        const auto& last = out.chunks.back();
+        out.total_size = last.offset + last.size;
+    }
+    return out;
+}
 
 Result<std::vector<std::byte>> GpakPackage::pack(const GpakBuildInput& input) noexcept {
     std::vector<std::byte> header;
@@ -383,6 +497,57 @@ Result<GpakStreamSession> GpakStreamSession::open_url(std::string_view url, uint
     });
     if (!sess) return sess;
     sess->cache_ = cache;
+    return sess;
+}
+
+Result<GpakStreamSession> GpakStreamSession::open_published_url(std::string_view gpak_url,
+                                                                std::string_view manifest_json,
+                                                                OpfsCacheBridge* cache) noexcept {
+    auto manifest = GpakPublishManifest::parse_json(manifest_json);
+    if (!manifest) return std::unexpected(manifest.error());
+    if (gpak_url.empty() || manifest->total_size == 0) {
+        return make_error(ErrorCode::InvalidArgument, "published gpak URL/size missing");
+    }
+    const std::string url_copy(gpak_url);
+    const std::vector<GpakCdcChunk> chunks = manifest->chunks;
+    auto network_bytes = std::make_shared<uint64_t>(0);
+    auto fetcher = [url_copy, chunks, cache, network_bytes](uint64_t offset, uint64_t size)
+        -> Result<std::vector<std::byte>> {
+        if (size == 0) return std::vector<std::byte>{};
+        const uint64_t range_end = offset + size;
+        std::vector<std::byte> out(static_cast<size_t>(size), std::byte{0});
+        bool any = false;
+        for (const auto& c : chunks) {
+            const uint64_t c_end = c.offset + c.size;
+            if (c_end <= offset || c.offset >= range_end) continue;
+            any = true;
+            std::vector<std::byte> raw;
+            bool have = cache && cache->try_get(c.blake3, raw) && raw.size() == c.size;
+            if (!have) {
+                auto fetched = http_range_fetch(url_copy, c.offset, c.size);
+                if (!fetched) return std::unexpected(fetched.error());
+                raw = std::move(*fetched);
+                *network_bytes += raw.size();
+                if (blake3_256(raw) != c.blake3) {
+                    return make_error(ErrorCode::InvalidFormat, "fastcdc chunk hash mismatch");
+                }
+                if (cache) cache->put(c.blake3, raw);
+            }
+            const uint64_t from = std::max(offset, c.offset);
+            const uint64_t to = std::min(range_end, c_end);
+            if (to > from) {
+                std::memcpy(out.data() + static_cast<size_t>(from - offset),
+                            raw.data() + static_cast<size_t>(from - c.offset),
+                            static_cast<size_t>(to - from));
+            }
+        }
+        if (!any) return http_range_fetch(url_copy, offset, size);
+        return out;
+    };
+    auto sess = open_range(manifest->total_size, fetcher);
+    if (!sess) return sess;
+    sess->cache_ = cache;
+    sess->network_bytes_ = std::move(network_bytes);
     return sess;
 }
 

@@ -423,6 +423,16 @@ VoidResult DapSession::launch_module(std::string_view module, std::string_view f
     return {};
 }
 
+void DapSession::configure_launch(std::string_view module, std::string_view fn_name,
+                                  double arg_dt) noexcept {
+    launch_module_ = std::string(module);
+    launch_fn_ = fn_name.empty() ? std::string("on_update") : std::string(fn_name);
+    launch_arg_dt_ = arg_dt;
+    launch_configured_ = !launch_module_.empty();
+    launch_requested_ = false;
+    launch_started_ = false;
+}
+
 std::string DapSession::handle_json(std::string_view json) {
     JValue root;
     JsonParser parser(json);
@@ -471,6 +481,14 @@ std::string DapSession::handle_json(std::string_view json) {
         queue_response(request_seq, command, true, body);
     } else if (command == "configurationDone") {
         queue_response(request_seq, command, true);
+        if (launch_configured_ && !launch_started_ && launch_requested_) {
+            launch_started_ = true;
+            auto res = launch_module(launch_module_, launch_fn_, launch_arg_dt_);
+            if (!res) {
+                queue_event("output", "{\"category\":\"stderr\",\"output\":\"launch failed\\n\"}");
+                queue_event("terminated");
+            }
+        }
     } else if (command == "continue") {
         if (vm_->debug_paused()) {
             auto res = vm_->debug_continue();
@@ -547,6 +565,7 @@ std::string DapSession::handle_json(std::string_view json) {
                        ",\"name\":\"Luau main\"}]");
     } else if (command == "launch" || command == "attach") {
         vm_->set_debugger_enabled(true);
+        launch_requested_ = true;
         queue_response(request_seq, command, true);
     } else {
         queue_response(request_seq, command, false, {}, "unsupported command");

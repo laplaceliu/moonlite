@@ -238,6 +238,48 @@ struct IScriptEngineBridge {
         (void)id; (void)state; (void)blend_sec;
         return false;
     }
+
+    // ---- M4 NavMesh runtime bindings ----
+    virtual bool bridge_navmesh_build(uint32_t width, uint32_t depth, float cell_size,
+                                      float origin_x, float origin_z,
+                                      std::string_view blocked_chars) noexcept {
+        (void)width; (void)depth; (void)cell_size; (void)origin_x; (void)origin_z;
+        (void)blocked_chars;
+        return false;
+    }
+    virtual void bridge_navmesh_clear() noexcept {}
+    virtual bool bridge_navmesh_has() noexcept { return false; }
+    virtual bool bridge_navmesh_walkable(float world_x, float world_z) noexcept {
+        (void)world_x; (void)world_z;
+        return false;
+    }
+    virtual uint32_t bridge_navmesh_find_path(float sx, float sy, float sz,
+                                              float tx, float ty, float tz,
+                                              std::span<float> out_xyz, uint32_t max_points) noexcept {
+        (void)sx; (void)sy; (void)sz; (void)tx; (void)ty; (void)tz; (void)out_xyz; (void)max_points;
+        return 0;
+    }
+
+    // ---- M5 multiplayer runtime bindings ----
+    virtual uint16_t bridge_net_host(uint16_t port) noexcept {
+        (void)port;
+        return 0;
+    }
+    virtual bool bridge_net_join(std::string_view url) noexcept {
+        (void)url;
+        return false;
+    }
+    virtual void bridge_net_disconnect() noexcept {}
+    virtual bool bridge_net_send_input(float move_x, float move_z) noexcept {
+        (void)move_x; (void)move_z;
+        return false;
+    }
+    virtual bool bridge_net_connected() noexcept { return false; }
+    virtual uint64_t bridge_net_local_id() noexcept { return 0; }
+    virtual uint32_t bridge_net_players(std::span<NetPlayerPacket> out) noexcept {
+        (void)out;
+        return 0;
+    }
 };
 
 struct LuauSandboxConfig {
@@ -553,6 +595,8 @@ public:
                            double budget_ms = -1.0) noexcept;
     ModStatus mod_status(std::string_view mod_id) const noexcept;
     bool fuse_mod(std::string_view mod_id, ModStatus reason) noexcept;
+    // Advances every loaded mod by dt; fuses any mod that exceeds its memory/CPU budget.
+    size_t tick_all_mods(double dt = 0.0, double budget_ms = -1.0) noexcept;
     size_t loaded_mod_count() const noexcept { return active_mod_count(); }
 
 private:

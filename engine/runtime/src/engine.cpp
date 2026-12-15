@@ -121,6 +121,52 @@ struct MoonLiteEngine::ScriptBridge final : script::IScriptEngineBridge, script:
         self->renderer_.set_bone_matrices(std::span<const Mat4>(&bone0, 1));
     }
 
+    bool bridge_navmesh_build(uint32_t width, uint32_t depth, float cell_size,
+                              float origin_x, float origin_z,
+                              std::string_view blocked_chars) noexcept override {
+        if (width == 0 || depth == 0 || width > 512 || depth > 512) return false;
+        const size_t cells = static_cast<size_t>(width) * static_cast<size_t>(depth);
+        if (blocked_chars.size() != cells) return false;
+        std::vector<uint8_t> blocked(cells, 0);
+        for (size_t i = 0; i < cells; ++i) {
+            blocked[i] = (blocked_chars[i] != '0' && blocked_chars[i] != ' ') ? 1u : 0u;
+        }
+        return self->build_navmesh_from_grid(width, depth, cell_size, blocked, origin_x, origin_z);
+    }
+    void bridge_navmesh_clear() noexcept override { self->clear_navmesh(); }
+    bool bridge_navmesh_has() noexcept override { return self->has_navmesh(); }
+    bool bridge_navmesh_walkable(float world_x, float world_z) noexcept override {
+        return self->navmesh_walkable(Vec3{world_x, 0.0f, world_z});
+    }
+    uint32_t bridge_navmesh_find_path(float sx, float sy, float sz,
+                                      float tx, float ty, float tz,
+                                      std::span<float> out_xyz, uint32_t max_points) noexcept override {
+        if (!self->has_navmesh() || max_points == 0 || out_xyz.size() < static_cast<size_t>(max_points) * 3u) {
+            return 0;
+        }
+        navmesh::NavPath path;
+        if (!self->navmesh_find_path({sx, sy, sz}, {tx, ty, tz}, path) || !path.valid) return 0;
+        const uint32_t count = static_cast<uint32_t>(std::min<size_t>(path.points.size(), max_points));
+        for (uint32_t i = 0; i < count; ++i) {
+            out_xyz[i * 3u + 0u] = path.points[i].position.x;
+            out_xyz[i * 3u + 1u] = path.points[i].position.y;
+            out_xyz[i * 3u + 2u] = path.points[i].position.z;
+        }
+        return count;
+    }
+
+    uint16_t bridge_net_host(uint16_t port) noexcept override { return self->net_host(port); }
+    bool bridge_net_join(std::string_view url) noexcept override { return self->net_join(url); }
+    void bridge_net_disconnect() noexcept override { self->net_disconnect(); }
+    bool bridge_net_send_input(float move_x, float move_z) noexcept override {
+        return self->net_send_input(move_x, move_z);
+    }
+    bool bridge_net_connected() noexcept override { return self->net_connected(); }
+    uint64_t bridge_net_local_id() noexcept override { return self->net_local_id(); }
+    uint32_t bridge_net_players(std::span<script::NetPlayerPacket> out) noexcept override {
+        return static_cast<uint32_t>(self->net_poll_players(out));
+    }
+
     bool bridge_cloud_write(std::string_view key, std::span<const std::byte> data) noexcept override {
         return static_cast<bool>(self->host_.write_cloud_save(key, data));
     }
@@ -250,7 +296,10 @@ struct MoonLiteEngine::ScriptBridge final : script::IScriptEngineBridge, script:
         } else {
             auto bytes = self->vfs_.read_file(vfs_path);
             if (!bytes) return 0;
-            auto clip = audio::AudioClipAsset::decode_wav(*bytes);
+            const bool is_ogg = bytes->size() >= 4 &&
+                                std::memcmp(bytes->data(), "OggS", 4) == 0;
+            auto clip = is_ogg ? audio::AudioClipAsset::decode_ogg_opus(*bytes)
+                               : audio::AudioClipAsset::decode_wav(*bytes);
             if (!clip) return 0;
             clip_id = self->audio_.register_clip(std::move(*clip));
             self->sound_clip_ids_.emplace(key, clip_id);
@@ -373,7 +422,11 @@ MoonLiteEngine::MoonLiteEngine(platform::PlatformHost& host, EngineConfig cfg) n
       luau_(std::make_unique<script::LuauVm>(world_, vfs_, cfg.script_config)) {}
 
 MoonLiteEngine::~MoonLiteEngine() noexcept {
-    // Explicitly close Luau VM before ScriptBridge/ECS/RHI/Audio/Memory subsystems are destroyed (ecs_luau_binding.md §1.2)
+    // Explicitly close net endpoints, mod VMs and Luau VM before ScriptBridge/ECS/RHI/Audio/Memory subsystems are destroyed.
+    net_client_.reset();
+    net_server_.reset();
+    net_transport_.reset();
+    mod_pool_.reset();
     luau_.reset();
     script_bridge_.reset();
 }
@@ -412,6 +465,7 @@ VoidResult MoonLiteEngine::initialize() noexcept {
     if (auto r = luau_->initialize(); !r) {
         return r;
     }
+    mod_pool_ = std::make_unique<script::ModVmPool>(world_, vfs_, config_.script_config);
 
     materials_ = std::make_unique<MaterialRegistry>(vfs_, renderer_, rhi_);
     for (const auto& [flag_name, flag_value] : config_.dev_flags) {
@@ -524,6 +578,10 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
                 // Coroutine scheduler + ScriptComponent behaviours advance with game time
                 (void)luau_->step_scheduler(fixed_dt);
                 update_script_components(fixed_dt);
+                if (mod_pool_) (void)mod_pool_->tick_all_mods(fixed_dt);
+                net_tick_dt_ = static_cast<float>(fixed_dt);
+                if (net_server_) net_server_->tick(static_cast<float>(fixed_dt));
+                if (net_client_) net_client_->poll();
             }
             elapsed_time_ += fixed_dt;
             // Synchronization point: PostUpdate
@@ -646,6 +704,136 @@ bool MoonLiteEngine::load_scene_from_vfs(std::string_view vfs_path, bool switch_
     if (!scene) return false;
     (void)instantiate_scene(*scene, switch_scene);
     return true;
+}
+
+bool MoonLiteEngine::build_navmesh_from_grid(uint32_t width, uint32_t depth, float cell_size,
+                                             std::span<const uint8_t> blocked, float origin_x,
+                                             float origin_z) noexcept {
+    auto built = navmesh::NavMesh::build_from_grid(width, depth, cell_size, blocked, origin_x, origin_z);
+    if (!built) {
+        navmesh_valid_ = false;
+        return false;
+    }
+    navmesh_ = std::move(*built);
+    navmesh_valid_ = true;
+    return true;
+}
+
+void MoonLiteEngine::clear_navmesh() noexcept {
+    navmesh_ = navmesh::NavMesh{};
+    navmesh_valid_ = false;
+}
+
+bool MoonLiteEngine::navmesh_find_path(const Vec3& start, const Vec3& end,
+                                       navmesh::NavPath& out) const noexcept {
+    if (!navmesh_valid_) return false;
+    out = navmesh_.find_path(start, end);
+    return out.valid;
+}
+
+bool MoonLiteEngine::navmesh_walkable(const Vec3& world) const noexcept {
+    if (!navmesh_valid_) return false;
+    uint32_t x = 0, z = 0;
+    if (!navmesh_.world_to_cell(world, x, z)) return false;
+    return navmesh_.is_walkable(x, z);
+}
+
+Result<uint32_t> MoonLiteEngine::load_signed_mod(std::string_view mod_id,
+                                                 std::span<const std::byte> signed_packet,
+                                                 const script::ModLimits& limits,
+                                                 const Hash256& signing_key) noexcept {
+    if (!mod_pool_) return make_error(ErrorCode::InternalError, "mod pool not initialized");
+    return mod_pool_->load_signed_mod(mod_id, signed_packet, limits, signing_key);
+}
+
+void MoonLiteEngine::unload_mod(std::string_view mod_id) noexcept {
+    if (mod_pool_) mod_pool_->unload_mod(mod_id);
+}
+
+script::ModStatus MoonLiteEngine::mod_status(std::string_view mod_id) const noexcept {
+    return mod_pool_ ? mod_pool_->mod_status(mod_id) : script::ModStatus::Unloaded;
+}
+
+uint16_t MoonLiteEngine::net_host(uint16_t port) noexcept {
+    net_disconnect();
+    auto udp = std::make_unique<net::UdpTransport>(true, 0);
+    if (!udp->start_server(port)) return 0;
+    const uint16_t bound = udp->bound_port();
+    net_transport_ = std::move(udp);
+    net_server_ = std::make_unique<net::NetServer>(*net_transport_, net::kMaxPlayers);
+    if (!net_server_->start(bound)) {
+        net_server_.reset();
+        net_transport_.reset();
+        return 0;
+    }
+    net_bound_port_ = bound;
+    return bound;
+}
+
+bool MoonLiteEngine::net_join(std::string_view url) noexcept {
+    net_disconnect();
+#if defined(__EMSCRIPTEN__)
+    auto transport = std::make_unique<net::WebTransportTransport>();
+#else
+    auto transport = std::make_unique<net::UdpTransport>(false, 0);
+#endif
+    if (!transport->connect(url)) return false;
+    net_transport_ = std::move(transport);
+    net_client_ = std::make_unique<net::NetClient>(*net_transport_);
+    if (!net_client_->connect(0)) {
+        net_client_.reset();
+        net_transport_.reset();
+        return false;
+    }
+    return true;
+}
+
+void MoonLiteEngine::net_disconnect() noexcept {
+    if (net_client_) net_client_->disconnect();
+    if (net_server_) net_server_->stop();
+    net_client_.reset();
+    net_server_.reset();
+    net_transport_.reset();
+    net_bound_port_ = 0;
+}
+
+bool MoonLiteEngine::net_send_input(float move_x, float move_z) noexcept {
+    if (!net_client_) return false;
+    net::NetInput in{};
+    in.dt = net_tick_dt_;
+    in.move_x = move_x;
+    in.move_y = move_z;
+    return net_client_->send_input(in);
+}
+
+bool MoonLiteEngine::net_connected() const noexcept {
+    return (net_client_ && net_client_->is_connected()) || (net_server_ && net_server_->is_running());
+}
+
+uint64_t MoonLiteEngine::net_local_id() const noexcept {
+    return net_client_ ? net_client_->local_peer_id() : 0;
+}
+
+size_t MoonLiteEngine::net_poll_players(std::span<script::NetPlayerPacket> out) noexcept {
+    size_t count = 0;
+    auto copy_player = [&](const net::PlayerState& p) {
+        if (count >= out.size()) return;
+        script::NetPlayerPacket& dst = out[count++];
+        dst.peer_id = p.peer_id;
+        dst.position[0] = p.position.x;
+        dst.position[1] = p.position.y;
+        dst.position[2] = p.position.z;
+        dst.score = p.score;
+        dst.last_input_seq = p.last_input_seq;
+    };
+    if (net_server_) {
+        for (const auto& p : net_server_->players()) copy_player(p);
+    } else if (net_client_) {
+        if (const net::NetSnapshot* snap = net_client_->latest_snapshot()) {
+            for (const auto& p : snap->players) copy_player(p);
+        }
+    }
+    return count;
 }
 
 void MoonLiteEngine::update_script_components(double dt) noexcept {

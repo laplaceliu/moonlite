@@ -33,6 +33,30 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
 
+  sanitizers:
+    name: ASan + UBSan (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build-sanitize -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DMOONLITE_ENABLE_ASAN=ON
+          -DMOONLITE_ENABLE_UBSAN=ON
+          -DMOONLITE_ENABLE_WEBGPU=OFF
+          -DMOONLITE_ENABLE_SDL3=OFF
+          -DMOONLITE_BUILD_TOOLS=ON
+          -DMOONLITE_BUILD_SAMPLES=OFF
+          -DMOONLITE_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build-sanitize --target moonlite_tests moonlite_forge --parallel 3
+      - name: Test
+        run: |
+          LSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/lsan_suppressions.txt \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+          ctest --test-dir build-sanitize --output-on-failure
+
   wasm:
     name: WASM + Brotli size gate
     runs-on: ubuntu-latest

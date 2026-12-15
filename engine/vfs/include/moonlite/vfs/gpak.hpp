@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -101,6 +102,24 @@ private:
     std::vector<std::byte> blob_;
 };
 
+// Content-defined chunk entry from `forge publish` publish_manifest.json (used for delta-aware
+// Range streaming: only chunks missing from the OPFS/disk content cache are downloaded).
+struct GpakCdcChunk {
+    uint64_t offset{0};
+    uint64_t size{0};
+    Hash256 blake3{};
+};
+
+struct GpakPublishManifest {
+    std::string title;
+    std::string gpak;
+    std::string integrity;
+    uint64_t total_size{0};
+    std::vector<GpakCdcChunk> chunks;
+
+    static Result<GpakPublishManifest> parse_json(std::string_view json) noexcept;
+};
+
 // Streaming Range / Essential-First reader for .gpak packages (engine_design.md §6)
 // Parses only header + chunk index first, then fetches Essential or Streaming chunks by byte range.
 class GpakStreamSession {
@@ -113,6 +132,11 @@ public:
     // provided, fetched compressed chunks are persisted into the OPFS/disk content cache.
     static Result<GpakStreamSession> open_url(std::string_view url, uint64_t total_size = 0,
                                               OpfsCacheBridge* cache = nullptr) noexcept;
+    // Delta-aware URL session driven by publish_manifest.json FastCDC chunks: each chunk is
+    // content-addressed in `cache`, so unchanged chunks are never re-downloaded across versions.
+    static Result<GpakStreamSession> open_published_url(std::string_view gpak_url,
+                                                        std::string_view manifest_json,
+                                                        OpfsCacheBridge* cache = nullptr) noexcept;
     static Result<GpakStreamSession> open_range(uint64_t total_size, RangeFetchFn fetcher) noexcept;
 
     VoidResult fetch_essential() noexcept;
@@ -123,6 +147,7 @@ public:
     const BootManifest& manifest() const noexcept { return manifest_; }
     const std::vector<GpakChunkEntry>& entries() const noexcept { return entries_; }
     uint64_t bytes_streamed() const noexcept { return bytes_streamed_; }
+    uint64_t network_bytes_fetched() const noexcept { return network_bytes_ ? *network_bytes_ : 0; }
 
 private:
     BootManifest manifest_{};
@@ -131,6 +156,7 @@ private:
     OpfsCacheBridge* cache_{nullptr};
     std::unordered_map<std::string, std::vector<std::byte>> fetched_chunks_;
     uint64_t bytes_streamed_{0};
+    std::shared_ptr<uint64_t> network_bytes_;
 };
 
 } // namespace moonlite

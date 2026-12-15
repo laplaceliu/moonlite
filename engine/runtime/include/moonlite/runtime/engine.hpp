@@ -12,6 +12,8 @@
 #include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/navmesh/navmesh.hpp"
+#include "moonlite/net/net.hpp"
 #include "moonlite/physics/physics_world.hpp"
 #include "moonlite/platform/input_actions.hpp"
 #include "moonlite/platform/platform_host.hpp"
@@ -136,6 +138,35 @@ public:
     MaterialRegistry& materials() noexcept { return *materials_; }
     double elapsed_time() const noexcept { return elapsed_time_; }
 
+    // ---- M4 NavMesh runtime integration ----
+    bool build_navmesh_from_grid(uint32_t width, uint32_t depth, float cell_size,
+                                 std::span<const uint8_t> blocked, float origin_x = 0.0f,
+                                 float origin_z = 0.0f) noexcept;
+    void clear_navmesh() noexcept;
+    bool has_navmesh() const noexcept { return navmesh_valid_; }
+    const navmesh::NavMesh& navmesh() const noexcept { return navmesh_; }
+    bool navmesh_find_path(const Vec3& start, const Vec3& end, navmesh::NavPath& out) const noexcept;
+    bool navmesh_walkable(const Vec3& world) const noexcept;
+
+    // ---- M5 signed UGC / Mod runtime lifecycle ----
+    script::ModVmPool& mods() noexcept { return *mod_pool_; }
+    Result<uint32_t> load_signed_mod(std::string_view mod_id, std::span<const std::byte> signed_packet,
+                                     const script::ModLimits& limits,
+                                     const Hash256& signing_key) noexcept;
+    void unload_mod(std::string_view mod_id) noexcept;
+    script::ModStatus mod_status(std::string_view mod_id) const noexcept;
+
+    // ---- M5 multiplayer runtime lifecycle ----
+    // Binds a UDP/WebTransport-authored server on `port` (0 = ephemeral) and returns the bound port.
+    uint16_t net_host(uint16_t port) noexcept;
+    bool net_join(std::string_view url) noexcept;
+    void net_disconnect() noexcept;
+    bool net_send_input(float move_x, float move_z) noexcept;
+    bool net_connected() const noexcept;
+    uint64_t net_local_id() const noexcept;
+    uint16_t net_bound_port() const noexcept { return net_bound_port_; }
+    size_t net_poll_players(std::span<script::NetPlayerPacket> out) noexcept;
+
     // Replaces the default HDR overlay (which steps the GPU particle system). C++ hosts that drive
     // the swarm / bullet systems themselves install their own overlay through this setter.
     void set_hdr_overlay_callback(render::ForwardPlusRenderer::HdrOverlayCallback cb) noexcept {
@@ -200,6 +231,14 @@ private:
 
     std::unique_ptr<ScriptBridge> script_bridge_;
     std::unique_ptr<script::LuauVm> luau_;
+    std::unique_ptr<script::ModVmPool> mod_pool_;
+    navmesh::NavMesh navmesh_{};
+    bool navmesh_valid_{false};
+    std::unique_ptr<net::NetTransport> net_transport_;
+    std::unique_ptr<net::NetServer> net_server_;
+    std::unique_ptr<net::NetClient> net_client_;
+    uint16_t net_bound_port_{0};
+    float net_tick_dt_{1.0f / 60.0f};
 
     PhaseCallback phase_cb_{};
     std::string entry_module_{};

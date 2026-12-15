@@ -223,6 +223,32 @@ Result<AudioClipAsset> AudioClipAsset::decode_wav(std::span<const std::byte> wav
     return clip;
 }
 
+Result<AudioClipAsset> AudioClipAsset::decode_ogg_opus(std::span<const std::byte> ogg_bytes) noexcept {
+    OggOpusStreamDecoder dec;
+    if (auto r = dec.open(ogg_bytes); !r) return std::unexpected(r.error());
+    AudioClipAsset clip;
+    clip.sample_rate = dec.sample_rate();
+    clip.channels = static_cast<uint16_t>(dec.channels() > 0 ? dec.channels() : 2);
+    if (clip.channels == 1) {
+        std::vector<float> block(2048 * 2);
+        for (;;) {
+            const size_t frames = dec.decode(block);
+            if (frames == 0) break;
+            for (size_t i = 0; i < frames; ++i) clip.samples.push_back(block[i * 2]);
+        }
+    } else {
+        clip.channels = 2;
+        std::vector<float> block(2048 * 2);
+        for (;;) {
+            const size_t frames = dec.decode(block);
+            if (frames == 0) break;
+            clip.samples.insert(clip.samples.end(), block.begin(),
+                                block.begin() + static_cast<std::ptrdiff_t>(frames * 2));
+        }
+    }
+    return clip;
+}
+
 std::vector<std::byte> AudioClipAsset::encode_wav(std::span<const int16_t> pcm,
                                                   uint32_t sample_rate,
                                                   uint16_t channels) noexcept {
@@ -305,7 +331,10 @@ float AudioEngine::effective_bus_gain(AudioBus bus) const noexcept {
 
 uint32_t AudioEngine::create_emitter(const SoundEmitterDesc& desc) noexcept {
     const uint32_t id = static_cast<uint32_t>(emitters_.size());
-    emitters_.push_back(EmitterSlot{desc, 0.0, 0, {}, true, 0});
+    EmitterSlot slot;
+    slot.desc = desc;
+    slot.alive = true;
+    emitters_.push_back(std::move(slot));
     return id;
 }
 
@@ -328,6 +357,28 @@ uint32_t AudioEngine::create_streaming_emitter(SoundEmitterDesc desc,
     slot.desc = desc;
     slot.stream.reset(std::move(encoded_adpcm), loop);
     slot.alive = true;
+    emitters_.push_back(std::move(slot));
+    return id;
+}
+
+uint32_t AudioEngine::create_opus_stream_emitter(SoundEmitterDesc desc,
+                                                 std::span<const std::byte> ogg_bytes,
+                                                 bool loop) noexcept {
+    if (ogg_bytes.empty()) return 0;
+    EmitterSlot slot;
+    slot.desc = desc;
+    slot.desc.streaming = true;
+    slot.desc.loop_clip = loop;
+    slot.opus_bytes.assign(ogg_bytes.begin(), ogg_bytes.end());
+    if (auto r = slot.opus_stream.open(slot.opus_bytes); !r) return 0;
+    if (slot.opus_stream.sample_rate() != sample_rate_) {
+        // Mixer operates at the engine sample rate; keep the decoder's native 48 kHz stream
+        // when rates match (the common case). Non-48k devices remain unsupported for now.
+        if (sample_rate_ != 48000) return 0;
+    }
+    slot.opus_loop = loop;
+    slot.alive = true;
+    const uint32_t id = static_cast<uint32_t>(emitters_.size());
     emitters_.push_back(std::move(slot));
     return id;
 }
@@ -425,6 +476,22 @@ void AudioEngine::mix_and_submit(std::span<float> out_interleaved_stereo) noexce
                 } else {
                     sample = clip.samples[e.clip_cursor++];
                 }
+            } else if (e.opus_stream.is_ready()) {
+                float sl = 0.0f, sr = 0.0f;
+                if (!e.opus_stream.next_stereo(sl, sr)) {
+                    bool replayed = false;
+                    if (e.opus_loop && !e.opus_bytes.empty()) {
+                        e.opus_stream.reset();
+                        if (e.opus_stream.open(e.opus_bytes).has_value()) {
+                            replayed = e.opus_stream.next_stereo(sl, sr);
+                        }
+                    }
+                    if (!replayed) {
+                        e.alive = false;
+                        continue;
+                    }
+                }
+                sample = 0.5f * (sl + sr);
             } else if (e.desc.streaming) {
                 sample = e.stream.next_sample();
                 if (e.stream.finished()) e.alive = false;

@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MoonLite Store Host v1</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1120; color: #e2e8f0; font-family: system-ui, sans-serif; }
+  #frame { width: 100%; height: 100%; border: 0; display: block; }
+</style>
+</head>
+<body>
+<iframe id="frame" src="../core_breach/index.html" allow="autoplay; fullscreen"></iframe>
+<script src="host.js"></script>
+<script>
+  window.MoonLiteHost.attach(document.getElementById('frame'));
+</script>
+</body>
+</html>

@@ -5,6 +5,7 @@ if(NOT EMSCRIPTEN)
         forge/project_scaffold.cpp
         forge/scene_editor.cpp
         forge/scene_text.cpp
+        forge/editor_app.cpp
     )
 
     target_include_directories(moonlite_forge_lib PUBLIC

@@ -1,14 +1,17 @@
 #include "asset_importer.hpp"
+#include "editor_app.hpp"
 #include "hot_reload_ws.hpp"
 #include "scene_editor.hpp"
 #include "project_scaffold.hpp"
 #include "scene_text.hpp"
 #include "moonlite/core/hash.hpp"
+#include "moonlite/script/dap_server.hpp"
 #include "moonlite/script/luau_vm.hpp"
 #include "moonlite/vfs/gpak.hpp"
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -62,7 +65,9 @@ void print_usage() {
         "  forge scene-build <in.scene.txt> <out.scene>\n"
         "  forge sign-mod <in.luau> <out.mlmod> <signing_key>   (MLSG signed UGC bytecode)\n"
         "  forge debug <project_dir> <module> [--fn on_update] [--break line]...\n"
-        "  forge new <project_dir> [--name Title] [--entry main]   (VS Code luau-lsp scaffold)\n");
+        "  forge new <project_dir> [--name Title] [--entry main]   (VS Code luau-lsp scaffold)\n"
+        "  forge editor <project_dir> [--sdl] [--scene path] [--frames N] [--no-gpu]\n"
+        "  forge dap <project_dir> <module> [--fn on_update] [--dt 0.0166667]   (DAP over stdio)\n");
 }
 
 } // namespace
@@ -174,8 +179,9 @@ int main(int argc, char** argv) {
                          static_cast<int>(sum.error().message.size()), sum.error().message.data());
             return 1;
         }
-        std::printf("Imported %s -> %s (meshes=%u anims=%u textures=%u)\n",
-                    argv[2], argv[3], sum->meshes_exported, sum->animations_exported, sum->textures_exported);
+        std::printf("Imported %s -> %s (meshes=%u anims=%u textures=%u materials=%u)\n",
+                    argv[2], argv[3], sum->meshes_exported, sum->animations_exported,
+                    sum->textures_exported, sum->materials_exported);
         return 0;
     }
 
@@ -350,6 +356,42 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "editor" && argc >= 3) {
+        moonlite::forge::EditorOptions opts;
+        opts.project_dir = argv[2];
+        for (int i = 3; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--sdl") == 0) {
+                opts.use_sdl = true;
+            } else if (std::strcmp(argv[i], "--no-gpu") == 0) {
+                opts.enable_webgpu = false;
+            } else if (std::strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
+                opts.scene_path = argv[++i];
+            } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+                opts.max_frames = std::atoi(argv[++i]);
+            } else {
+                print_usage();
+                return 1;
+            }
+        }
+        moonlite::forge::EditorApp app;
+        if (auto r = app.initialize(std::move(opts)); !r) {
+            std::fprintf(stderr, "Editor init failed: %.*s\n",
+                         static_cast<int>(r.error().message.size()), r.error().message.data());
+            return 1;
+        }
+        int frames = 0;
+        const int limit = app.options().max_frames;
+        while (app.poll_events()) {
+            app.frame(1.0 / 60.0);
+            ++frames;
+            if (limit > 0 && frames >= limit) break;
+        }
+        std::printf("Forge editor session finished: frames=%d entities=%zu scene='%s' host=%.*s\n",
+                    frames, app.editor().hierarchy().size(), app.scene_path().c_str(),
+                    static_cast<int>(app.host().host_name().size()), app.host().host_name().data());
+        return 0;
+    }
+
     if (cmd == "debug" && argc >= 4) {
         const std::string project_dir = argv[2];
         const std::string module = argv[3];
@@ -410,6 +452,65 @@ int main(int argc, char** argv) {
         if (!run_and_drain("on_init", true)) return 1;
         if (fn != "on_init" && !run_and_drain(fn, false)) return 1;
         std::printf("Debug session finished (%d stop(s))\n", stops);
+        return 0;
+    }
+
+    if (cmd == "dap" && argc >= 4) {
+        const std::string project_dir = argv[2];
+        const std::string module = argv[3];
+        std::string fn = "on_update";
+        double dt = 1.0 / 60.0;
+        for (int i = 4; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--fn") == 0 && i + 1 < argc) {
+                fn = argv[++i];
+            } else if (std::strcmp(argv[i], "--dt") == 0 && i + 1 < argc) {
+                dt = std::strtod(argv[++i], nullptr);
+            } else {
+                print_usage();
+                return 1;
+            }
+        }
+        moonlite::EcsWorld world;
+        moonlite::Vfs vfs;
+        vfs.mount_host_root(project_dir);
+        moonlite::script::LuauVm vm(world, vfs);
+        auto init = vm.initialize();
+        if (!init) {
+            const auto msg = init.error().message;
+            std::fprintf(stderr, "DAP VM init failed: %.*s\n", static_cast<int>(msg.size()), msg.data());
+            return 1;
+        }
+        if (fn != "on_init") {
+            auto init_run = vm.call_module_function(module, "on_init", 0.0);
+            if (!init_run && init_run.error().code != moonlite::ErrorCode::NotFound) {
+                const auto msg = init_run.error().message;
+                std::fprintf(stderr, "DAP on_init failed: %.*s\n", static_cast<int>(msg.size()), msg.data());
+                return 1;
+            }
+        }
+        moonlite::script::DapSession dap(vm);
+        dap.configure_launch(module, fn, dt);
+        std::string inbuf;
+        for (;;) {
+            bool progressed = true;
+            while (progressed && !inbuf.empty()) {
+                progressed = false;
+                size_t consumed = 0;
+                auto body = moonlite::script::DapSession::unframe_one(inbuf, consumed);
+                if (body) {
+                    inbuf.erase(0, consumed);
+                    const std::string out = dap.handle_json(*body);
+                    if (!out.empty()) {
+                        std::fwrite(out.data(), 1, out.size(), stdout);
+                        std::fflush(stdout);
+                    }
+                    progressed = true;
+                }
+            }
+            const int ch = std::fgetc(stdin);
+            if (ch == EOF) break;
+            inbuf.push_back(static_cast<char>(ch));
+        }
         return 0;
     }
 

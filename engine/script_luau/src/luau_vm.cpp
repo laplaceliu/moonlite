@@ -1354,6 +1354,159 @@ BindResult impl_dev_flag(lua_State* L) noexcept {
     return 1;
 }
 
+BindResult impl_navmesh_build(lua_State* L) noexcept {
+    float width_f = 0.0f, depth_f = 0.0f, cell = 0.0f;
+    if (!read_f32(L, 1, width_f) || !read_f32(L, 2, depth_f) || !read_f32(L, 3, cell)) {
+        return std::unexpected("navmesh_build expects (width, depth, cellSize, blocked, originX?, originZ?)");
+    }
+    if (width_f < 1.0f || depth_f < 1.0f || width_f > 512.0f || depth_f > 512.0f || cell <= 0.0f) {
+        return std::unexpected("navmesh_build invalid dimensions/cell size");
+    }
+    size_t len = 0;
+    const char* blocked = lua_tolstring(L, 4, &len);
+    if (!blocked) return std::unexpected("navmesh_build expects a blocked-cell string");
+    float ox = 0.0f, oz = 0.0f;
+    if (!read_opt_f32(L, 5, 0.0f, ox) || !read_opt_f32(L, 6, 0.0f, oz)) {
+        return std::unexpected("navmesh_build expects finite origin coordinates");
+    }
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_navmesh_build(static_cast<uint32_t>(width_f), static_cast<uint32_t>(depth_f),
+                                          cell, ox, oz, std::string_view(blocked, len));
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_navmesh_clear(lua_State* L) noexcept {
+    if (auto* bridge = get_vm(L)->engine_bridge()) bridge->bridge_navmesh_clear();
+    return 0;
+}
+
+BindResult impl_navmesh_has(lua_State* L) noexcept {
+    bool has = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) has = bridge->bridge_navmesh_has();
+    lua_pushboolean(L, has ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_navmesh_walkable(lua_State* L) noexcept {
+    float x = 0.0f, z = 0.0f;
+    if (!read_f32(L, 1, x) || !read_f32(L, 2, z)) {
+        return std::unexpected("navmesh_walkable expects finite (x, z)");
+    }
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) ok = bridge->bridge_navmesh_walkable(x, z);
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_navmesh_path(lua_State* L) noexcept {
+    float sx = 0.0f, sy = 0.0f, sz = 0.0f, tx = 0.0f, ty = 0.0f, tz = 0.0f;
+    if (!read_f32(L, 1, sx) || !read_f32(L, 2, sy) || !read_f32(L, 3, sz) ||
+        !read_f32(L, 4, tx) || !read_f32(L, 5, ty) || !read_f32(L, 6, tz)) {
+        return std::unexpected("navmesh_path expects finite (sx, sy, sz, tx, ty, tz)");
+    }
+    constexpr uint32_t kMaxPoints = 64;
+    float points[kMaxPoints * 3]{};
+    uint32_t count = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        count = bridge->bridge_navmesh_find_path(sx, sy, sz, tx, ty, tz,
+                                                 std::span<float>(points, kMaxPoints * 3), kMaxPoints);
+    }
+    if (count == 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_createtable(L, static_cast<int>(count), 0);
+    for (uint32_t i = 0; i < count; ++i) {
+        lua_createtable(L, 0, 3);
+        set_table_number(L, "x", static_cast<double>(points[i * 3u + 0u]));
+        set_table_number(L, "y", static_cast<double>(points[i * 3u + 1u]));
+        set_table_number(L, "z", static_cast<double>(points[i * 3u + 2u]));
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    return 1;
+}
+
+BindResult impl_net_host(lua_State* L) noexcept {
+    float port_f = 0.0f;
+    if (!read_f32(L, 1, port_f) || port_f < 0.0f || port_f > 65535.0f) {
+        return std::unexpected("net_host expects port 0..65535");
+    }
+    uint16_t bound = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bound = bridge->bridge_net_host(static_cast<uint16_t>(port_f));
+    }
+    lua_pushnumber(L, static_cast<double>(bound));
+    return 1;
+}
+
+BindResult impl_net_join(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* url = lua_tolstring(L, 1, &len);
+    if (!url || len == 0) return std::unexpected("net_join expects an address string");
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_net_join(std::string_view(url, len));
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_net_disconnect(lua_State* L) noexcept {
+    if (auto* bridge = get_vm(L)->engine_bridge()) bridge->bridge_net_disconnect();
+    return 0;
+}
+
+BindResult impl_net_send_input(lua_State* L) noexcept {
+    float mx = 0.0f, mz = 0.0f;
+    if (!read_f32(L, 1, mx) || !read_f32(L, 2, mz)) {
+        return std::unexpected("net_send_input expects finite (move_x, move_z)");
+    }
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_net_send_input(mx, mz);
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_net_connected(lua_State* L) noexcept {
+    bool connected = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) connected = bridge->bridge_net_connected();
+    lua_pushboolean(L, connected ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_net_local_id(lua_State* L) noexcept {
+    uint64_t id = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) id = bridge->bridge_net_local_id();
+    lua_pushnumber(L, static_cast<double>(id));
+    return 1;
+}
+
+BindResult impl_net_players(lua_State* L) noexcept {
+    NetPlayerPacket players[64]{};
+    uint32_t count = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        count = bridge->bridge_net_players(std::span<NetPlayerPacket>(players, 64));
+    }
+    if (count > 64) count = 64;
+    lua_createtable(L, static_cast<int>(count), 0);
+    for (uint32_t i = 0; i < count; ++i) {
+        lua_createtable(L, 0, 6);
+        set_table_number(L, "id", static_cast<double>(players[i].peer_id));
+        set_table_number(L, "x", static_cast<double>(players[i].position[0]));
+        set_table_number(L, "y", static_cast<double>(players[i].position[1]));
+        set_table_number(L, "z", static_cast<double>(players[i].position[2]));
+        set_table_number(L, "score", static_cast<double>(players[i].score));
+        set_table_number(L, "seq", static_cast<double>(players[i].last_input_seq));
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    return 1;
+}
+
 BindResult impl_material(lua_State* L) noexcept {
     size_t len = 0;
     const char* name = lua_tolstring(L, 1, &len);
@@ -1515,6 +1668,18 @@ constexpr ApiRegEntry kMoonliteApiRegistry[] = {
     {"action", luau_trampoline<impl_action>, "action: (name: string) -> (axis: number, down: boolean, pressed: boolean)"},
     {"viewport", luau_trampoline<impl_viewport>, "viewport: () -> (width: number, height: number)"},
     {"dev_flag", luau_trampoline<impl_dev_flag>, "dev_flag: (name: string) -> string?"},
+    {"navmesh_build", luau_trampoline<impl_navmesh_build>, "navmesh_build: (width: number, depth: number, cellSize: number, blocked: string, originX: number?, originZ: number?) -> boolean"},
+    {"navmesh_clear", luau_trampoline<impl_navmesh_clear>, "navmesh_clear: () -> ()"},
+    {"navmesh_has", luau_trampoline<impl_navmesh_has>, "navmesh_has: () -> boolean"},
+    {"navmesh_walkable", luau_trampoline<impl_navmesh_walkable>, "navmesh_walkable: (x: number, z: number) -> boolean"},
+    {"navmesh_path", luau_trampoline<impl_navmesh_path>, "navmesh_path: (sx: number, sy: number, sz: number, tx: number, ty: number, tz: number) -> any"},
+    {"net_host", luau_trampoline<impl_net_host>, "net_host: (port: number) -> number"},
+    {"net_join", luau_trampoline<impl_net_join>, "net_join: (address: string) -> boolean"},
+    {"net_disconnect", luau_trampoline<impl_net_disconnect>, "net_disconnect: () -> ()"},
+    {"net_send_input", luau_trampoline<impl_net_send_input>, "net_send_input: (moveX: number, moveZ: number) -> boolean"},
+    {"net_connected", luau_trampoline<impl_net_connected>, "net_connected: () -> boolean"},
+    {"net_local_id", luau_trampoline<impl_net_local_id>, "net_local_id: () -> number"},
+    {"net_players", luau_trampoline<impl_net_players>, "net_players: () -> any"},
     {"material", luau_trampoline<impl_material>, "material: (name: string) -> number"},
     {"animator_create", luau_trampoline<impl_animator_create>, "animator_create: () -> number"},
     {"animator_add_state", luau_trampoline<impl_animator_add_state>, "animator_add_state: (animatorId: number, state: string, clipVfsPath: string, speed: number?, loop: boolean?) -> boolean"},
@@ -2682,6 +2847,18 @@ ModTickResult ModVmPool::tick_mod(std::string_view mod_id, double dt, double bud
 ModStatus ModVmPool::mod_status(std::string_view mod_id) const noexcept {
     auto it = mods_.find(std::string(mod_id));
     return it == mods_.end() ? ModStatus::Unloaded : it->second.status;
+}
+
+size_t ModVmPool::tick_all_mods(double dt, double budget_ms) noexcept {
+    std::vector<std::string> ids;
+    ids.reserve(mods_.size());
+    for (const auto& kv : mods_) ids.push_back(kv.first);
+    size_t executed = 0;
+    for (const auto& id : ids) {
+        const ModTickResult r = tick_mod(id, dt, budget_ms);
+        if (r.executed) ++executed;
+    }
+    return executed;
 }
 
 bool ModVmPool::fuse_mod(std::string_view mod_id, ModStatus reason) noexcept {

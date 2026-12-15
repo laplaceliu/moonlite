@@ -1,5 +1,6 @@
 #pragma once
 
+#include "moonlite/audio/ogg_opus.hpp"
 #include "moonlite/core/error.hpp"
 #include "moonlite/core/math.hpp"
 #include "moonlite/script/resource_handle.hpp"
@@ -26,6 +27,8 @@ struct AudioClipAsset {
     std::vector<float> samples; // Normalized [-1, 1] mono or interleaved stereo
 
     static Result<AudioClipAsset> decode_wav(std::span<const std::byte> wav_bytes) noexcept;
+    // Decodes an entire Ogg/Opus stream into interleaved float PCM using OggOpusStreamDecoder.
+    static Result<AudioClipAsset> decode_ogg_opus(std::span<const std::byte> ogg_bytes) noexcept;
     static std::vector<std::byte> encode_wav(std::span<const int16_t> pcm,
                                              uint32_t sample_rate = 48000,
                                              uint16_t channels = 1) noexcept;
@@ -120,7 +123,9 @@ struct SoundEmitterDesc {
 // Spatial 3D Audio Engine with AudioWorklet ring bridge, WAV clips, IMA-ADPCM streaming, AudioBuses, cone attenuation & reverb
 class AudioEngine : public script::ResourceHandleTarget {
 public:
-    explicit AudioEngine(uint32_t sample_rate = 48000) noexcept : sample_rate_(sample_rate) {}
+    explicit AudioEngine(uint32_t sample_rate = 48000) noexcept : sample_rate_(sample_rate) {
+        emitters_.emplace_back(); // slot 0 is the invalid sentinel
+    }
 
     uint32_t sample_rate() const noexcept { return sample_rate_; }
     uint32_t mix_buffer_frames(double dt_seconds) const noexcept {
@@ -144,6 +149,10 @@ public:
     uint32_t create_streaming_emitter(SoundEmitterDesc desc,
                                       std::vector<std::byte> encoded_adpcm,
                                       bool loop = true) noexcept;
+    // Streaming Ogg/Opus emitter: packets are decoded on demand by the mixer (no whole-track PCM).
+    uint32_t create_opus_stream_emitter(SoundEmitterDesc desc,
+                                        std::span<const std::byte> ogg_bytes,
+                                        bool loop = false) noexcept;
     void destroy_emitter(uint32_t id) noexcept;
     void set_listener(const SpatialListener& listener) noexcept { listener_ = listener; }
 
@@ -175,6 +184,9 @@ private:
         double phase{0.0};
         size_t clip_cursor{0};
         AudioStreamDecoder stream;
+        OggOpusStreamDecoder opus_stream;
+        std::vector<std::byte> opus_bytes;
+        bool opus_loop{false};
         bool alive{false};
         uint32_t script_refs{0};
         float remaining_sec{0.0f}; // <= 0 => unlimited
@@ -187,7 +199,7 @@ private:
     std::array<float, 4> bus_volumes_{1.0f, 1.0f, 1.0f, 1.0f};
     std::array<bool, 4> bus_muted_{false, false, false, false};
     std::vector<AudioClipAsset> clips_{AudioClipAsset{}}; // 0 = invalid
-    std::vector<EmitterSlot> emitters_{EmitterSlot{}};
+    std::vector<EmitterSlot> emitters_{};
     SpscAudioRingBuffer<16384> ring_;
     float reverb_delay_[4096]{};
     size_t reverb_cursor_{0};

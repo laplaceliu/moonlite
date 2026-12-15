@@ -31,6 +31,14 @@ public:
     VoidResult launch_module(std::string_view module, std::string_view fn_name,
                              double arg_dt = 0.0) noexcept;
 
+    // Configures a module/function that is automatically launched once the client sends
+    // `launch` (or `attach`) followed by `configurationDone`. This lets an IDE set
+    // breakpoints before the script starts running.
+    void configure_launch(std::string_view module, std::string_view fn_name,
+                          double arg_dt = 0.0) noexcept;
+    bool launch_configured() const noexcept { return launch_configured_; }
+    bool launch_started() const noexcept { return launch_started_; }
+
     // Handles one DAP JSON body (without the Content-Length header) and returns zero or
     // more framed DAP messages (response + events) concatenated in order.
     std::string handle_json(std::string_view json);
@@ -59,6 +67,12 @@ private:
     uint32_t seq_{1};
     uint32_t thread_id_{1};
     std::string pending_output_;
+    bool launch_configured_{false};
+    bool launch_requested_{false};
+    bool launch_started_{false};
+    std::string launch_module_;
+    std::string launch_fn_{"on_update"};
+    double launch_arg_dt_{1.0 / 60.0};
 };
 
 } // namespace moonlite::script

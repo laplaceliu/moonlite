@@ -29,6 +29,7 @@
 
 #if MOONLITE_HAS_FORGE_LIB
 #include "asset_importer.hpp"
+#include "editor_app.hpp"
 #include "hot_reload_ws.hpp"
 #include "project_scaffold.hpp"
 #include "scene_editor.hpp"
@@ -703,6 +704,7 @@ void test_forge_gltf_and_websocket_hot_reload() {
     ML_CHECK(imp->meshes_exported == 1);
     ML_CHECK(imp->animations_exported == 1);
     ML_CHECK(imp->textures_exported == 1);
+    ML_CHECK(imp->materials_exported == 1);
 
     auto read_all = [](const std::filesystem::path& p) {
         std::FILE* f = std::fopen(p.string().c_str(), "rb");
@@ -734,6 +736,17 @@ void test_forge_gltf_and_websocket_hot_reload() {
     auto mip0 = ktx_res->decode_level_rgba8(0);
     ML_CHECK(mip0.has_value());
     ML_CHECK((*mip0)[0] == 204 && (*mip0)[1] == 51 && (*mip0)[2] == 26);
+
+    // M3: glTF material exports .mat v2 with baseColor factors and fallback albedo texture path.
+    auto mat_bytes = read_all(out_dir / "TestMat.mat");
+    auto mat_doc = MaterialAssetDoc::deserialize(mat_bytes);
+    ML_CHECK(mat_doc.has_value());
+    if (mat_doc) {
+        ML_CHECK(std::fabs(mat_doc->base_color[0] - 0.8f) < 1e-3f);
+        ML_CHECK(std::fabs(mat_doc->base_color[1] - 0.2f) < 1e-3f);
+        ML_CHECK(std::fabs(mat_doc->base_color[2] - 0.1f) < 1e-3f);
+        ML_CHECK(mat_doc->albedo_ktx2_path == "tex_0.ktx2");
+    }
 
     // M3: import-gltf --compress bc7 produces block-compressed KTX2 that still decodes.
     const auto out_bc7 = tmp_dir / "imported_bc7";
@@ -816,6 +829,35 @@ void test_forge_gltf_and_websocket_hot_reload() {
     ML_CHECK(pub_res->fastcdc_chunks >= 1);
     ML_CHECK(std::filesystem::exists(pub_res->gpak_path));
     ML_CHECK(std::filesystem::exists(pub_res->manifest_path));
+
+    // FastCDC publish manifest drives delta-aware Range streaming with content-addressed caching.
+    {
+        const auto manifest_bytes = read_all(pub_res->manifest_path);
+        const std::string manifest_json(reinterpret_cast<const char*>(manifest_bytes.data()),
+                                        manifest_bytes.size());
+        auto manifest = GpakPublishManifest::parse_json(manifest_json);
+        ML_CHECK(manifest.has_value());
+        if (manifest) {
+            ML_CHECK(manifest->chunks.size() == pub_res->fastcdc_chunks);
+            ML_CHECK(manifest->total_size == pub_res->total_bytes);
+            ML_CHECK(manifest->gpak == "game.gpak");
+            const std::string gpak_url = "file://" + pub_res->gpak_path;
+            OpfsCacheBridge cdc_cache;
+            auto sess1 = GpakStreamSession::open_published_url(gpak_url, manifest_json, &cdc_cache);
+            ML_CHECK(sess1.has_value());
+            if (sess1) {
+                ML_CHECK(sess1->network_bytes_fetched() > 0);
+                ML_CHECK(sess1->fetch_essential().has_value());
+                ML_CHECK(cdc_cache.entry_count() > 0);
+            }
+            auto sess2 = GpakStreamSession::open_published_url(gpak_url, manifest_json, &cdc_cache);
+            ML_CHECK(sess2.has_value());
+            if (sess2) {
+                ML_CHECK(sess2->network_bytes_fetched() == 0); // all chunks reused from cache
+                ML_CHECK(sess2->fetch_essential().has_value());
+            }
+        }
+    }
 
     EcsWorld ed_world;
     const EntityId ed_ent = ed_world.spawn();
@@ -2393,6 +2435,45 @@ void test_m2_ogg_opus_decoder() {
     ML_CHECK(pairs == 4800);
     ML_CHECK(pair_peak > 0.01f);
     ML_CHECK(dec.frames_decoded() >= 4800);
+
+    // AudioClipAsset decode + AudioEngine streaming Opus emitter move the mixer output.
+    auto opus_clip = audio::AudioClipAsset::decode_ogg_opus(bytes);
+    ML_CHECK(opus_clip.has_value());
+    if (opus_clip) {
+        ML_CHECK(opus_clip->sample_rate == 48000);
+        ML_CHECK(opus_clip->channels == 2);
+        ML_CHECK(opus_clip->samples.size() > 9600);
+    }
+    {
+        audio::AudioEngine mix;
+        audio::SoundEmitterDesc desc{};
+        desc.position = {0.0f, 0.0f, 0.0f};
+        desc.gain = 1.0f;
+        const uint32_t emitter = mix.create_opus_stream_emitter(desc, bytes, false);
+        ML_CHECK(emitter > 0);
+        std::vector<float> pcm(1024);
+        float mix_peak = 0.0f;
+        for (int block = 0; block < 8; ++block) {
+            mix.mix_and_submit(pcm);
+            for (float s : pcm) mix_peak = std::max(mix_peak, std::fabs(s));
+        }
+        ML_CHECK(mix_peak > 0.005f);
+        ML_CHECK(mix.output_ring().readable() > 0);
+    }
+    {
+        // Engine script bridge play_sound routes Ogg/Opus files to the Opus decoder.
+        platform::HeadlessPlatformHost host;
+        EngineConfig cfg;
+        cfg.enable_webgpu = false;
+        MoonLiteEngine engine(host, cfg);
+        ML_CHECK(engine.initialize().has_value());
+        engine.vfs().mount_host_root((root / "tests" / "fixtures").string());
+        auto played = engine.luau().exec_source(
+            "local id = moonlite.play_sound('tiny_opus.ogg', 0, 0, 0, 1.0)\n"
+            "assert(id ~= nil and id > 0, 'ogg play_sound returned an emitter')\n",
+            "opus_play_sound");
+        ML_CHECK(played.has_value());
+    }
     std::printf("  Ogg/Opus decoder  : %zu packets, %zu frames decoded, peak %.3f verified\n",
                 dec.packet_count(), total_frames, peak);
 }
@@ -3241,6 +3322,84 @@ void test_m4_navmesh_debugger_and_profiler() {
         ML_CHECK(out.find("\"command\":\"disconnect\"") != std::string::npos);
     }
 
+    // 4b. DAP launch flow: launch + configurationDone starts the configured module and stops.
+    {
+        namespace fs = std::filesystem;
+        const fs::path pdir = fs::temp_directory_path() / "moonlite_m4_dap_launch";
+        std::error_code ec;
+        fs::remove_all(pdir, ec);
+        fs::create_directories(pdir / "scripts", ec);
+        if (std::FILE* f = std::fopen((pdir / "scripts" / "dap_mod.luau").string().c_str(), "wb")) {
+            const char* src =
+                "local M = {}\n"
+                "function M.on_update(dt)\n"
+                "    local x = 41\n"
+                "    persistent.dap_launch = x + 1\n"
+                "end\n"
+                "return M\n";
+            std::fwrite(src, 1, std::strlen(src), f);
+            std::fclose(f);
+        }
+        EcsWorld w;
+        Vfs v;
+        v.mount_host_root(pdir.string());
+        script::LuauVm vm(w, v);
+        ML_CHECK(vm.initialize().has_value());
+        script::DapSession dap(vm);
+        dap.configure_launch("dap_mod", "on_update", 1.0 / 60.0);
+        auto send = [&](std::string_view json) { return dap.handle_framed(script::DapSession::frame(json)); };
+        (void)send(R"({"seq":1,"type":"request","command":"initialize"})");
+        auto bp_out = send(R"({"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"name":"dap_mod.luau","path":"scripts/dap_mod.luau"},"breakpoints":[{"line":4}]}})");
+        ML_CHECK(bp_out.find("\"verified\":true") != std::string::npos);
+        auto launch_out = send(R"({"seq":3,"type":"request","command":"launch","arguments":{}})");
+        ML_CHECK(launch_out.find("\"success\":true") != std::string::npos);
+        auto cfg_out = send(R"({"seq":4,"type":"request","command":"configurationDone"})");
+        ML_CHECK(cfg_out.find("\"event\":\"stopped\"") != std::string::npos);
+        ML_CHECK(vm.debug_paused());
+        ML_CHECK(vm.debug_state().line == 4);
+        auto cont_out = send(R"({"seq":5,"type":"request","command":"continue"})");
+        ML_CHECK(cont_out.find("\"event\":\"terminated\"") != std::string::npos);
+        ML_CHECK(!vm.debug_paused());
+        ML_CHECK(vm.exec_source("assert(persistent.dap_launch == 42)", "dap_launch_check").has_value());
+        fs::remove_all(pdir, ec);
+    }
+
+    // 4c. NavMesh integrated into MoonLiteEngine + Luau bindings.
+    {
+        platform::HeadlessPlatformHost host;
+        EngineConfig cfg;
+        cfg.enable_webgpu = false;
+        MoonLiteEngine engine(host, cfg);
+        ML_CHECK(engine.initialize().has_value());
+        auto probe = engine.luau().exec_source(R"LUANAV(
+local cells = {}
+for z = 0, 7 do
+    for x = 0, 7 do
+        if x == 4 and z ~= 7 then cells[#cells + 1] = "1" else cells[#cells + 1] = "0" end
+    end
+end
+local blocked = table.concat(cells)
+assert(moonlite.navmesh_build(8, 8, 1.0, blocked), "navmesh build")
+assert(moonlite.navmesh_has(), "navmesh active")
+assert(not moonlite.navmesh_walkable(4.5, 0.5))
+assert(moonlite.navmesh_walkable(0.5, 0.5))
+local path = moonlite.navmesh_path(0.5, 0.0, 0.5, 7.5, 0.0, 0.5)
+assert(path ~= nil and #path >= 2, "navmesh path")
+local length = 0.0
+for i = 2, #path do
+    local dx = path[i].x - path[i - 1].x
+    local dz = path[i].z - path[i - 1].z
+    length = length + math.sqrt(dx * dx + dz * dz)
+end
+assert(length > 8.0, "path detours around the wall")
+)LUANAV", "navmesh_integration");
+        ML_CHECK(probe.has_value());
+        ML_CHECK(engine.has_navmesh());
+        navmesh::NavPath cpp_path;
+        ML_CHECK(engine.navmesh_find_path({0.5f, 0.0f, 0.5f}, {7.5f, 0.0f, 0.5f}, cpp_path));
+        ML_CHECK(cpp_path.valid && cpp_path.length > 8.0f);
+    }
+
     // 5. Runtime frame profiler + built-in profiler UI panel + engine integration.
     {
         core::FrameProfiler pf;
@@ -3361,7 +3520,7 @@ void test_m5_host_protocol_netcode_and_mods() {
         ML_CHECK(read_back.has_value() && *read_back == save);
         ML_CHECK(web.submit_leaderboard("weekly", 1337).has_value());
         auto iap = web.purchase_iap("starter_pack");
-        ML_CHECK(iap.has_value() && *iap);
+        ML_CHECK(iap.has_value() && !*iap); // async host approval pending
         std::vector<std::byte> relay = {std::byte{9}, std::byte{8}, std::byte{7}};
         ML_CHECK(web.send_multiplayer_message("state", relay).has_value());
 
@@ -3393,6 +3552,28 @@ void test_m5_host_protocol_netcode_and_mods() {
         ML_CHECK(web.take_host_response(1, injected));
         ML_CHECK(injected.payload_json.find("saved") != std::string::npos);
         ML_CHECK(web.protocol_version() == 1);
+
+        // Bidirectional host responses: IAP approval and remote cloud-save read.
+        const std::string iap_resp = platform::HostProtocolV1::make_response(3, true, "{\"purchased\":true}");
+        web.inject_host_message(iap_resp);
+        auto iap_ok = web.purchase_iap("starter_pack");
+        ML_CHECK(iap_ok.has_value() && *iap_ok);
+        ML_CHECK(web.sent_messages().size() == 4); // cached result, no duplicate request
+
+        auto remote_missing = web.read_cloud_save("remote_slot");
+        ML_CHECK(!remote_missing.has_value());
+        ML_CHECK(web.sent_messages().size() == 5);
+        const std::string remote_resp = platform::HostProtocolV1::make_response(
+            5, true, "{\"data\":\"" + platform::HostProtocolV1::base64_encode(save) + "\"}");
+        web.inject_host_message(remote_resp);
+        auto remote_read = web.read_cloud_save("remote_slot");
+        ML_CHECK(remote_read.has_value() && *remote_read == save);
+        ML_CHECK(web.sent_messages().size() == 5);
+        web.inject_host_message(platform::HostProtocolV1::make_response(2, true, "{}"));
+        web.inject_host_message(platform::HostProtocolV1::make_response(4, true, "{}"));
+        ML_CHECK(web.pending_host_requests() == 0);
+        ML_CHECK(web.host_messages_received() >= 3);
+        ML_CHECK(web.last_leaderboard_ok());
     }
 
     // 2. 16-player authoritative netcode over loopback transport.
@@ -3631,6 +3812,26 @@ void test_m5_host_protocol_netcode_and_mods() {
         pool.unload_mod("mod_good");
         ML_CHECK(pool.active_mod_count() == 0);
         ML_CHECK(pool.mod_status("mod_good") == script::ModStatus::Unloaded);
+
+        // Engine runtime integration: load/tick/unload signed mods through MoonLiteEngine.
+        platform::HeadlessPlatformHost host;
+        EngineConfig cfg;
+        cfg.enable_webgpu = false;
+        MoonLiteEngine engine(host, cfg);
+        ML_CHECK(engine.initialize().has_value());
+        ML_CHECK(engine.load_signed_mod("engine_mod", signed_good,
+                                        script::ModLimits{2ULL * 1024 * 1024, 5.0}, key).has_value());
+        ML_CHECK(engine.mod_status("engine_mod") == script::ModStatus::Loaded);
+        for (int f = 0; f < 3; ++f) engine.tick(1.0 / 60.0);
+        auto* engine_mod_vm = engine.mods().find_mod("engine_mod");
+        ML_CHECK(engine_mod_vm != nullptr);
+        if (engine_mod_vm) {
+            auto ok = engine_mod_vm->exec_source(
+                "assert(persistent.ticks == 3, 'engine ticked loaded mod')", "engine_mod_check");
+            ML_CHECK(ok.has_value());
+        }
+        engine.unload_mod("engine_mod");
+        ML_CHECK(engine.mod_status("engine_mod") == script::ModStatus::Unloaded);
     }
 
     // 5. Store launch sample #2: pure-Luau multiplayer-capable Relay Arena boots and simulates.
@@ -3641,6 +3842,8 @@ void test_m5_host_protocol_netcode_and_mods() {
         if (!root.empty()) {
             const fs::path sample = root / "samples" / "relay_arena_luau";
             ML_CHECK(fs::exists(sample / "scripts" / "main.luau"));
+            ML_CHECK(fs::exists(root / "samples" / "store_host" / "index.html"));
+            ML_CHECK(fs::exists(root / "samples" / "store_host" / "host.js"));
             platform::HeadlessPlatformHost host;
             EngineConfig cfg;
             cfg.enable_webgpu = false;
@@ -3659,6 +3862,59 @@ void test_m5_host_protocol_netcode_and_mods() {
                 "relay_sample_check");
             ML_CHECK(check.has_value());
         }
+    }
+
+    // 6. Engine multiplayer runtime + Luau net bindings: host/join/tick/inputs/players over UDP.
+    {
+        platform::HeadlessPlatformHost host_s;
+        platform::HeadlessPlatformHost host_c;
+        EngineConfig cfg;
+        cfg.enable_webgpu = false;
+        MoonLiteEngine server(host_s, cfg);
+        MoonLiteEngine client(host_c, cfg);
+        ML_CHECK(server.initialize().has_value());
+        ML_CHECK(client.initialize().has_value());
+        const uint16_t port = server.net_host(0);
+        ML_CHECK(port > 0);
+        ML_CHECK(server.net_bound_port() == port);
+        ML_CHECK(server.net_connected());
+        auto join_script = client.luau().exec_source(
+            "assert(moonlite.net_join('127.0.0.1:" + std::to_string(port) + "'), 'net_join')\n"
+            "assert(moonlite.net_connected(), 'client connected flag')\n",
+            "net_join_lua");
+        ML_CHECK(join_script.has_value());
+        for (int f = 0; f < 8; ++f) {
+            server.tick(1.0 / 60.0);
+            client.tick(1.0 / 60.0);
+        }
+        script::NetPlayerPacket splayers[16]{};
+        script::NetPlayerPacket cplayers[16]{};
+        ML_CHECK(server.net_poll_players(std::span<script::NetPlayerPacket>(splayers, 16)) == 1);
+        ML_CHECK(client.net_poll_players(std::span<script::NetPlayerPacket>(cplayers, 16)) == 1);
+        ML_CHECK(client.net_local_id() != 0);
+        auto net_input = client.luau().exec_source(
+            "assert(moonlite.net_send_input(1.0, 0.0), 'send input')\n"
+            "local players = moonlite.net_players()\n"
+            "assert(#players >= 1, 'client snapshot players')\n",
+            "net_input_lua");
+        ML_CHECK(net_input.has_value());
+        for (int f = 0; f < 8; ++f) {
+            server.tick(1.0 / 60.0);
+            client.tick(1.0 / 60.0);
+        }
+        script::NetPlayerPacket moved[16]{};
+        const size_t n = server.net_poll_players(std::span<script::NetPlayerPacket>(moved, 16));
+        ML_CHECK(n == 1);
+        if (n == 1) ML_CHECK(moved[0].position[0] > 0.0f);
+        auto table_probe = client.luau().exec_source(
+            "local players = moonlite.net_players()\n"
+            "assert(#players >= 1 and players[1].x ~= nil and players[1].id ~= nil)\n",
+            "net_players_table_lua");
+        ML_CHECK(table_probe.has_value());
+        client.net_disconnect();
+        ML_CHECK(!client.net_connected());
+        server.net_disconnect();
+        ML_CHECK(!server.net_connected());
     }
 
     std::printf("  Host Protocol v1  : hello/cloud/leaderboard/IAP/multiplayer envelopes + base64 + responses\n");
@@ -3930,7 +4186,60 @@ void test_m4_forge_editor() {
     }
     ML_CHECK(restored);
 
+    // 7. Usable EditorApp shell: loads a scaffolded project, runs UI/profiler frames, saves scene.
+    {
+        namespace fs = std::filesystem;
+        const fs::path proj = fs::temp_directory_path() / "moonlite_m4_editor_app";
+        std::error_code ec;
+        fs::remove_all(proj, ec);
+        forge::ProjectScaffoldOptions sopts;
+        sopts.dir = proj.string();
+        sopts.title = "Editor App Demo";
+        ML_CHECK(forge::scaffold_project(sopts).has_value());
+        forge::EditorOptions eopts;
+        eopts.project_dir = proj.string();
+        eopts.enable_webgpu = false;
+        eopts.width = 640;
+        eopts.height = 360;
+        eopts.max_frames = 2;
+        forge::EditorApp app;
+        auto init_res = app.initialize(std::move(eopts));
+        ML_CHECK(init_res.has_value());
+        if (init_res) {
+            ML_CHECK(app.editor().hierarchy().size() >= 2);
+            ML_CHECK(app.profiler_visible());
+            app.set_profiler_visible(false);
+            app.frame(1.0 / 60.0);
+            ML_CHECK(app.frames_rendered() == 1);
+            app.set_profiler_visible(true);
+            app.frame(1.0 / 60.0);
+            ML_CHECK(app.ui().last_frame_rect_count() > 0);
+            ML_CHECK(app.ui().last_frame_text_count() >= 5);
+            if (!app.editor().hierarchy().empty()) {
+                app.editor().select(app.editor().hierarchy().front().id);
+                ML_CHECK(app.editor().selected_valid());
+            }
+            ML_CHECK(app.save_scene());
+            std::vector<std::byte> saved;
+            if (std::FILE* f = std::fopen((proj / "scenes" / "main.scene").string().c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long sz = std::ftell(f);
+                std::rewind(f);
+                saved.resize(static_cast<size_t>(sz > 0 ? sz : 0));
+                if (!saved.empty()) {
+                    const size_t got = std::fread(saved.data(), 1, saved.size(), f);
+                    ML_CHECK(got == saved.size());
+                }
+                std::fclose(f);
+            }
+            auto doc = forge::SceneDocument::deserialize(saved);
+            ML_CHECK(doc.has_value() && doc->entities.size() >= 2);
+        }
+        fs::remove_all(proj, ec);
+    }
+
     std::printf("  Forge editor      : hierarchy + GPU-era CPU pick + gizmo T/R/S undo + PIE rollback\n");
+    std::printf("  Forge editor app  : project scene load + UiContext panels + profiler + save verified\n");
 }
 #endif
 } // namespace

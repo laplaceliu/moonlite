@@ -249,6 +249,7 @@ Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::st
 
     // 3. Export textures (.ktx2) from glTF images (stb_image PNG/JPEG/TGA) or material baseColor fallback
     const std::filesystem::path gltf_parent = std::filesystem::path(path_str).parent_path();
+    std::vector<std::string> image_files(static_cast<size_t>(data->images_count));
     if (data->images_count > 0) {
         for (cgltf_size ii = 0; ii < data->images_count; ++ii) {
             const cgltf_image& img = data->images[ii];
@@ -280,6 +281,7 @@ Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::st
                     cgltf_free(data);
                     return make_error(ErrorCode::IoError, "failed to write .ktx2 file");
                 }
+                image_files[static_cast<size_t>(ii)] = fname;
                 ++summary.textures_exported;
                 summary.output_files.push_back(out_path.string());
             } else if (decoded) {
@@ -287,6 +289,7 @@ Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::st
             }
         }
     }
+    std::vector<std::string> fallback_tex(static_cast<size_t>(data->materials_count));
     if (summary.textures_exported == 0 && data->materials_count > 0) {
         const uint32_t count = static_cast<uint32_t>(data->materials_count);
         for (uint32_t ti = 0; ti < count; ++ti) {
@@ -317,9 +320,59 @@ Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::st
                 cgltf_free(data);
                 return make_error(ErrorCode::IoError, "failed to write .ktx2 file");
             }
+            fallback_tex[ti] = fname;
             ++summary.textures_exported;
             summary.output_files.push_back(out_path.string());
         }
+    }
+
+    // 4. Export PBR materials (.mat v2) with texture slots resolved from the exported KTX2 files.
+    auto resolve_view = [&](const cgltf_texture_view& view) -> std::string {
+        if (!view.texture || !view.texture->image) return {};
+        const ptrdiff_t idx = view.texture->image - data->images;
+        if (idx < 0 || static_cast<size_t>(idx) >= image_files.size()) return {};
+        return image_files[static_cast<size_t>(idx)];
+    };
+    for (cgltf_size mi = 0; mi < data->materials_count; ++mi) {
+        const cgltf_material& gm = data->materials[mi];
+        MaterialAssetDoc doc;
+        doc.name = gm.name ? std::string(gm.name) : ("Material_" + std::to_string(mi));
+        if (gm.has_pbr_metallic_roughness) {
+            for (int c = 0; c < 4; ++c) doc.base_color[c] = gm.pbr_metallic_roughness.base_color_factor[c];
+            doc.roughness = gm.pbr_metallic_roughness.roughness_factor;
+            doc.metallic = gm.pbr_metallic_roughness.metallic_factor;
+            doc.albedo_ktx2_path = resolve_view(gm.pbr_metallic_roughness.base_color_texture);
+            doc.metallic_roughness_ktx2_path =
+                resolve_view(gm.pbr_metallic_roughness.metallic_roughness_texture);
+        }
+        if (doc.albedo_ktx2_path.empty() && mi < fallback_tex.size()) {
+            doc.albedo_ktx2_path = fallback_tex[static_cast<size_t>(mi)];
+        }
+        doc.normal_ktx2_path = resolve_view(gm.normal_texture);
+        doc.normal_scale = gm.normal_texture.scale > 0.0f ? gm.normal_texture.scale : 1.0f;
+        doc.ao_ktx2_path = resolve_view(gm.occlusion_texture);
+
+        auto serialized_mat = doc.serialize();
+        if (!serialized_mat) {
+            cgltf_free(data);
+            return std::unexpected(serialized_mat.error());
+        }
+        std::string fname;
+        fname.reserve(doc.name.size() + 4);
+        for (char c : doc.name) {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '_' || c == '-';
+            fname.push_back(ok ? c : '_');
+        }
+        if (fname.empty()) fname = "mat_" + std::to_string(mi);
+        fname += ".mat";
+        const auto out_path = out_root / fname;
+        if (!write_bytes(out_path, *serialized_mat)) {
+            cgltf_free(data);
+            return make_error(ErrorCode::IoError, "failed to write .mat file");
+        }
+        ++summary.materials_exported;
+        summary.output_files.push_back(out_path.string());
     }
 
     cgltf_free(data);

@@ -93,6 +93,16 @@ struct InputStatePacket {
 };
 static_assert(sizeof(InputStatePacket) == 40);
 
+// 32-byte network player snapshot packet for script-facing moonlite.net_players()
+struct NetPlayerPacket {
+    uint64_t peer_id{0};
+    float position[3]{0.0f, 0.0f, 0.0f};
+    int32_t score{0};
+    uint32_t last_input_seq{0};
+    uint32_t pad{0};
+};
+static_assert(sizeof(NetPlayerPacket) == 32);
+
 inline bool all_finite(const TransformPacket& p) noexcept {
     return std::isfinite(p.pos[0]) && std::isfinite(p.pos[1]) && std::isfinite(p.pos[2]) &&
            std::isfinite(p.rot[0]) && std::isfinite(p.rot[1]) && std::isfinite(p.rot[2]) && std::isfinite(p.rot[3]);

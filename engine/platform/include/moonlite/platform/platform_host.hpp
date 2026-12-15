@@ -167,11 +167,24 @@ public:
     void clear_sent_messages() noexcept { sent_messages_.clear(); }
     void inject_host_message(std::string_view json) noexcept;
     bool take_host_response(uint32_t id, HostProtocolEnvelope& out) noexcept;
+    // Drains queued parent->iframe postMessage payloads on Web; no-op on native tests.
+    void poll_host_messages() noexcept;
     uint32_t protocol_version() const noexcept { return HostProtocolV1::kVersion; }
+    bool last_leaderboard_ok() const noexcept { return last_leaderboard_ok_; }
+    size_t pending_host_requests() const noexcept { return pending_requests_.size(); }
+    size_t host_messages_received() const noexcept { return host_messages_received_; }
 
 private:
+    struct PendingRequest {
+        uint32_t id{0};
+        std::string method;
+        std::string key;
+    };
+
     void post_host_message(std::string_view json) noexcept;
-    uint32_t send_request(std::string_view method, std::string_view params) noexcept;
+    uint32_t send_request(std::string_view method, std::string_view params,
+                          std::string_view key = {}) noexcept;
+    void process_host_response(const HostProtocolEnvelope& env) noexcept;
 
     ViewportConfig cfg_;
     bool quit_requested_{false};
@@ -185,6 +198,10 @@ private:
     uint32_t next_request_id_{1};
     std::vector<std::string> sent_messages_;
     std::vector<HostProtocolEnvelope> responses_;
+    std::vector<PendingRequest> pending_requests_;
+    std::vector<std::pair<std::string, bool>> iap_results_;
+    bool last_leaderboard_ok_{true};
+    size_t host_messages_received_{0};
 };
 
 #if MOONLITE_ENABLE_SDL3

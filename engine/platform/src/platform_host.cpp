@@ -30,6 +30,63 @@ std::string json_quote(std::string_view in) {
     return out;
 }
 
+bool json_find_value_pos(std::string_view json, std::string_view key, size_t& out_pos) {
+    std::string needle;
+    needle.reserve(key.size() + 2);
+    needle.push_back('"');
+    needle.append(key);
+    needle.push_back('"');
+    size_t search = 0;
+    while (true) {
+        const size_t p = json.find(needle, search);
+        if (p == std::string_view::npos) return false;
+        size_t q = p + needle.size();
+        while (q < json.size() && (json[q] == ' ' || json[q] == '\t' || json[q] == '\r' || json[q] == '\n')) ++q;
+        if (q < json.size() && json[q] == ':') {
+            ++q;
+            while (q < json.size() && (json[q] == ' ' || json[q] == '\t' || json[q] == '\r' || json[q] == '\n')) ++q;
+            out_pos = q;
+            return true;
+        }
+        search = p + needle.size();
+    }
+}
+
+bool json_get_string(std::string_view json, std::string_view key, std::string& out) {
+    size_t p = 0;
+    if (!json_find_value_pos(json, key, p) || p >= json.size() || json[p] != '"') return false;
+    ++p;
+    out.clear();
+    while (p < json.size()) {
+        const char c = json[p++];
+        if (c == '"') return true;
+        if (c != '\\') {
+            out.push_back(c);
+            continue;
+        }
+        if (p >= json.size()) return false;
+        const char e = json[p++];
+        switch (e) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            default: out.push_back(e); break;
+        }
+    }
+    return false;
+}
+
+bool json_get_bool(std::string_view json, std::string_view key, bool& out) {
+    size_t p = 0;
+    if (!json_find_value_pos(json, key, p)) return false;
+    if (json.substr(p, 4) == "true") { out = true; return true; }
+    if (json.substr(p, 5) == "false") { out = false; return true; }
+    return false;
+}
+
 } // namespace
 
 VoidResult HeadlessPlatformHost::write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept {
@@ -68,9 +125,11 @@ void WebPlatformHost::post_host_message(std::string_view json) noexcept {
 #endif
 }
 
-uint32_t WebPlatformHost::send_request(std::string_view method, std::string_view params) noexcept {
+uint32_t WebPlatformHost::send_request(std::string_view method, std::string_view params,
+                                       std::string_view key) noexcept {
     const uint32_t id = next_request_id_++;
     const std::string msg = HostProtocolV1::make_request(id, method, params, app_id_);
+    pending_requests_.push_back(PendingRequest{id, std::string(method), std::string(key)});
     post_host_message(msg);
     return id;
 }
@@ -84,10 +143,61 @@ void WebPlatformHost::send_host_hello() noexcept {
     post_host_message(HostProtocolV1::make_hello(app_id_, session_id_));
 }
 
+void WebPlatformHost::process_host_response(const HostProtocolEnvelope& env) noexcept {
+    PendingRequest req{};
+    bool matched = false;
+    for (auto it = pending_requests_.begin(); it != pending_requests_.end(); ++it) {
+        if (it->id == env.id) {
+            req = *it;
+            pending_requests_.erase(it);
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) return;
+    if (req.method == "host.cloudSave.read") {
+        if (!env.ok) return;
+        std::string b64;
+        if (!json_get_string(env.payload_json, "data", b64)) return;
+        auto decoded = HostProtocolV1::base64_decode(b64);
+        if (!decoded) return;
+        bool replaced = false;
+        for (auto& kv : local_cache_) {
+            if (kv.first == req.key) {
+                kv.second = std::move(*decoded);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            local_cache_.emplace_back(req.key, std::move(*decoded));
+        }
+    } else if (req.method == "host.iap.purchase") {
+        bool purchased = env.ok;
+        bool payload_purchased = false;
+        if (json_get_bool(env.payload_json, "purchased", payload_purchased)) {
+            purchased = purchased && payload_purchased;
+        }
+        bool replaced = false;
+        for (auto& kv : iap_results_) {
+            if (kv.first == req.key) {
+                kv.second = purchased;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) iap_results_.emplace_back(req.key, purchased);
+    } else if (req.method == "host.leaderboard.submit") {
+        last_leaderboard_ok_ = env.ok;
+    }
+}
+
 void WebPlatformHost::inject_host_message(std::string_view json) noexcept {
     auto env = HostProtocolV1::parse(json);
     if (!env) return;
+    ++host_messages_received_;
     if (env->type == "response") {
+        process_host_response(*env);
         responses_.push_back(std::move(*env));
     }
 }
@@ -101,6 +211,45 @@ bool WebPlatformHost::take_host_response(uint32_t id, HostProtocolEnvelope& out)
         }
     }
     return false;
+}
+
+#if defined(__EMSCRIPTEN__)
+EM_JS(void, ml_web_host_hook_inbox, (), {
+    if (typeof window === 'undefined' || window.__mlHostHooked) return;
+    window.__mlHostHooked = true;
+    window.__mlHostInbox = [];
+    window.addEventListener('message', (e) => {
+        try {
+            if (typeof e.data === 'string') {
+                window.__mlHostInbox.push(e.data);
+            } else if (e.data && typeof e.data === 'object') {
+                window.__mlHostInbox.push(JSON.stringify(e.data));
+            }
+        } catch (err) {}
+    });
+});
+
+EM_JS(int, ml_web_host_pop, (char* out, int cap), {
+    const inbox = window.__mlHostInbox;
+    if (!inbox || inbox.length === 0) return -1;
+    const s = inbox.shift();
+    const bytes = new TextEncoder().encode(s);
+    const n = Math.min(bytes.length, cap);
+    HEAPU8.set(bytes.subarray(0, n), out);
+    return n;
+});
+#endif
+
+void WebPlatformHost::poll_host_messages() noexcept {
+#if defined(__EMSCRIPTEN__)
+    ml_web_host_hook_inbox();
+    for (int guard = 0; guard < 32; ++guard) {
+        char buf[8192];
+        const int n = ml_web_host_pop(buf, static_cast<int>(sizeof(buf)));
+        if (n <= 0) break;
+        inject_host_message(std::string_view(buf, static_cast<size_t>(n)));
+    }
+#endif
 }
 
 #if defined(__EMSCRIPTEN__)
@@ -242,6 +391,7 @@ EM_JS(int, ml_web_viz_key, (), {
 
 bool WebPlatformHost::poll_events() noexcept {
 #if defined(__EMSCRIPTEN__)
+    poll_host_messages();
     if (!web_input_hooked_) {
         web_input_hooked_ = true;
         ml_web_hook_input();
@@ -313,8 +463,8 @@ Result<std::vector<std::byte>> WebPlatformHost::read_cloud_save(std::string_view
         if (kv.first == key) return kv.second;
     }
     const std::string params = "{\"key\":" + json_quote(key) + "}";
-    (void)send_request("host.cloudSave.read", params);
-    return make_error(ErrorCode::NotFound, "cloud save key missing");
+    (void)send_request("host.cloudSave.read", params, key);
+    return make_error(ErrorCode::NotFound, "cloud save key missing (async host response pending)");
 }
 
 VoidResult WebPlatformHost::submit_leaderboard(std::string_view board, int64_t score) noexcept {
@@ -325,9 +475,14 @@ VoidResult WebPlatformHost::submit_leaderboard(std::string_view board, int64_t s
 }
 
 Result<bool> WebPlatformHost::purchase_iap(std::string_view product_id) noexcept {
+    for (const auto& kv : iap_results_) {
+        if (kv.first == product_id) return kv.second;
+    }
     const std::string params = "{\"product\":" + json_quote(product_id) + "}";
-    (void)send_request("host.iap.purchase", params);
-    return true;
+    (void)send_request("host.iap.purchase", params, product_id);
+    // Purchase result arrives asynchronously from the storefront host; until the response
+    // is delivered, report false instead of optimistically approving the purchase.
+    return false;
 }
 
 VoidResult WebPlatformHost::send_multiplayer_message(std::string_view channel,
