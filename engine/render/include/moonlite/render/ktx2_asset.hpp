@@ -40,14 +40,8 @@ struct Ktx2Texture {
     uint32_t supercompression_scheme{kSupercompressionNone};
     std::vector<Ktx2Level> levels; // mip 0..N-1
 
-    // Build mipmapped KTX2 from RGBA8 pixels (optionally BC7/ASTC hardware-block compressed
-    // and/or Zstd-supercompressed).
-    static Result<std::vector<std::byte>> pack_rgba8(uint32_t width, uint32_t height,
-                                                     std::span<const uint8_t> rgba,
-                                                     bool generate_mips = true,
-                                                     bool use_zstd = true,
-                                                     Ktx2Compression compression = Ktx2Compression::None) noexcept;
-
+    // KTX2 offline encoding (mip generation + BC7/ASTC + Zstd) lives in the native-only
+    // Forge asset pipeline: see tools/forge/ktx2_encoder.hpp (pack_rgba8_offline).
     static Result<Ktx2Texture> parse(std::span<const std::byte> data) noexcept;
     Result<std::vector<uint8_t>> decode_level_rgba8(uint32_t level_index) const noexcept;
     // Returns the level payload after Zstd supercompression expansion: RGBA8 pixels for

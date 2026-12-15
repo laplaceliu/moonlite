@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
             hot_reload_port = static_cast<uint16_t>(std::strtol(argv[++i], nullptr, 10));
         }
     }
+    (void)use_sdl; // Only consumed when MOONLITE_ENABLE_SDL3=1
 
     std::unique_ptr<platform::PlatformHost> host;
     EngineConfig cfg;

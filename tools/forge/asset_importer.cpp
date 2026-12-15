@@ -2,6 +2,7 @@
 
 #include "moonlite/anim/animation.hpp"
 #include "moonlite/core/math.hpp"
+#include "ktx2_encoder.hpp"
 #include "moonlite/render/ktx2_asset.hpp"
 #include "moonlite/render/mesh_asset.hpp"
 
@@ -267,7 +268,7 @@ Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::st
             }
             if (decoded && w > 0 && h > 0) {
                 std::span<const uint8_t> rgba(decoded, size_t(w) * size_t(h) * 4);
-                auto ktx = render::Ktx2Texture::pack_rgba8(
+                auto ktx = pack_rgba8_offline(
                     static_cast<uint32_t>(w), static_cast<uint32_t>(h), rgba, true, true, compression);
                 stbi_image_free(decoded);
                 if (!ktx) {
@@ -309,7 +310,7 @@ Result<GltfImportSummary> import_gltf_to_dir(std::string_view gltf_path, std::st
                 rgba[i * 4 + 2] = b;
                 rgba[i * 4 + 3] = a;
             }
-            auto ktx = render::Ktx2Texture::pack_rgba8(W, H, rgba, true, true, compression);
+            auto ktx = pack_rgba8_offline(W, H, rgba, true, true, compression);
             if (!ktx) {
                 cgltf_free(data);
                 return std::unexpected(ktx.error());

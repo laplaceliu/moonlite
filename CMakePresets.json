@@ -1,0 +1,35 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "studio-wasm",
+      "displayName": "MoonLite Studio WASM worker target",
+      "description": "Run with: emcmake cmake --preset studio-wasm",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-studio-wasm",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "MOONLITE_BUILD_TOOLS": "ON",
+        "MOONLITE_BUILD_SAMPLES": "OFF",
+        "MOONLITE_BUILD_TESTS": "OFF",
+        "MOONLITE_SINGLE_THREADED": "ON",
+        "MOONLITE_ENABLE_LUAU_COMPILER": "ON",
+        "MOONLITE_ENABLE_LTO": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "studio-wasm",
+      "configurePreset": "studio-wasm",
+      "targets": [
+        "moonlite_studio_wasm"
+      ]
+    }
+  ]
+}

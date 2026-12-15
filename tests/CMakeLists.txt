@@ -33,3 +33,19 @@ if(EMSCRIPTEN)
     moonlite_configure_target(moonlite_luau_size_probe)
     moonlite_optimize_wasm(moonlite_luau_size_probe)
 endif()
+
+add_executable(moonlite_editor_core_tests
+test_editor_core.cpp
+)
+
+target_link_libraries(moonlite_editor_core_tests PRIVATE
+    moonlite_editor_core
+)
+
+moonlite_configure_target(moonlite_editor_core_tests)
+
+if(EMSCRIPTEN AND MOONLITE_ENABLE_LUAU_COMPILER)
+    target_link_options(moonlite_editor_core_tests PRIVATE -fwasm-exceptions)
+endif()
+
+add_test(NAME moonlite_editor_core_tests COMMAND moonlite_editor_core_tests)

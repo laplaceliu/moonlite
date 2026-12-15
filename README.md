@@ -77,6 +77,19 @@ cmake --build build-wasm-mt --target moonlite_vertical_slice -j
 node build-wasm-mt/samples/moonlite_vertical_slice.js
 ```
 
+### MoonLite Studio WASM (`studio-wasm` preset)
+
+```bash
+source "${EMSDK:-$HOME/.local/emsdk}/emsdk_env.sh"
+emcmake cmake --preset studio-wasm
+cmake --build --preset studio-wasm -j
+# Outputs build-studio-wasm/tools/editor_core/moonlite_studio.js + moonlite_studio.wasm
+```
+
+The generated module is loaded by `moonlite-studio/src/vs/workbench/contrib/moonlite/worker/moonliteViewport.worker.ts`.
+Its exported C API (`ml_studio_wasm_init`, `ml_studio_wasm_tick`, `ml_studio_wasm_resize`,
+`ml_studio_wasm_shutdown`) keeps rendering off the VS Code renderer thread.
+
 ### ASan + UBSan + LSan Verification
 ```bash
 cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DMOONLITE_ENABLE_ASAN=ON -DMOONLITE_ENABLE_UBSAN=ON

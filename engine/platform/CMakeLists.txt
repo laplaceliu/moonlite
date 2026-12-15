@@ -3,6 +3,7 @@ add_library(moonlite_platform STATIC
     src/host_protocol.cpp
     src/sdl_platform_host.cpp
     src/input_actions.cpp
+    src/worker_platform_host.cpp
 )
 
 target_include_directories(moonlite_platform PUBLIC

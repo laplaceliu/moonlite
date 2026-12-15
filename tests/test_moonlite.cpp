@@ -31,6 +31,7 @@
 #include "asset_importer.hpp"
 #include "editor_app.hpp"
 #include "hot_reload_ws.hpp"
+#include "ktx2_encoder.hpp"
 #include "project_scaffold.hpp"
 #include "scene_editor.hpp"
 #endif
@@ -49,6 +50,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -59,6 +61,22 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+
+namespace {
+// KTX2 offline encoding moved into the native-only Forge asset pipeline (Phase 0).
+moonlite::Result<std::vector<std::byte>> test_pack_ktx(
+    uint32_t width, uint32_t height, std::span<const uint8_t> rgba,
+    bool generate_mips = true, bool use_zstd = true,
+    moonlite::render::Ktx2Compression compression = moonlite::render::Ktx2Compression::None) noexcept {
+#if MOONLITE_HAS_FORGE_LIB
+    return moonlite::forge::pack_rgba8_offline(width, height, rgba, generate_mips, use_zstd, compression);
+#else
+    (void)width; (void)height; (void)rgba; (void)generate_mips; (void)use_zstd; (void)compression;
+    return moonlite::make_error(moonlite::ErrorCode::UnsupportedVersion,
+                                "forge KTX2 encoder unavailable in this build");
+#endif
+}
+} // namespace
 
 namespace {
 
@@ -521,7 +539,7 @@ void test_real_webgpu_slang_forward_plus() {
 
     // Progressive KTX2 low-mip-first upload via RhiUploadQueue
     std::vector<uint8_t> ktx_px(16 * 16 * 4, 200);
-    auto packed_ktx = render::Ktx2Texture::pack_rgba8(16, 16, ktx_px, true, true);
+    auto packed_ktx = test_pack_ktx(16, 16, ktx_px, true, true);
     ML_CHECK(packed_ktx.has_value());
     auto parsed_ktx = render::Ktx2Texture::parse(*packed_ktx);
     ML_CHECK(parsed_ktx.has_value());
@@ -2743,14 +2761,14 @@ void test_m3_pbr_compression_and_ui() {
             rgba[o + 3] = 255;
         }
     }
-    auto raw_ktx_bytes = render::Ktx2Texture::pack_rgba8(kW, kH, rgba, true, false,
+    auto raw_ktx_bytes = test_pack_ktx(kW, kH, rgba, true, false,
                                                          render::Ktx2Compression::None);
     ML_CHECK(raw_ktx_bytes.has_value());
     auto raw_ktx = render::Ktx2Texture::parse(*raw_ktx_bytes);
     ML_CHECK(raw_ktx.has_value());
     const uint64_t raw_stored = raw_ktx ? raw_ktx->stored_bytes() : 0;
 
-    auto bc7_bytes = render::Ktx2Texture::pack_rgba8(kW, kH, rgba, true, false,
+    auto bc7_bytes = test_pack_ktx(kW, kH, rgba, true, false,
                                                      render::Ktx2Compression::BC7);
     ML_CHECK(bc7_bytes.has_value());
     auto bc7_ktx = render::Ktx2Texture::parse(*bc7_bytes);
@@ -2771,7 +2789,7 @@ void test_m3_pbr_compression_and_ui() {
         }
     }
     // BC7 + Zstd supercompression roundtrip
-    auto bc7_zstd_bytes = render::Ktx2Texture::pack_rgba8(kW, kH, rgba, true, true,
+    auto bc7_zstd_bytes = test_pack_ktx(kW, kH, rgba, true, true,
                                                           render::Ktx2Compression::BC7);
     ML_CHECK(bc7_zstd_bytes.has_value());
     auto bc7_zstd = render::Ktx2Texture::parse(*bc7_zstd_bytes);
@@ -2790,7 +2808,7 @@ void test_m3_pbr_compression_and_ui() {
         astc_px[i * 4 + 2] = 200;
         astc_px[i * 4 + 3] = 255;
     }
-    auto astc_bytes = render::Ktx2Texture::pack_rgba8(kAw, kAh, astc_px, false, false,
+    auto astc_bytes = test_pack_ktx(kAw, kAh, astc_px, false, false,
                                                       render::Ktx2Compression::ASTC4x4);
     ML_CHECK(astc_bytes.has_value());
     auto astc_ktx = render::Ktx2Texture::parse(*astc_bytes);
@@ -2879,7 +2897,7 @@ void test_m3_pbr_compression_and_ui() {
                 px[i * 4 + 2] = b;
                 px[i * 4 + 3] = 255;
             }
-            auto packed = render::Ktx2Texture::pack_rgba8(8, 8, px, false, true);
+            auto packed = test_pack_ktx(8, 8, px, false, true);
             ML_CHECK(packed.has_value());
             if (packed) vfs.put_overlay_file(path, *packed);
         };

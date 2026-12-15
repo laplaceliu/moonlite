@@ -155,7 +155,14 @@ WGPUSurface create_surface_from_desc(WGPUInstance instance, const platform::Nati
     if (!instance || desc.kind == platform::NativeSurfaceDesc::Kind::None) return nullptr;
 #if defined(__EMSCRIPTEN__)
     if (desc.kind == platform::NativeSurfaceDesc::Kind::EmscriptenCanvas) {
-        if (EM_ASM_INT({ return typeof document !== 'undefined' ? 1 : 0; }) == 0) {
+        const int has_canvas = EM_ASM_INT({
+            if (typeof document !== 'undefined') return 1;
+            if (typeof Module !== 'undefined' && Module.canvas) return 1;
+            if (typeof globalThis !== 'undefined' && globalThis.Module && globalThis.Module.canvas) return 1;
+            if (typeof GL !== 'undefined' && GL.offscreenCanvases && GL.offscreenCanvases['canvas']) return 1;
+            return 0;
+        });
+        if (has_canvas == 0) {
             return nullptr;
         }
         WGPUEmscriptenSurfaceSourceCanvasHTMLSelector canvas_src = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
