@@ -24,12 +24,16 @@ struct NativeSurfaceDesc {
         X11,
         Wayland,
         EmscriptenCanvas,
+        Win32,      // surface = HWND, instance = HINSTANCE
+        MetalLayer, // metal_layer = CAMetalLayer*
     };
     Kind kind{Kind::None};
     void* display{nullptr}; // Display* or wl_display*
-    void* surface{nullptr}; // wl_surface*
-    uint64_t window_id{0};  // X11 Window
+    void* surface{nullptr}; // wl_surface* or HWND
+    uint64_t window_id{0};  // X11 Window / HWND
     std::string canvas_selector{"#canvas"};
+    void* instance{nullptr};    // Win32 HINSTANCE
+    void* metal_layer{nullptr}; // macOS CAMetalLayer*
 };
 
 struct InputSnapshot {
@@ -50,6 +54,14 @@ struct InputSnapshot {
     float mouse_y{0.5f};       // Normalized [0, 1] viewport Y
     uint32_t pressed_mask{0};  // Edge-triggered presses this frame
     int32_t viz_mode_key{-1};  // 0..5 when 1..6 pressed, else -1
+};
+
+// Raw controller state (SDL3 Gamepad on desktop, Gamepad API on Web). Decoded into
+// InputActionMap bindings via InputSourceKind::GamepadAxis / GamepadButton.
+struct RawGamepadState {
+    float axes[6]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t buttons{0};
+    bool connected{false};
 };
 
 // Host bridge interface (Web postMessage Runner or Native SDL3/Dawn/wgpu host).
@@ -74,6 +86,9 @@ public:
         (void)channel; (void)payload; return {};
     }
     virtual InputSnapshot input_state() const noexcept { return {}; }
+    virtual RawGamepadState gamepad_state() const noexcept { return {}; }
+    // True when the host can drive a native desktop audio playback device.
+    virtual bool supports_native_audio() const noexcept { return false; }
 };
 
 class HeadlessPlatformHost final : public PlatformHost {
@@ -140,7 +155,9 @@ public:
     Result<bool> purchase_iap(std::string_view product_id) noexcept override;
     VoidResult send_multiplayer_message(std::string_view channel, std::span<const std::byte> payload) noexcept override;
     InputSnapshot input_state() const noexcept override { return input_; }
+    RawGamepadState gamepad_state() const noexcept override { return gamepad_; }
     void set_input_state(const InputSnapshot& in) noexcept { input_ = in; }
+    void set_gamepad_state(const RawGamepadState& pad) noexcept { gamepad_ = pad; }
 
 private:
     void post_host_event(std::string_view type, std::string_view json_payload) const noexcept;
@@ -150,6 +167,7 @@ private:
     bool web_input_hooked_{false};
     uint32_t prev_buttons_{0};
     InputSnapshot input_{};
+    RawGamepadState gamepad_{};
     std::vector<std::pair<std::string, std::vector<std::byte>>> local_cache_;
 };
 
@@ -164,6 +182,9 @@ public:
     SdlPlatformHost& operator=(const SdlPlatformHost&) = delete;
 
     VoidResult open_window(bool hidden = false) noexcept;
+    // Opens the SDL gamepad subsystem lazily and hot-plugs the first available controller.
+    VoidResult init_gamepad() noexcept;
+    void poll_gamepad() noexcept;
 
     std::string_view host_name() const noexcept override { return "SDL3Host"; }
     ViewportConfig viewport() const noexcept override { return cfg_; }
@@ -173,6 +194,8 @@ public:
     VoidResult write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept override;
     Result<std::vector<std::byte>> read_cloud_save(std::string_view key) noexcept override;
     InputSnapshot input_state() const noexcept override { return input_; }
+    RawGamepadState gamepad_state() const noexcept override { return gamepad_; }
+    bool supports_native_audio() const noexcept override { return true; }
 
     uint32_t last_reset_generation() const noexcept { return last_reset_gen_; }
 
@@ -180,11 +203,17 @@ private:
     struct SdlWindow;
     ViewportConfig cfg_;
     void* window_{nullptr};
+#if defined(__APPLE__)
+    void* metal_view_{nullptr};
+#endif
+    void* gamepad_handle_{nullptr};
     bool sdl_init_{false};
+    bool gamepad_init_{false};
     bool quit_requested_{false};
     uint32_t last_reset_gen_{0};
     uint32_t prev_buttons_{0};
     InputSnapshot input_{};
+    RawGamepadState gamepad_{};
     std::vector<std::pair<std::string, std::vector<std::byte>>> cloud_saves_;
 };
 #endif

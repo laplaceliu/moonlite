@@ -14,6 +14,10 @@ else()
     target_compile_definitions(moonlite_tests PRIVATE MOONLITE_HAS_FORGE_LIB=0)
 endif()
 
+if(MOONLITE_ENABLE_SDL3 AND NOT EMSCRIPTEN)
+    target_link_libraries(moonlite_tests PRIVATE SDL3::SDL3-static)
+endif()
+
 moonlite_configure_target(moonlite_tests)
 
 if(EMSCRIPTEN AND MOONLITE_ENABLE_LUAU_COMPILER)

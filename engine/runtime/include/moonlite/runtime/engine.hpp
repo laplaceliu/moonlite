@@ -2,6 +2,7 @@
 
 #include "moonlite/anim/animation.hpp"
 #include "moonlite/audio/audio_engine.hpp"
+#include "moonlite/audio/audio_output.hpp"
 #include "moonlite/core/error.hpp"
 #include "moonlite/core/event_bus.hpp"
 #include "moonlite/core/job_system.hpp"
@@ -63,6 +64,7 @@ struct EngineConfig {
     bool single_threaded{false};
     bool enable_webgpu{true};
     bool render_to_surface{false};
+    bool enable_native_audio{true};
     // Generic key/value flags exposed to scripts through moonlite.dev_flag(name)
     std::vector<std::pair<std::string, std::string>> dev_flags{};
 };
@@ -165,6 +167,7 @@ private:
     render::ForwardPlusRenderer renderer_;
     physics::PhysicsWorld physics_;
     audio::AudioEngine audio_;
+    audio::NativeAudioOutput native_audio_;
 
     anim::AnimatorRegistry animators_;
     std::unique_ptr<MaterialRegistry> materials_;

@@ -122,6 +122,13 @@ class AudioEngine : public script::ResourceHandleTarget {
 public:
     explicit AudioEngine(uint32_t sample_rate = 48000) noexcept : sample_rate_(sample_rate) {}
 
+    uint32_t sample_rate() const noexcept { return sample_rate_; }
+    uint32_t mix_buffer_frames(double dt_seconds) const noexcept {
+        if (dt_seconds <= 0.0) return 0;
+        const double frames = dt_seconds * static_cast<double>(sample_rate_) + 0.5;
+        return frames > 4096.0 ? 4096u : static_cast<uint32_t>(frames);
+    }
+
     bool register_web_audioworklet() noexcept;
 
     uint32_t register_clip(AudioClipAsset clip) noexcept;

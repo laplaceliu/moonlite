@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DMOONLITE_ENABLE_WEBGPU=OFF
+          -DMOONLITE_ENABLE_SDL3=ON
+          -DMOONLITE_BUILD_TOOLS=ON
+          -DMOONLITE_BUILD_SAMPLES=ON
+          -DMOONLITE_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build --config Release --parallel 3
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  wasm:
+    name: WASM + Brotli size gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+          actions-cache-folder: emsdk-cache
+      - name: Install Brotli
+        run: pip install brotli
+      - name: Configure WASM
+        run: >
+          emcmake cmake -S . -B build-wasm -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DMOONLITE_ENABLE_LUAU_COMPILER=OFF
+          -DMOONLITE_SINGLE_THREADED=ON
+          -DMOONLITE_ENABLE_LTO=ON
+          -DMOONLITE_BUILD_TOOLS=OFF
+          -DMOONLITE_ENABLE_WEBGPU=OFF
+      - name: Build WASM
+        run: cmake --build build-wasm --target moonlite_vertical_slice moonlite_luau_size_probe --parallel 3
+      - name: WASM Brotli size gate
+        run: python3 tools/ci/wasm_size_gate.py --build-dir build-wasm

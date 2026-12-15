@@ -2,6 +2,7 @@
 #include "moonlite/core/log.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -383,6 +384,11 @@ VoidResult MoonLiteEngine::initialize() noexcept {
 
     (void)vfs_.opfs_cache().register_browser_opfs_warmup(task_graph_);
     (void)audio_.register_web_audioworklet();
+    if (config_.enable_native_audio && host_.supports_native_audio()) {
+        if (auto r = native_audio_.open(audio_); !r) {
+            log_message(LogLevel::Warn, "Audio", r.error().message);
+        }
+    }
 
     if (config_.enable_webgpu) {
         const auto surf = host_.native_surface();
@@ -482,7 +488,7 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
     luau_->reset_frame_alloc_stats();
     rhi_.reset_frame_counters();
     task_graph_.tick();
-    input_actions_.update(host_.input_state());
+    input_actions_.update(host_.input_state(), host_.gamepad_state());
     last_tick_dt_ = dt_seconds;
 
     const auto vp = host_.viewport();
@@ -558,8 +564,15 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
                 (void)rhi_.present_surface();
             }
             frame_lights_.clear();
-            float stereo_mix[512];
-            audio_.mix_and_submit(stereo_mix);
+            // Produce sample-rate accurate output for the elapsed tick (e.g. 800 stereo frames
+            // per 1/60 s at 48 kHz) instead of a fixed 256-frame block.
+            std::array<float, 2048> stereo_mix{};
+            size_t frames_left = audio_.mix_buffer_frames(scaled_dt);
+            while (frames_left > 0) {
+                const size_t n = std::min<size_t>(frames_left, 1024);
+                audio_.mix_and_submit(std::span<float>(stereo_mix.data(), n * 2));
+                frames_left -= n;
+            }
         });
 }
 

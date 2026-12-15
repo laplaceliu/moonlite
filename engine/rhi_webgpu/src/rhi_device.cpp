@@ -164,6 +164,23 @@ WGPUSurface create_surface_from_desc(WGPUInstance instance, const platform::Nati
         sdesc.nextInChain = &canvas_src.chain;
         return wgpuInstanceCreateSurface(instance, &sdesc);
     }
+#elif defined(_WIN32)
+    if (desc.kind == platform::NativeSurfaceDesc::Kind::Win32 && desc.surface) {
+        WGPUSurfaceSourceWindowsHWND win = WGPU_SURFACE_SOURCE_WINDOWS_HWND_INIT;
+        win.hinstance = desc.instance;
+        win.hwnd = desc.surface;
+        WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
+        sdesc.nextInChain = &win.chain;
+        return wgpuInstanceCreateSurface(instance, &sdesc);
+    }
+#elif defined(__APPLE__)
+    if (desc.kind == platform::NativeSurfaceDesc::Kind::MetalLayer && desc.metal_layer) {
+        WGPUSurfaceSourceMetalLayer metal = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
+        metal.layer = desc.metal_layer;
+        WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
+        sdesc.nextInChain = &metal.chain;
+        return wgpuInstanceCreateSurface(instance, &sdesc);
+    }
 #elif defined(__linux__)
     if (desc.kind == platform::NativeSurfaceDesc::Kind::X11 && desc.display && desc.window_id != 0) {
         WGPUSurfaceSourceXlibWindow x11 = WGPU_SURFACE_SOURCE_XLIB_WINDOW_INIT;

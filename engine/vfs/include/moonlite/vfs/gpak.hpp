@@ -14,6 +14,8 @@
 
 namespace moonlite {
 
+class OpfsCacheBridge;
+
 enum class ChunkPriority : uint8_t {
     Essential = 0,
     Streaming = 1,
@@ -106,6 +108,11 @@ public:
     using RangeFetchFn = std::function<Result<std::vector<std::byte>>(uint64_t offset, uint64_t size)>;
 
     static Result<GpakStreamSession> open_file(std::string_view file_path) noexcept;
+    // Opens a streaming session against a URL (browser HTTP Range fetch, native file:// or HTTP).
+    // `total_size == 0` probes Content-Length / Content-Range automatically. When `cache` is
+    // provided, fetched compressed chunks are persisted into the OPFS/disk content cache.
+    static Result<GpakStreamSession> open_url(std::string_view url, uint64_t total_size = 0,
+                                              OpfsCacheBridge* cache = nullptr) noexcept;
     static Result<GpakStreamSession> open_range(uint64_t total_size, RangeFetchFn fetcher) noexcept;
 
     VoidResult fetch_essential() noexcept;
@@ -121,6 +128,7 @@ private:
     BootManifest manifest_{};
     std::vector<GpakChunkEntry> entries_;
     RangeFetchFn fetcher_;
+    OpfsCacheBridge* cache_{nullptr};
     std::unordered_map<std::string, std::vector<std::byte>> fetched_chunks_;
     uint64_t bytes_streamed_{0};
 };

@@ -1,5 +1,6 @@
 add_library(moonlite_vfs STATIC
     src/gpak.cpp
+    src/http_range.cpp
     src/vfs.cpp
 )
 

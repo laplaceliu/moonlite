@@ -1,4 +1,5 @@
 #include "moonlite/anim/animator.hpp"
+#include "moonlite/audio/ogg_opus.hpp"
 #include "moonlite/core/hash.hpp"
 #include "moonlite/core/job_system.hpp"
 #include "moonlite/core/main_loop.hpp"
@@ -17,6 +18,7 @@
 #include "moonlite/script/luau_vm.hpp"
 #include "moonlite/ui/ui_context.hpp"
 #include "moonlite/vfs/gpak.hpp"
+#include "moonlite/vfs/http_range.hpp"
 #include "moonlite/vfs/vfs.hpp"
 
 #if MOONLITE_HAS_FORGE_LIB
@@ -26,16 +28,30 @@
 #include "scene_editor.hpp"
 #endif
 
+#if MOONLITE_ENABLE_SDL3 && !defined(__EMSCRIPTEN__)
+#include <SDL3/SDL.h>
+#endif
+
 #include <lua.h>
 #include <lualib.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -2243,6 +2259,366 @@ assert(s.victory == true, 'the run must end in victory')
     std::printf("  Luau gameplay      : zone progression + gate ScriptComponent verified\n");
 }
 
+// ---- M2-a: native desktop audio output sink + sample-rate accurate mixing ----
+void test_m2_native_audio_output() {
+    using namespace moonlite;
+    std::printf("[Test] M2 native audio output (SDL3 ring sink + sample-rate mixing)...\n");
+
+    audio::AudioEngine eng(48000);
+    audio::SoundEmitterDesc desc{};
+    desc.position = {0.0f, 0.0f, 0.0f};
+    desc.gain = 0.5f;
+    desc.frequency_hz = 440.0f;
+    ML_CHECK(eng.create_emitter(desc) > 0);
+
+    audio::NativeAudioOutput out;
+    out.attach(eng);
+    float mix[512]{};
+    eng.mix_and_submit(mix);
+
+    std::vector<float> pulled(512, 9.0f);
+    ML_CHECK(out.pull(pulled) == 256); // 512 floats = 256 stereo frames
+    float peak = 0.0f;
+    for (float s : pulled) peak = std::max(peak, std::fabs(s));
+    ML_CHECK(peak > 0.01f);
+    ML_CHECK(out.frames_pulled() == 256);
+    ML_CHECK(out.underrun_frames() == 0);
+
+    // Draining an empty ring yields silence and accounts the underrun.
+    std::vector<float> silence(128, 9.0f);
+    ML_CHECK(out.pull(silence) == 64);
+    for (float s : silence) ML_CHECK(std::fabs(s) < 1e-6f);
+    ML_CHECK(out.underrun_frames() == 64);
+
+    // Engine tick mixes dt * sample_rate frames: 48 kHz / 60 Hz = 800 frames = 1600 floats.
+    platform::HeadlessPlatformHost host;
+    EngineConfig cfg;
+    cfg.enable_webgpu = false;
+    MoonLiteEngine engine(host, cfg);
+    ML_CHECK(engine.initialize().has_value());
+    ML_CHECK(engine.audio().create_emitter(desc) > 0);
+    engine.tick(1.0 / 60.0);
+    ML_CHECK(engine.audio().output_ring().readable() == 1600);
+
+    std::printf("  Audio output sink : 256-frame pull + underrun accounting + 800-frame/60Hz mix verified\n");
+}
+
+// ---- M2-a: Ogg/Opus streaming decoder ----
+void test_m2_ogg_opus_decoder() {
+    using namespace moonlite;
+    std::printf("[Test] M2 Ogg/Opus streaming decoder...\n");
+
+    const std::filesystem::path root = find_repo_root();
+    ML_CHECK(!root.empty());
+    if (root.empty()) return;
+    const std::filesystem::path fixture = root / "tests" / "fixtures" / "tiny_opus.ogg";
+    std::vector<std::byte> bytes;
+    if (std::FILE* f = std::fopen(fixture.string().c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        std::rewind(f);
+        if (sz > 0) {
+            bytes.resize(static_cast<size_t>(sz));
+            const size_t got = std::fread(bytes.data(), 1, bytes.size(), f);
+            if (got != bytes.size()) bytes.clear();
+        }
+        std::fclose(f);
+    }
+    ML_CHECK(!bytes.empty());
+    if (bytes.empty()) return;
+
+    audio::OggOpusStreamDecoder dec;
+    auto opened = dec.open(bytes);
+    ML_CHECK(opened.has_value());
+    if (!opened) {
+        const auto msg = opened.error().message;
+        std::fprintf(stderr, "  ogg open failed: %.*s\n", static_cast<int>(msg.size()), msg.data());
+        return;
+    }
+    ML_CHECK(dec.is_ready());
+    ML_CHECK(dec.channels() == 2);
+    ML_CHECK(dec.sample_rate() == 48000);
+    ML_CHECK(dec.pre_skip() > 0);
+    ML_CHECK(dec.packet_count() >= 2); // 0.2s of 20ms Opus frames
+
+    std::vector<float> block(2048);
+    size_t total_frames = 0;
+    float peak = 0.0f;
+    for (;;) {
+        const size_t n = dec.decode(block);
+        if (n == 0) break;
+        for (size_t i = 0; i < n * 2; ++i) peak = std::max(peak, std::fabs(block[i]));
+        total_frames += n;
+    }
+    ML_CHECK(dec.finished());
+    ML_CHECK(total_frames > 4800); // > 0.1s after pre-skip
+    ML_CHECK(peak > 0.01f);
+
+    // Sample-pair API for mixer integration.
+    dec.reset();
+    ML_CHECK(dec.open(bytes).has_value());
+    float l = 0.0f, r = 0.0f;
+    size_t pairs = 0;
+    float pair_peak = 0.0f;
+    while (pairs < 4800 && dec.next_stereo(l, r)) {
+        pair_peak = std::max(pair_peak, std::max(std::fabs(l), std::fabs(r)));
+        ++pairs;
+    }
+    ML_CHECK(pairs == 4800);
+    ML_CHECK(pair_peak > 0.01f);
+    ML_CHECK(dec.frames_decoded() >= 4800);
+    std::printf("  Ogg/Opus decoder  : %zu packets, %zu frames decoded, peak %.3f verified\n",
+                dec.packet_count(), total_frames, peak);
+}
+
+// ---- M2-b: SDL3 gamepad hot-plug/polling + touch virtual stick contracts ----
+void test_m2_gamepad_and_touch_input() {
+    using namespace moonlite;
+    std::printf("[Test] M2 gamepad + touch virtual stick input...\n");
+
+    // 1. WebPlatformHost exposes injected touch/gamepad state through both snapshots.
+    platform::WebPlatformHost web;
+    platform::InputSnapshot touch{};
+    touch.move_x = 0.6f;
+    touch.look_dx = 0.25f;
+    touch.buttons_mask = platform::InputSnapshot::kBtnFire;
+    web.set_input_state(touch);
+    platform::RawGamepadState pad{};
+    pad.connected = true;
+    pad.axes[0] = 0.9f;
+    pad.buttons = 1u;
+    web.set_gamepad_state(pad);
+    ML_CHECK(web.gamepad_state().connected);
+    ML_CHECK(web.gamepad_state().axes[0] > 0.5f);
+    platform::InputActionMap web_actions;
+    web_actions.register_default_actions();
+    web_actions.update(web.input_state(), web.gamepad_state());
+    ML_CHECK(web_actions.axis("MoveX") > 0.5f);
+    ML_CHECK(web_actions.down("Fire"));
+
+#if MOONLITE_ENABLE_SDL3 && !defined(__EMSCRIPTEN__)
+    // 2. Real SDL3 virtual gamepad polled by SdlPlatformHost -> InputActionMap.
+    platform::SdlPlatformHost host;
+    const auto gp_init = host.init_gamepad();
+    ML_CHECK(gp_init.has_value());
+    if (gp_init.has_value()) {
+        SDL_VirtualJoystickDesc desc{};
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.naxes = 6;
+        desc.nbuttons = 16;
+        desc.axis_mask = (1u << 6) - 1u;
+        desc.button_mask = (1u << 16) - 1u;
+        desc.name = "MoonLite Virtual Gamepad";
+        const SDL_JoystickID vid = SDL_AttachVirtualJoystick(&desc);
+        ML_CHECK(vid != 0);
+        if (vid != 0) {
+            SDL_Joystick* joy = SDL_OpenJoystick(vid);
+            ML_CHECK(joy != nullptr);
+            if (joy) {
+                SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 20000);
+                SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, -16000);
+                SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+                host.poll_gamepad();
+
+                const auto gp = host.gamepad_state();
+                ML_CHECK(gp.connected);
+                ML_CHECK(gp.axes[0] > 0.5f);
+                ML_CHECK(gp.axes[1] < -0.4f);
+                ML_CHECK((gp.buttons & 1u) != 0);
+
+                const auto snap = host.input_state();
+                ML_CHECK(snap.move_x > 0.5f);
+                ML_CHECK(snap.move_y > 0.4f);
+                ML_CHECK((snap.buttons_mask & platform::InputSnapshot::kBtnFire) != 0);
+
+                platform::InputActionMap actions;
+                actions.register_default_actions();
+                actions.update(snap, gp);
+                ML_CHECK(actions.axis("MoveX") > 0.5f);
+                ML_CHECK(actions.axis("MoveY") > 0.4f);
+                ML_CHECK(actions.down("Fire"));
+
+                SDL_CloseJoystick(joy);
+            }
+            SDL_DetachVirtualJoystick(vid);
+        }
+    }
+#endif
+
+    std::printf("  Input mappings    : touch snapshot + SDL3 virtual gamepad poll verified\n");
+}
+
+// ---- M2-c: HTTP Range fetch + GpakStreamSession::open_url + OPFS/disk cache ----
+void test_m2_http_range_streaming() {
+    using namespace moonlite;
+    std::printf("[Test] M2 HTTP Range stream loading + OpfsCacheBridge persistence...\n");
+
+    GpakBuildInput zin;
+    zin.manifest.entry_module = "main";
+    zin.enable_zstd = true;
+    std::vector<std::byte> rep_data(8192);
+    for (size_t i = 0; i < rep_data.size(); ++i) {
+        rep_data[i] = static_cast<std::byte>((i * 7) % 19);
+    }
+    zin.chunks.push_back({"assets/repeat.bin", ChunkPriority::Essential, rep_data});
+    zin.chunks.push_back({"assets/stream.bin", ChunkPriority::Streaming, rep_data});
+    auto packed = GpakPackage::pack(zin);
+    ML_CHECK(packed.has_value());
+    if (!packed) return;
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path() / "moonlite_m2_range";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    const fs::path gpak_path = tmp / "game.gpak";
+    if (std::FILE* f = std::fopen(gpak_path.string().c_str(), "wb")) {
+        std::fwrite(packed->data(), 1, packed->size(), f);
+        std::fclose(f);
+    }
+    const std::string file_url = "file://" + gpak_path.string();
+
+    // 1. Direct byte-range reads + length probe on file:// URL.
+    auto total = http_range_total_size(file_url);
+    ML_CHECK(total.has_value() && *total == packed->size());
+    auto slice = http_range_fetch(file_url, 13, 64);
+    ML_CHECK(slice.has_value() && slice->size() == 64);
+    if (slice) {
+        ML_CHECK(std::memcmp(slice->data(), packed->data() + 13, 64) == 0);
+    }
+
+    // 2. GpakStreamSession::open_url + cache persistence across instances.
+    const fs::path cache_dir = tmp / "opfs";
+    OpfsCacheBridge cache;
+    cache.configure_native_dir(cache_dir.string());
+    auto sess = GpakStreamSession::open_url(file_url, 0, &cache);
+    ML_CHECK(sess.has_value());
+    if (sess) {
+        ML_CHECK(sess->fetch_essential().has_value());
+        ML_CHECK(sess->is_chunk_cached("assets/repeat.bin"));
+        ML_CHECK(!sess->is_chunk_cached("assets/stream.bin"));
+        auto sdec = sess->read_chunk_decoded("assets/repeat.bin");
+        ML_CHECK(sdec.has_value() && *sdec == rep_data);
+
+        const GpakChunkEntry* entry = nullptr;
+        for (const auto& e : sess->entries()) {
+            if (e.path == "assets/repeat.bin") entry = &e;
+        }
+        ML_CHECK(entry != nullptr);
+        if (entry) {
+            OpfsCacheBridge persisted;
+            persisted.configure_native_dir(cache_dir.string());
+            std::vector<std::byte> cached_raw;
+            ML_CHECK(persisted.try_get(entry->content_hash, cached_raw));
+            ML_CHECK(cached_raw.size() == entry->size);
+        }
+
+        // A fresh session reuses the persisted cached chunk (only header bytes fetched).
+        OpfsCacheBridge persisted;
+        persisted.configure_native_dir(cache_dir.string());
+        auto sess2 = GpakStreamSession::open_url(file_url, packed->size(), &persisted);
+        ML_CHECK(sess2.has_value());
+        if (sess2) {
+            const uint64_t before = sess2->bytes_streamed();
+            ML_CHECK(sess2->fetch_essential().has_value());
+            ML_CHECK(sess2->bytes_streamed() == before);
+            auto d2 = sess2->read_chunk_decoded("assets/repeat.bin");
+            ML_CHECK(d2.has_value() && *d2 == rep_data);
+        }
+    }
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    // 3. Real local HTTP server honoring Range: bytes=off-end with 206 responses.
+    const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    ML_CHECK(srv >= 0);
+    if (srv >= 0) {
+        int yes = 1;
+        ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        ML_CHECK(::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        ML_CHECK(::listen(srv, 8) == 0);
+        socklen_t alen = sizeof(addr);
+        ::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen);
+        const uint16_t port = ntohs(addr.sin_port);
+
+        std::atomic<bool> stop{false};
+        std::atomic<int> served{0};
+        std::thread server([&]() {
+            while (!stop.load()) {
+                pollfd pfd{srv, POLLIN, 0};
+                if (::poll(&pfd, 1, 20) <= 0) continue;
+                const int c = ::accept(srv, nullptr, nullptr);
+                if (c < 0) continue;
+                std::string req;
+                char buf[1024];
+                while (req.find("\r\n\r\n") == std::string::npos) {
+                    const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    req.append(buf, static_cast<size_t>(n));
+                }
+                uint64_t off = 0, len = packed->size();
+                const std::string range_key = "Range: bytes=";
+                const size_t rp = req.find(range_key);
+                if (rp != std::string::npos) {
+                    const size_t b = rp + range_key.size();
+                    const size_t dash = req.find('-', b);
+                    const size_t eol = req.find("\r\n", b);
+                    if (dash != std::string::npos && eol != std::string::npos) {
+                        off = std::strtoull(req.substr(b, dash - b).c_str(), nullptr, 10);
+                        const uint64_t end = std::strtoull(req.substr(dash + 1, eol - dash - 1).c_str(), nullptr, 10);
+                        len = (end >= off) ? (end - off + 1) : 0;
+                    }
+                }
+                if (off > packed->size()) off = packed->size();
+                if (off + len > packed->size()) len = packed->size() - off;
+                std::string resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " +
+                                   std::to_string(off) + "-" + std::to_string(off + (len ? len - 1 : 0)) +
+                                   "/" + std::to_string(packed->size()) + "\r\nContent-Length: " +
+                                   std::to_string(len) + "\r\nConnection: close\r\n\r\n";
+                if (len > 0) {
+                    resp.append(reinterpret_cast<const char*>(packed->data() + off), static_cast<size_t>(len));
+                }
+                size_t sent = 0;
+                while (sent < resp.size()) {
+                    const ssize_t n = ::send(c, resp.data() + sent, resp.size() - sent, 0);
+                    if (n <= 0) break;
+                    sent += static_cast<size_t>(n);
+                }
+                ::close(c);
+                served.fetch_add(1);
+            }
+        });
+
+        const std::string http_url = "http://127.0.0.1:" + std::to_string(port) + "/game.gpak";
+        auto ht = http_range_total_size(http_url);
+        ML_CHECK(ht.has_value() && *ht == packed->size());
+        auto hs = GpakStreamSession::open_url(http_url, 0);
+        ML_CHECK(hs.has_value());
+        if (hs) {
+            ML_CHECK(hs->fetch_essential().has_value());
+            ML_CHECK(hs->is_chunk_cached("assets/repeat.bin"));
+            TaskGraph tg;
+            (void)hs->request_chunk_async(tg, "assets/stream.bin");
+            tg.tick();
+            ML_CHECK(hs->is_chunk_cached("assets/stream.bin"));
+            auto hdec = hs->read_chunk_decoded("assets/stream.bin");
+            ML_CHECK(hdec.has_value() && *hdec == rep_data);
+        }
+        stop.store(true);
+        server.join();
+        ::close(srv);
+        ML_CHECK(served.load() >= 2);
+    }
+#endif
+
+    fs::remove_all(tmp, ec);
+    std::printf("  Range streaming   : file:// + HTTP 206 + persisted OPFS cache verified\n");
+}
+
 #if MOONLITE_HAS_FORGE_LIB
 void test_m1_luau_lsp_scaffold() {
     using namespace moonlite;
@@ -2352,7 +2728,7 @@ int main() {
     test_luau_sandbox_isolation_and_rollback();
     test_buffer_protocol_and_steady_gc();
     test_gpak_rendergraph_physics_anim_audio();
-#if !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__) && MOONLITE_HAS_WEBGPU
     test_real_webgpu_slang_forward_plus();
 #endif
 #if MOONLITE_HAS_FORGE_LIB
@@ -2365,6 +2741,10 @@ int main() {
     test_m1_scene_data_model();
     test_m1_script_bindings();
     test_m1_core_breach_luau();
+    test_m2_native_audio_output();
+    test_m2_ogg_opus_decoder();
+    test_m2_gamepad_and_touch_input();
+    test_m2_http_range_streaming();
     run_benchmarks();
 
     if (g_failures > 0) {

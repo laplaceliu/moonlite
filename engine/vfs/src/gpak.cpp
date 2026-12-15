@@ -1,4 +1,6 @@
 #include "moonlite/vfs/gpak.hpp"
+#include "moonlite/vfs/http_range.hpp"
+#include "moonlite/vfs/vfs.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -367,6 +369,23 @@ Result<GpakStreamSession> GpakStreamSession::open_file(std::string_view file_pat
     });
 }
 
+Result<GpakStreamSession> GpakStreamSession::open_url(std::string_view url, uint64_t total_size,
+                                                       OpfsCacheBridge* cache) noexcept {
+    if (url.empty()) return make_error(ErrorCode::InvalidArgument, "range URL required");
+    if (total_size == 0) {
+        auto sz = http_range_total_size(url);
+        if (!sz) return std::unexpected(sz.error());
+        total_size = *sz;
+    }
+    const std::string url_copy(url);
+    auto sess = open_range(total_size, [url_copy](uint64_t offset, uint64_t size) {
+        return http_range_fetch(url_copy, offset, size);
+    });
+    if (!sess) return sess;
+    sess->cache_ = cache;
+    return sess;
+}
+
 Result<GpakStreamSession> GpakStreamSession::open_range(uint64_t total_size, RangeFetchFn fetcher) noexcept {
     if (!fetcher || total_size < 16) {
         return make_error(ErrorCode::InvalidArgument, "invalid range stream source");
@@ -389,10 +408,15 @@ VoidResult GpakStreamSession::fetch_essential() noexcept {
     for (const auto& e : entries_) {
         if (e.priority == ChunkPriority::Essential || e.priority == ChunkPriority::Bytecode) {
             if (fetched_chunks_.find(e.path) != fetched_chunks_.end()) continue;
-            auto raw = fetcher_(e.offset, e.size);
-            if (!raw) return std::unexpected(raw.error());
-            bytes_streamed_ += raw->size();
-            auto dec = GpakPackage::decode_chunk_bytes(e, *raw, true);
+            std::vector<std::byte> raw;
+            if (!cache_ || !cache_->try_get(e.content_hash, raw)) {
+                auto fetched = fetcher_(e.offset, e.size);
+                if (!fetched) return std::unexpected(fetched.error());
+                raw = std::move(*fetched);
+                bytes_streamed_ += raw.size();
+                if (cache_) cache_->put(e.content_hash, raw);
+            }
+            auto dec = GpakPackage::decode_chunk_bytes(e, raw, true);
             if (!dec) return std::unexpected(dec.error());
             fetched_chunks_[e.path] = std::move(*dec);
         }
@@ -406,10 +430,15 @@ TaskId GpakStreamSession::request_chunk_async(TaskGraph& tg, std::string_view pa
         if (fetched_chunks_.find(pstr) != fetched_chunks_.end()) return TaskState::Completed;
         for (const auto& e : entries_) {
             if (e.path == pstr) {
-                auto raw = fetcher_(e.offset, e.size);
-                if (!raw) return std::unexpected(raw.error());
-                bytes_streamed_ += raw->size();
-                auto dec = GpakPackage::decode_chunk_bytes(e, *raw, true);
+                std::vector<std::byte> raw;
+                if (!cache_ || !cache_->try_get(e.content_hash, raw)) {
+                    auto fetched = fetcher_(e.offset, e.size);
+                    if (!fetched) return std::unexpected(fetched.error());
+                    raw = std::move(*fetched);
+                    bytes_streamed_ += raw.size();
+                    if (cache_) cache_->put(e.content_hash, raw);
+                }
+                auto dec = GpakPackage::decode_chunk_bytes(e, raw, true);
                 if (!dec) return std::unexpected(dec.error());
                 fetched_chunks_[pstr] = std::move(*dec);
                 return TaskState::Completed;
@@ -430,10 +459,15 @@ Result<std::vector<std::byte>> GpakStreamSession::read_chunk_decoded(std::string
     }
     for (const auto& e : entries_) {
         if (e.path == pstr) {
-            auto raw = fetcher_(e.offset, e.size);
-            if (!raw) return std::unexpected(raw.error());
-            bytes_streamed_ += raw->size();
-            auto dec = GpakPackage::decode_chunk_bytes(e, *raw, true);
+            std::vector<std::byte> raw;
+            if (!cache_ || !cache_->try_get(e.content_hash, raw)) {
+                auto fetched = fetcher_(e.offset, e.size);
+                if (!fetched) return std::unexpected(fetched.error());
+                raw = std::move(*fetched);
+                bytes_streamed_ += raw.size();
+                if (cache_) cache_->put(e.content_hash, raw);
+            }
+            auto dec = GpakPackage::decode_chunk_bytes(e, raw, true);
             if (!dec) return std::unexpected(dec.error());
             fetched_chunks_[pstr] = *dec;
             return dec;

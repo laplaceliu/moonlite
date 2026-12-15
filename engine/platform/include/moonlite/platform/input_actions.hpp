@@ -29,12 +29,6 @@ struct InputBinding {
     float deadzone{0.1f}; // Analog deadzone
 };
 
-struct RawGamepadState {
-    float axes[6]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    uint32_t buttons{0};
-    bool connected{false};
-};
-
 // Action-based Input System with runtime rebinding, analog deadzones, and keyboard/mouse/gamepad unification.
 class InputActionMap {
 public:

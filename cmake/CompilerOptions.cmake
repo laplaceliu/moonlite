@@ -36,7 +36,10 @@ function(moonlite_configure_target target)
             -fno-rtti
         )
         if(EMSCRIPTEN)
-            target_compile_options(${target} PRIVATE -msimd128 -Oz -sSUPPORT_LONGJMP=wasm)
+            target_compile_options(${target} PRIVATE
+                -msimd128 -Oz -sSUPPORT_LONGJMP=wasm
+                -Wno-dollar-in-identifier-extension
+                -Wno-gnu-zero-variadic-macro-arguments)
             target_link_options(${target} PRIVATE
                 -sSUPPORT_LONGJMP=wasm
                 -sSTACK_SIZE=1048576
