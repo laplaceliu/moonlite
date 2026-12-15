@@ -21,12 +21,17 @@ struct WebWindborneApp {
     std::unique_ptr<MoonLiteEngine> engine;
     windborne::WindborneGame game;
     bool initialized{false};
+    bool surface_configured{false};
 };
 WebWindborneApp* g_web_app = nullptr;
 
 void web_main_loop() {
     if (!g_web_app || !g_web_app->initialized) return;
     g_web_app->host.poll_events();
+    if (!g_web_app->surface_configured && g_web_app->engine->rhi().has_webgpu_device()) {
+        (void)g_web_app->engine->rhi().configure_surface(1280, 720);
+        g_web_app->surface_configured = true;
+    }
     g_web_app->game.step(*g_web_app->engine, 1.0f / 60.0f, g_web_app->host.input_state());
     (void)g_web_app->engine->tick(1.0 / 60.0);
 }
@@ -46,15 +51,20 @@ int main(int argc, char** argv) {
     }
 
 #if defined(__EMSCRIPTEN__)
+    (void)use_sdl;
+    (void)autoplay;
+    (void)max_frames;
     const bool in_browser = EM_ASM_INT({ return (typeof window !== 'undefined' && typeof document !== 'undefined') ? 1 : 0; }) != 0;
     if (in_browser) {
         g_web_app = new WebWindborneApp();
         EngineConfig cfg{};
         cfg.single_threaded = true;
-        cfg.enable_webgpu = true;
+        cfg.enable_webgpu = false; // Initialized asynchronously once the browser GPU is available
         cfg.render_to_surface = true;
         g_web_app->engine = std::make_unique<MoonLiteEngine>(g_web_app->host, cfg);
-        if (g_web_app->engine->initialize() && g_web_app->game.initialize(*g_web_app->engine, false)) {
+        (void)g_web_app->engine->initialize();
+        g_web_app->engine->rhi().register_async_init(g_web_app->engine->task_graph(), g_web_app->host.native_surface());
+        if (g_web_app->game.initialize(*g_web_app->engine, false)) {
             g_web_app->initialized = true;
             emscripten_set_main_loop(web_main_loop, 0, true);
         }

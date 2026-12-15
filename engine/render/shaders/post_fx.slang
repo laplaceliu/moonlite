@@ -55,7 +55,7 @@ float4 fs_main(VsOut input) : SV_Target0 {
 
     // Debug visualizer modes (Albedo / Normal / Roughness / Wireframe) bypass distortion & tonemap
     if (uPost.debugView == 1u || uPost.debugView == 2u || uPost.debugView == 3u || uPost.debugView == 5u) {
-        float3 rawCol = hdrColorTex.Sample(linearSampler, uv).rgb;
+        float3 rawCol = hdrColorTex.SampleLevel(linearSampler, uv, 0.0).rgb;
         return float4(clamp(rawCol, 0.0, 1.0), 1.0);
     }
 
@@ -72,11 +72,11 @@ float4 fs_main(VsOut input) : SV_Target0 {
     float3 hdr;
     if (uPost.chromaticAberration > 0.001) {
         float2 offset = (uv - float2(0.5, 0.5)) * uPost.chromaticAberration * 0.03;
-        hdr.r = hdrColorTex.Sample(linearSampler, clamp(uv + offset, 0.0, 1.0)).r;
-        hdr.g = hdrColorTex.Sample(linearSampler, uv).g;
-        hdr.b = hdrColorTex.Sample(linearSampler, clamp(uv - offset, 0.0, 1.0)).b;
+        hdr.r = hdrColorTex.SampleLevel(linearSampler, clamp(uv + offset, 0.0, 1.0), 0.0).r;
+        hdr.g = hdrColorTex.SampleLevel(linearSampler, uv, 0.0).g;
+        hdr.b = hdrColorTex.SampleLevel(linearSampler, clamp(uv - offset, 0.0, 1.0), 0.0).b;
     } else {
-        hdr = hdrColorTex.Sample(linearSampler, uv).rgb;
+        hdr = hdrColorTex.SampleLevel(linearSampler, uv, 0.0).rgb;
     }
 
     int2 px = int2(int(clamp(uv.x * float(uPost.width), 0.0, float(uPost.width - 1u))),
@@ -108,7 +108,7 @@ float4 fs_main(VsOut input) : SV_Target0 {
             float t = float(stepIdx) / 6.0;
             float2 ruv = uv - float2(0.0, t * 0.14);
             if (ruv.y < 0.01) break;
-            float3 s = hdrColorTex.Sample(linearSampler, ruv).rgb;
+            float3 s = hdrColorTex.SampleLevel(linearSampler, ruv, 0.0).rgb;
             float lum = dot(s, float3(0.2126, 0.7152, 0.0722));
             float bright = smoothstep(0.65, 2.2, lum);
             float w = (1.0 - t * 0.65) * bright;
@@ -126,7 +126,7 @@ float4 fs_main(VsOut input) : SV_Target0 {
             float2(-5.0,  0.0), float2(5.0,  0.0), float2( 0.0, -5.0), float2(0.0, 5.0)
         };
         for (int i = 0; i < 8; ++i) {
-            float3 s = hdrColorTex.Sample(linearSampler, clamp(uv + offsets[i] * texel, 0.0, 1.0)).rgb;
+            float3 s = hdrColorTex.SampleLevel(linearSampler, clamp(uv + offsets[i] * texel, 0.0, 1.0), 0.0).rgb;
             float lum = dot(s, float3(0.2126, 0.7152, 0.0722));
             bloom += max(s - float3(0.75, 0.75, 0.75), float3(0.0, 0.0, 0.0)) * step(0.75, lum);
         }

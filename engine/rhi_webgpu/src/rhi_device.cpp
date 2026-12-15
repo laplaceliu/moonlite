@@ -42,6 +42,21 @@ WGPUTextureFormat to_wgpu_format(TextureFormat fmt) noexcept {
     return WGPUTextureFormat_RGBA8Unorm;
 }
 
+TextureFormat from_wgpu_format(WGPUTextureFormat fmt) noexcept {
+    switch (fmt) {
+    case WGPUTextureFormat_RGBA8Unorm: return TextureFormat::RGBA8Unorm;
+    case WGPUTextureFormat_RGBA16Float: return TextureFormat::RGBA16Float;
+    case WGPUTextureFormat_BGRA8Unorm: return TextureFormat::BGRA8Unorm;
+    case WGPUTextureFormat_Depth32Float: return TextureFormat::Depth32Float;
+    case WGPUTextureFormat_R32Uint: return TextureFormat::R32Uint;
+    case WGPUTextureFormat_R32Float: return TextureFormat::R32Float;
+    case WGPUTextureFormat_BC7RGBAUnorm: return TextureFormat::BC7RGBAUnorm;
+    case WGPUTextureFormat_ETC2RGBA8Unorm: return TextureFormat::ETC2RGBA8Unorm;
+    case WGPUTextureFormat_ASTC4x4Unorm: return TextureFormat::ASTC4x4Unorm;
+    default: return TextureFormat::BGRA8Unorm;
+    }
+}
+
 WGPUBufferUsage to_wgpu_buffer_usage(uint32_t u) noexcept {
     WGPUBufferUsage out = WGPUBufferUsage_None;
     if (u & static_cast<uint32_t>(BufferUsage::Vertex)) out |= WGPUBufferUsage_Vertex;
@@ -80,6 +95,7 @@ struct RhiDevice::WebGpuBackend {
     WGPUDevice device{nullptr};
     WGPUQueue queue{nullptr};
     WGPUTextureFormat surface_format{WGPUTextureFormat_BGRA8Unorm};
+    TextureFormat app_surface_format{TextureFormat::BGRA8Unorm};
     WGPUTexture current_surface_texture{nullptr};
     bool surface_configured{false};
     bool adapter_done{false};
@@ -404,14 +420,17 @@ VoidResult RhiDevice::configure_surface(uint32_t width, uint32_t height) noexcep
         return make_error(ErrorCode::InvalidArgument, "surface or device missing");
     }
     WGPUSurfaceCapabilities scaps = WGPU_SURFACE_CAPABILITIES_INIT;
-    if (wgpuSurfaceGetCapabilities(gpu_->surface, gpu_->adapter, &scaps) == WGPUStatus_Success &&
-        scaps.formatCount > 0) {
-        gpu_->surface_format = scaps.formats[0];
-        for (size_t i = 0; i < scaps.formatCount; ++i) {
-            if (scaps.formats[i] == WGPUTextureFormat_BGRA8Unorm) {
-                gpu_->surface_format = WGPUTextureFormat_BGRA8Unorm;
-                break;
+    if (wgpuSurfaceGetCapabilities(gpu_->surface, gpu_->adapter, &scaps) == WGPUStatus_Success) {
+        if (scaps.formatCount > 0) {
+            gpu_->surface_format = scaps.formats[0];
+            for (size_t i = 0; i < scaps.formatCount; ++i) {
+                const auto f = scaps.formats[i];
+                if (f == WGPUTextureFormat_RGBA8Unorm || f == WGPUTextureFormat_BGRA8Unorm) {
+                    gpu_->surface_format = f;
+                    break;
+                }
             }
+            gpu_->app_surface_format = from_wgpu_format(gpu_->surface_format);
         }
         wgpuSurfaceCapabilitiesFreeMembers(scaps);
     }
@@ -441,6 +460,14 @@ bool RhiDevice::has_webgpu_device() const noexcept {
     return stats_.webgpu_active && gpu_->device != nullptr;
 }
 
+TextureFormat RhiDevice::surface_format() const noexcept {
+#if MOONLITE_HAS_WEBGPU
+    return gpu_->app_surface_format;
+#else
+    return TextureFormat::BGRA8Unorm;
+#endif
+}
+
 void RhiDevice::create_backend_buffer(uint32_t idx) noexcept {
     if (gpu_->buffers.size() <= idx) gpu_->buffers.resize(idx + 1, nullptr);
     if (!gpu_->device) return;
@@ -449,7 +476,7 @@ void RhiDevice::create_backend_buffer(uint32_t idx) noexcept {
         wgpuBufferRelease(gpu_->buffers[idx]);
         gpu_->buffers[idx] = nullptr;
     }
-    const auto& desc = buffers_[idx].desc;
+    auto& desc = buffers_[idx].desc;
     const uint64_t aligned_size = std::max<uint64_t>(4, (desc.size + 3ULL) & ~3ULL);
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.label = wgpu_str(desc.label);
@@ -459,6 +486,10 @@ void RhiDevice::create_backend_buffer(uint32_t idx) noexcept {
     if (gpu_->buffers[idx] && !desc.initial_data.empty()) {
         const size_t n = std::min<size_t>(desc.initial_data.size(), static_cast<size_t>(aligned_size));
         wgpuQueueWriteBuffer(gpu_->queue, gpu_->buffers[idx], 0, desc.initial_data.data(), n);
+        if (!desc.retain_cpu_copy) {
+            desc.initial_data.clear();
+            desc.initial_data.shrink_to_fit();
+        }
     }
 }
 
@@ -490,6 +521,19 @@ void RhiDevice::create_backend_texture(uint32_t idx) noexcept {
     gpu_->textures[idx] = wgpuDeviceCreateTexture(gpu_->device, &td);
     if (gpu_->textures[idx]) {
         gpu_->texture_views[idx] = wgpuTextureCreateView(gpu_->textures[idx], nullptr);
+        if (gpu_->queue && !textures_[idx].pending_writes.empty()) {
+            for (const auto& w : textures_[idx].pending_writes) {
+                WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+                dst.texture = gpu_->textures[idx];
+                dst.mipLevel = w.mip_level;
+                WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+                layout.bytesPerRow = w.width * 4;
+                layout.rowsPerImage = w.height;
+                WGPUExtent3D extent{w.width, w.height, 1};
+                wgpuQueueWriteTexture(gpu_->queue, &dst, w.rgba.data(), w.rgba.size(), &layout, &extent);
+            }
+            textures_[idx].pending_writes.clear();
+        }
     }
 }
 
@@ -606,6 +650,11 @@ void RhiDevice::create_backend_bg(uint32_t idx) noexcept {
 }
 
 void RhiDevice::create_backend_pipeline(uint32_t idx, bool wait_ready) noexcept {
+#if defined(__EMSCRIPTEN__) && MOONLITE_WEBGPU_EMDAWN
+    // Dawn's Emscripten callbacks are driven by JS promises. A blocking spin
+    // would prevent the promise from resolving, so always stay asynchronous.
+    wait_ready = false;
+#endif
     if (gpu_->render_pipes.size() <= idx) {
         gpu_->render_pipes.resize(idx + 1, nullptr);
         gpu_->compute_pipes.resize(idx + 1, nullptr);
@@ -872,6 +921,7 @@ void RhiDevice::register_async_init(TaskGraph&, const platform::NativeSurfaceDes
 VoidResult RhiDevice::configure_surface(uint32_t, uint32_t) noexcept { return {}; }
 void RhiDevice::shutdown_webgpu() noexcept {}
 bool RhiDevice::has_webgpu_device() const noexcept { return false; }
+TextureFormat RhiDevice::surface_format() const noexcept { return TextureFormat::BGRA8Unorm; }
 void RhiDevice::create_backend_buffer(uint32_t) noexcept {}
 void RhiDevice::create_backend_texture(uint32_t) noexcept {}
 void RhiDevice::create_backend_sampler(uint32_t) noexcept {}
@@ -894,10 +944,6 @@ RhiBufferHandle RhiDevice::create_buffer(BufferDesc desc) noexcept {
     }
     ++stats_.live_buffers;
     create_backend_buffer(id);
-    if (!buffers_[id].desc.retain_cpu_copy) {
-        buffers_[id].desc.initial_data.clear();
-        buffers_[id].desc.initial_data.shrink_to_fit();
-    }
     return RhiBufferHandle{id};
 }
 
@@ -906,10 +952,10 @@ RhiTextureHandle RhiDevice::create_texture(TextureDesc desc) noexcept {
     if (!free_textures_.empty()) {
         id = free_textures_.back();
         free_textures_.pop_back();
-        textures_[id] = TextureSlot{std::move(desc), true, stats_.device_generation, 0};
+        textures_[id] = TextureSlot{std::move(desc), true, stats_.device_generation, 0, {}};
     } else {
         id = static_cast<uint32_t>(textures_.size());
-        textures_.push_back(TextureSlot{std::move(desc), true, stats_.device_generation, 0});
+        textures_.push_back(TextureSlot{std::move(desc), true, stats_.device_generation, 0, {}});
     }
     ++stats_.live_textures;
     create_backend_texture(id);
@@ -1033,7 +1079,12 @@ VoidResult RhiDevice::write_buffer(RhiBufferHandle h, uint64_t offset, std::span
     if (offset > slot.desc.size || data.size() > slot.desc.size - offset) {
         return make_error(ErrorCode::OutOfBounds, "write_buffer out of bounds");
     }
-    if (slot.desc.retain_cpu_copy) {
+#if MOONLITE_HAS_WEBGPU
+    const bool backend_ready = gpu_->queue && h.id < gpu_->buffers.size() && gpu_->buffers[h.id];
+#else
+    const bool backend_ready = false;
+#endif
+    if (slot.desc.retain_cpu_copy || !backend_ready) {
         if (slot.desc.initial_data.size() < slot.desc.size) {
             slot.desc.initial_data.resize(static_cast<size_t>(slot.desc.size));
         }
@@ -1043,7 +1094,7 @@ VoidResult RhiDevice::write_buffer(RhiBufferHandle h, uint64_t offset, std::span
     }
     if (!data.empty()) {
 #if MOONLITE_HAS_WEBGPU
-        if (gpu_->queue && h.id < gpu_->buffers.size() && gpu_->buffers[h.id]) {
+        if (backend_ready) {
             wgpuQueueWriteBuffer(gpu_->queue, gpu_->buffers[h.id], offset, data.data(), data.size());
         }
 #endif
@@ -1073,6 +1124,13 @@ VoidResult RhiDevice::write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_l
         layout.rowsPerImage = height;
         WGPUExtent3D extent{width, height, 1};
         wgpuQueueWriteTexture(gpu_->queue, &dst, rgba.data(), rgba.size(), &layout, &extent);
+    } else {
+        PendingTextureWrite w;
+        w.mip_level = mip_level;
+        w.width = width;
+        w.height = height;
+        w.rgba.assign(rgba.begin(), rgba.end());
+        textures_[h.id].pending_writes.push_back(std::move(w));
     }
 #endif
     return {};
@@ -1148,7 +1206,9 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
                 }
             }
         }
-        if (!color_view) return {};
+        if (!color_view) {
+            return {};
+        }
     }
 
     WGPURenderPassColorAttachment color_att = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -1229,10 +1289,14 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
 }
 
 VoidResult RhiDevice::present_surface() noexcept {
-#if MOONLITE_HAS_WEBGPU && !defined(__EMSCRIPTEN__)
+#if MOONLITE_HAS_WEBGPU
+#if !defined(__EMSCRIPTEN__)
     if (gpu_->surface && gpu_->surface_configured) {
         wgpuSurfacePresent(gpu_->surface);
     }
+#endif
+    // WebGPU canvas presents automatically at the end of the JS task. The texture
+    // wrapper must be dropped every frame so the next frame fetches a fresh one.
     if (gpu_->current_surface_texture) {
         wgpuTextureRelease(gpu_->current_surface_texture);
         gpu_->current_surface_texture = nullptr;

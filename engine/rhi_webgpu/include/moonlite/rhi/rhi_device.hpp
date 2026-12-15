@@ -284,6 +284,7 @@ public:
     VoidResult configure_surface(uint32_t width, uint32_t height) noexcept;
     void shutdown_webgpu() noexcept;
     bool has_webgpu_device() const noexcept;
+    TextureFormat surface_format() const noexcept;
 
     RhiBufferHandle create_buffer(BufferDesc desc) noexcept;
     RhiTextureHandle create_texture(TextureDesc desc) noexcept;
@@ -352,11 +353,18 @@ private:
         uint32_t device_gen{0};
         uint32_t script_refs{0};
     };
+    struct PendingTextureWrite {
+        uint32_t mip_level{0};
+        uint32_t width{0};
+        uint32_t height{0};
+        std::vector<uint8_t> rgba;
+    };
     struct TextureSlot {
         TextureDesc desc;
         bool alive{false};
         uint32_t device_gen{0};
         uint32_t script_refs{0};
+        std::vector<PendingTextureWrite> pending_writes;
     };
     struct SamplerSlot {
         SamplerDesc desc;

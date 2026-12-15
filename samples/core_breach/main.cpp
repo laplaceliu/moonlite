@@ -18,6 +18,7 @@ struct WebCoreBreachState {
     std::unique_ptr<moonlite::MoonLiteEngine> engine;
     std::unique_ptr<moonlite::core_breach::CoreBreachGame> game;
     double last_ms{0.0};
+    bool surface_configured{false};
 };
 
 void web_frame_cb(void* arg) {
@@ -26,6 +27,10 @@ void web_frame_cb(void* arg) {
     const float dt = (st->last_ms > 0.0) ? static_cast<float>((now_ms - st->last_ms) * 0.001) : (1.0f / 60.0f);
     st->last_ms = now_ms;
     st->host->poll_events();
+    if (!st->surface_configured && st->engine->rhi().has_webgpu_device()) {
+        (void)st->engine->rhi().configure_surface(1280, 720);
+        st->surface_configured = true;
+    }
     st->game->update_and_render(dt, st->host->input_state());
 }
 #endif
@@ -44,7 +49,7 @@ int main(int argc, char** argv) {
         platform::ViewportConfig{1280, 720, 1.0f, "Core Breach — MoonLite WebGPU"});
     EngineConfig cfg;
     cfg.single_threaded = (MOONLITE_SINGLE_THREADED != 0);
-    cfg.enable_webgpu = true;
+    cfg.enable_webgpu = false; // Initialized asynchronously once the browser GPU is available
     const int has_browser_gpu = EM_ASM_INT({
         return (typeof window !== 'undefined' && typeof navigator !== 'undefined' && !!navigator.gpu) ? 1 : 0;
     });
@@ -55,6 +60,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[CoreBreach] Engine init failed\n");
         delete st;
         return 1;
+    }
+    if (has_browser_gpu) {
+        st->engine->rhi().register_async_init(st->engine->task_graph(), st->host->native_surface());
     }
     st->game = std::make_unique<CoreBreachGame>(*st->engine);
     st->game->initialize();

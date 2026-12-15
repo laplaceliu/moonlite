@@ -521,7 +521,11 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
             {rhi::VertexAttribFormat::Float32x4, offsetof(UiVertex, color), 3},   // @location(3) color
         },
     };
-    const auto out_fmt = render_to_surface_ ? rhi::TextureFormat::BGRA8Unorm : rhi::TextureFormat::RGBA8Unorm;
+    const auto out_fmt = render_to_surface_
+                             ? (device.has_webgpu_device() ? device.surface_format()
+                                                           : rhi::TextureFormat::BGRA8Unorm)
+                             : rhi::TextureFormat::RGBA8Unorm;
+    surface_color_format_ = out_fmt;
 
     auto r_cull = device.create_pipeline_async(rhi::PipelineDesc{
         "GpuCullCompute", shaders::kGpuCullWgsl, "", "", "cs_main", true, 0x01, 0, {cull_bgl_}, {},
@@ -766,6 +770,29 @@ void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
     });
 }
 
+void ForwardPlusRenderer::rebuild_surface_pipelines(rhi::RhiDevice& device, rhi::TextureFormat format) noexcept {
+    rhi::VertexBufferLayoutDesc ui_vlayout{
+        sizeof(UiVertex),
+        {
+            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, pos), 0},
+            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, is_msdf), 1},
+            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, uv), 2},
+            {rhi::VertexAttribFormat::Float32x4, offsetof(UiVertex, color), 3},
+        },
+    };
+    auto r_post = device.create_pipeline_async(rhi::PipelineDesc{
+        "PostFxTonemapPipe", shaders::kPostFxWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
+        {post_fx_bgl_}, {}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false});
+    auto r_ui = device.create_pipeline_async(rhi::PipelineDesc{
+        "UiMsdfOverlayPipe", shaders::kUiOverlayWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
+        {ui_bgl_}, {ui_vlayout}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+    if (r_post && r_ui) {
+        post_fx_pipe_ = *r_post;
+        ui_overlay_pipe_ = *r_ui;
+        surface_color_format_ = format;
+    }
+}
+
 void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
                                            rhi::RenderGraph& graph,
                                            EcsWorld& world,
@@ -791,6 +818,10 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     last_stats_.scaled_height = scene_h;
 
     ensure_render_targets(device, out_w, out_h, scene_w, scene_h);
+    if (render_to_surface_ && device.has_webgpu_device() &&
+        device.surface_format() != surface_color_format_) {
+        rebuild_surface_pipelines(device, device.surface_format());
+    }
     if (device.stats().device_generation != last_device_gen_) {
         last_device_gen_ = device.stats().device_generation;
         (void)device.write_texture_rgba8(ibl_env_tex_, 128, 64, build_procedural_ibl_rgba8(128, 64));

@@ -193,6 +193,7 @@ private:
                                uint32_t out_h,
                                uint32_t scene_w,
                                uint32_t scene_h) noexcept;
+    void rebuild_surface_pipelines(rhi::RhiDevice& device, rhi::TextureFormat format) noexcept;
 
     static constexpr uint32_t kMaxInstances = 2048;
     static constexpr uint32_t kMaxLights = 256;
@@ -202,6 +203,7 @@ private:
     static constexpr uint32_t kShadowTileSize = 512;
 
     bool render_to_surface_{false};
+    rhi::TextureFormat surface_color_format_{rhi::TextureFormat::BGRA8Unorm};
     uint32_t out_width_{0};
     uint32_t out_height_{0};
     uint32_t scene_width_{0};
