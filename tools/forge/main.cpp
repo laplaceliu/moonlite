@@ -60,6 +60,7 @@ void print_usage() {
         "  forge inspect <file.gpak>\n"
         "  forge watch <project_dir> [port]   (.luau/.scene/.mat/.slang hot reload)\n"
         "  forge scene-build <in.scene.txt> <out.scene>\n"
+        "  forge debug <project_dir> <module> [--fn on_update] [--break line]...\n"
         "  forge new <project_dir> [--name Title] [--entry main]   (VS Code luau-lsp scaffold)\n");
 }
 
@@ -322,6 +323,69 @@ int main(int argc, char** argv) {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
+        return 0;
+    }
+
+    if (cmd == "debug" && argc >= 4) {
+        const std::string project_dir = argv[2];
+        const std::string module = argv[3];
+        std::string fn = "on_update";
+        std::vector<uint32_t> break_lines;
+        for (int i = 4; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--fn") == 0 && i + 1 < argc) {
+                fn = argv[++i];
+            } else if (std::strcmp(argv[i], "--break") == 0 && i + 1 < argc) {
+                const unsigned long line = std::strtoul(argv[++i], nullptr, 10);
+                if (line > 0) break_lines.push_back(static_cast<uint32_t>(line));
+            }
+        }
+        moonlite::EcsWorld world;
+        moonlite::Vfs vfs;
+        vfs.mount_host_root(project_dir);
+        moonlite::script::LuauVm vm(world, vfs);
+        auto init = vm.initialize();
+        if (!init) {
+            const auto msg = init.error().message;
+            std::fprintf(stderr, "Debug VM init failed: %.*s\n",
+                         static_cast<int>(msg.size()), msg.data());
+            return 1;
+        }
+        vm.set_debugger_enabled(true);
+        for (uint32_t line : break_lines) (void)vm.add_breakpoint(module, line);
+        int stops = 0;
+        auto run_and_drain = [&](std::string_view fname, bool ignore_missing) -> bool {
+            auto run = vm.call_module_function(module, fname, 0.0);
+            if (!run && !vm.debug_paused()) {
+                if (ignore_missing && run.error().code == moonlite::ErrorCode::NotFound) return true;
+                const auto msg = run.error().message;
+                std::fprintf(stderr, "Debug run failed: %.*s\n",
+                             static_cast<int>(msg.size()), msg.data());
+                return false;
+            }
+            while (vm.debug_paused() && stops < 64) {
+                const auto& st = vm.debug_state();
+                ++stops;
+                std::printf("Stopped #%d at %s:%u\n", stops, st.chunk.c_str(), st.line);
+                for (const auto& frame : st.stack) {
+                    std::printf("  # %s:%u %s\n", frame.chunk.c_str(), frame.line,
+                                frame.function.c_str());
+                }
+                for (const auto& local : st.locals) {
+                    std::printf("  local %s = %s\n", local.name.c_str(), local.value.c_str());
+                }
+                auto cont = vm.debug_continue();
+                if (!cont) {
+                    const auto msg = cont.error().message;
+                    std::fprintf(stderr, "Debug continue failed: %.*s\n",
+                                 static_cast<int>(msg.size()), msg.data());
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!run_and_drain("on_init", true)) return 1;
+        if (fn != "on_init" && !run_and_drain(fn, false)) return 1;
+        std::printf("Debug session finished (%d stop(s))\n", stops);
         return 0;
     }
 

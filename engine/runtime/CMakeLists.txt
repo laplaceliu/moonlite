@@ -17,6 +17,7 @@ target_link_libraries(moonlite_runtime PUBLIC
     moonlite_rhi_webgpu
     moonlite_render
     moonlite_physics
+    moonlite_navmesh
     moonlite_anim
     moonlite_audio
     moonlite_platform

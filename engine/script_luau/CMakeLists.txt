@@ -1,6 +1,7 @@
 option(MOONLITE_ENABLE_LUAU_COMPILER "Enable Luau source compiler in script_luau" ON)
 
 add_library(moonlite_script_luau STATIC
+    src/dap_server.cpp
     src/luau_vm.cpp
 )
 

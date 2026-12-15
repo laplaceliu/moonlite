@@ -8,6 +8,7 @@
 #include "moonlite/core/job_system.hpp"
 #include "moonlite/core/main_loop.hpp"
 #include "moonlite/core/memory.hpp"
+#include "moonlite/core/profiler.hpp"
 #include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
@@ -65,6 +66,8 @@ struct EngineConfig {
     bool enable_webgpu{true};
     bool render_to_surface{false};
     bool enable_native_audio{true};
+    bool enable_profiler{true};
+    bool enable_script_profiling{false};
     // Generic key/value flags exposed to scripts through moonlite.dev_flag(name)
     std::vector<std::pair<std::string, std::string>> dev_flags{};
 };
@@ -111,6 +114,16 @@ public:
     physics::PhysicsWorld& physics() noexcept { return physics_; }
     audio::AudioEngine& audio() noexcept { return audio_; }
     script::LuauVm& luau() noexcept { return *luau_; }
+    core::FrameProfiler& profiler() noexcept { return profiler_; }
+    const core::FrameProfiler& profiler() const noexcept { return profiler_; }
+    void set_profiler_enabled(bool enabled) noexcept {
+        profiler_.set_enabled(enabled);
+        config_.enable_profiler = enabled;
+    }
+    void set_script_profiling(bool enabled) noexcept {
+        config_.enable_script_profiling = enabled;
+        if (luau_) luau_->set_profiling_enabled(enabled);
+    }
 
     const render::CameraState& camera() const noexcept { return camera_; }
     void set_camera(const render::CameraState& cam) noexcept { camera_ = cam; }
@@ -166,6 +179,8 @@ private:
     rhi::RenderGraph render_graph_;
     render::ForwardPlusRenderer renderer_;
     physics::PhysicsWorld physics_;
+    core::FrameProfiler profiler_;
+    uint64_t profiler_frame_index_{0};
     audio::AudioEngine audio_;
     audio::NativeAudioOutput native_audio_;
 

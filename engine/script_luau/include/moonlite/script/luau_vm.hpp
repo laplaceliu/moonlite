@@ -2,6 +2,7 @@
 
 #include "moonlite/core/error.hpp"
 #include "moonlite/core/hash.hpp"
+#include "moonlite/core/profiler.hpp"
 #include "moonlite/ecs/world.hpp"
 #include "moonlite/script/buffer_protocol.hpp"
 #include "moonlite/script/resource_handle.hpp"
@@ -10,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -18,8 +20,11 @@
 #include <vector>
 
 struct lua_State;
+struct lua_Debug;
 
 namespace moonlite::script {
+
+void on_luau_debugstep(lua_State* L, lua_Debug* ar) noexcept;
 
 struct IScriptEngineBridge {
     virtual ~IScriptEngineBridge() = default;
@@ -267,12 +272,55 @@ struct LuauWatchdogState {
     std::array<size_t, 256> memcat_peaks{};
 };
 
+enum class DebugPauseReason : uint8_t {
+    None = 0,
+    Breakpoint = 1,
+    Step = 2,
+    Pause = 3,
+};
+
+struct DebugBreakpoint {
+    uint32_t id{0};
+    std::string chunk;
+    uint32_t line{0};
+    bool enabled{true};
+};
+
+struct DebugStackFrame {
+    std::string chunk;
+    uint32_t line{0};
+    std::string function;
+};
+
+struct DebugVariable {
+    std::string name;
+    std::string value;
+};
+
+struct DebugPauseState {
+    bool paused{false};
+    DebugPauseReason reason{DebugPauseReason::None};
+    uint32_t breakpoint_id{0};
+    std::string chunk;
+    uint32_t line{0};
+    int32_t stack_depth{0};
+    std::vector<DebugStackFrame> stack;
+    std::vector<DebugVariable> locals;
+};
+
+struct ScriptProfileSnapshot {
+    double total_ms{0.0};
+    std::vector<core::FlameNode> roots;
+    std::vector<core::ScriptTimeStat> scripts;
+};
+
 // Luau VM Host Context with:
 // - Custom lua_Alloc (global cap + per-frame GC allocation telemetry)
 // - Sticky interrupt watchdog (prevents `while true do pcall(busy) end` bypass)
 // - Per-memcat quota enforcement inside interrupt
 // - Sandboxed global env + VFS-only require + hot reload
 // - Segmented deferred ECS command execution
+// - Luau debug-hook single-step breakpoints/stepping + per-script flame graph profiling
 class LuauVm {
 public:
     explicit LuauVm(EcsWorld& world, Vfs& vfs, LuauSandboxConfig config = {}) noexcept;
@@ -328,6 +376,36 @@ public:
     void grant_capability(std::string_view name, bool enabled) noexcept;
     bool has_capability(std::string_view name) const noexcept;
 
+    // ---- M4 Luau debug hook: breakpoints, stepping, DAP state ----
+    void set_debugger_enabled(bool enabled) noexcept;
+    bool debugger_enabled() const noexcept { return debugger_enabled_; }
+    void set_debug_hook_callback(std::function<void(const DebugPauseState&)> cb) noexcept {
+        debug_callback_ = std::move(cb);
+    }
+    uint32_t add_breakpoint(std::string_view chunk, uint32_t line) noexcept;
+    std::vector<uint32_t> set_breakpoints(std::string_view chunk,
+                                          std::span<const uint32_t> lines) noexcept;
+    void remove_breakpoint(uint32_t id) noexcept;
+    void clear_breakpoints() noexcept { breakpoints_.clear(); }
+    const std::vector<DebugBreakpoint>& breakpoints() const noexcept { return breakpoints_; }
+
+    bool debug_paused() const noexcept { return debug_paused_; }
+    const DebugPauseState& debug_state() const noexcept { return debug_state_; }
+    VoidResult debug_continue(double deadline_ms = -1.0) noexcept;
+    VoidResult debug_step_in(double deadline_ms = -1.0) noexcept;
+    VoidResult debug_step_over(double deadline_ms = -1.0) noexcept;
+    VoidResult debug_step_out(double deadline_ms = -1.0) noexcept;
+    void debug_request_pause() noexcept { debug_pause_requested_ = true; }
+    void debug_abort() noexcept;
+
+    // ---- M4 per-script flame-graph profiler (sampled by the debug hook) ----
+    void set_profiling_enabled(bool enabled) noexcept;
+    bool profiling_enabled() const noexcept { return profiling_enabled_; }
+    void reset_script_profile() noexcept;
+    void reset_script_profile_frame() noexcept { reset_script_profile(); }
+    ScriptProfileSnapshot script_profile_snapshot() const noexcept;
+    std::vector<core::FlameNode> script_flame_graph() const noexcept;
+
     // Push resource handle userdata onto Lua stack (for tests/subsystems)
     int push_resource_handle(lua_State* thread, ResourceHandleTarget* pool, uint32_t resource_id, UserdataTag tag) noexcept;
 
@@ -357,10 +435,31 @@ public:
     ResourceHandleTarget* audio_pool() const noexcept { return audio_pool_; }
 
 private:
+    friend void on_luau_debugstep(lua_State* L, lua_Debug* ar) noexcept;
+    struct DebugProfileNode {
+        std::string name;
+        double self_ms{0.0};
+        uint32_t calls{0};
+        std::vector<uint32_t> children;
+    };
+    enum class DebugStepMode : uint8_t {
+        Continue = 0,
+        StepIn = 1,
+        StepOver = 2,
+        StepOut = 3,
+    };
+
     void begin_budget(uint8_t memcat, double deadline_ms) noexcept;
     void end_budget() noexcept;
     VoidResult run_protected_thread(lua_State* thread, int nargs, uint8_t memcat, double deadline_ms) noexcept;
     void refresh_capability_objects() noexcept;
+    bool needs_vm_hook() const noexcept { return debugger_enabled_ || profiling_enabled_; }
+    void store_paused_thread(lua_State* thread) noexcept;
+    VoidResult resume_debug_run(double deadline_ms) noexcept;
+    VoidResult request_debug_step(DebugStepMode mode, double deadline_ms) noexcept;
+    void capture_debug_pause(lua_State* thread, int depth, const std::string& chunk,
+                             uint32_t line, DebugPauseReason reason, uint32_t bp_id) noexcept;
+    void update_debug_profile(const std::string& chunk, int depth) noexcept;
 
     EcsWorld& world_;
     Vfs& vfs_;
@@ -372,6 +471,34 @@ private:
     ResourceHandleTarget* mesh_pool_{nullptr};
     ResourceHandleTarget* audio_pool_{nullptr};
     IScriptEngineBridge* bridge_{nullptr};
+
+    bool debugger_enabled_{false};
+    bool profiling_enabled_{false};
+    bool debug_paused_{false};
+    DebugPauseState debug_state_{};
+    std::vector<DebugBreakpoint> breakpoints_;
+    uint32_t next_breakpoint_id_{1};
+    lua_State* debug_root_thread_{nullptr};
+    lua_State* paused_thread_{nullptr};
+    uint8_t debug_memcat_{0};
+    double debug_deadline_ms_{-1.0};
+    DebugStepMode debug_step_mode_{DebugStepMode::Continue};
+    int32_t debug_step_depth_{0};
+    std::string debug_step_chunk_;
+    uint32_t debug_step_line_{0};
+    bool resume_skip_active_{false};
+    std::string resume_skip_chunk_;
+    uint32_t resume_skip_line_{0};
+    int32_t resume_skip_depth_{0};
+    bool debug_pause_requested_{false};
+    std::function<void(const DebugPauseState&)> debug_callback_{};
+
+    std::chrono::steady_clock::time_point profile_last_tick_{};
+    std::vector<DebugProfileNode> profile_nodes_;
+    std::vector<uint32_t> profile_stack_;
+    std::vector<uint32_t> profile_roots_;
+    int32_t profile_base_depth_{-1};
+    int32_t profile_last_depth_{0};
 };
 
 // Luau module embedded into the runtime as source + precompiled bytecode (see forge embed-luau)

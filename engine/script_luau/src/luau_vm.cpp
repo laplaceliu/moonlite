@@ -13,6 +13,8 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -26,6 +28,16 @@ constexpr int kTagAudio = static_cast<int>(UserdataTag::AudioClip);
 
 LuauVm* get_vm(lua_State* L) noexcept {
     return static_cast<LuauVm*>(lua_callbacks(L)->userdata);
+}
+
+std::string normalize_chunk_source(const char* source) noexcept {
+    if (!source) return {};
+    std::string_view sv(source);
+    if (!sv.empty() && (sv.front() == '@' || sv.front() == '=')) sv.remove_prefix(1);
+    // Module chunks are loaded as "@scripts/foo" or "@foo"; breakpoint sources are normalized
+    // to the module name / file stem used by DAP setBreakpoints.
+    if (sv.rfind("scripts/", 0) == 0) sv.remove_prefix(8);
+    return std::string(sv);
 }
 
 void* luau_custom_alloc(void* ud, void* ptr, size_t osize, size_t nsize) noexcept {
@@ -890,6 +902,7 @@ BindResult impl_vfs_require(lua_State* L) noexcept {
 
     lua_State* mod_thread = lua_newthread(L);
     luaL_sandboxthread(mod_thread);
+    lua_singlestep(mod_thread, 0); // nested require threads never own debug stepping
 
     const std::string chunk_name = "@" + mod_name;
     const int load_rc = luau_load(
@@ -1556,6 +1569,69 @@ void setup_resource_metatable(lua_State* L, int tag) noexcept {
 
 } // namespace
 
+void on_luau_debugstep(lua_State* L, lua_Debug* /*ar*/) noexcept {
+    if (!L) return;
+    LuauVm* vm = get_vm(L);
+    if (!vm) return;
+    if (vm->debug_root_thread_ && L != vm->debug_root_thread_) return;
+
+    lua_Debug info{};
+    if (!lua_getinfo(L, 0, "sl", &info)) return;
+    const std::string chunk = normalize_chunk_source(info.source);
+    const uint32_t line = info.currentline > 0 ? static_cast<uint32_t>(info.currentline) : 0u;
+    const int depth = lua_stackdepth(L);
+
+    if (vm->profiling_enabled_) {
+        vm->update_debug_profile(chunk, depth);
+    }
+    if (!vm->debugger_enabled_ || chunk.empty() || line == 0) return;
+
+    if (vm->resume_skip_active_) {
+        if (chunk == vm->resume_skip_chunk_ && line == vm->resume_skip_line_ &&
+            depth == vm->resume_skip_depth_) {
+            return; // still executing the instruction where we just paused
+        }
+        vm->resume_skip_active_ = false;
+    }
+
+    if (vm->debug_step_mode_ != LuauVm::DebugStepMode::Continue) {
+        bool stop = false;
+        switch (vm->debug_step_mode_) {
+            case LuauVm::DebugStepMode::StepIn:
+                stop = (chunk != vm->debug_step_chunk_ || line != vm->debug_step_line_ ||
+                        depth != vm->debug_step_depth_);
+                break;
+            case LuauVm::DebugStepMode::StepOver:
+                stop = depth < vm->debug_step_depth_ ||
+                       (depth == vm->debug_step_depth_ &&
+                        (chunk != vm->debug_step_chunk_ || line != vm->debug_step_line_));
+                break;
+            case LuauVm::DebugStepMode::StepOut:
+                stop = depth < vm->debug_step_depth_;
+                break;
+            default:
+                break;
+        }
+        if (stop) {
+            vm->capture_debug_pause(L, depth, chunk, line, DebugPauseReason::Step, 0);
+            return;
+        }
+    }
+
+    if (vm->debug_pause_requested_) {
+        vm->debug_pause_requested_ = false;
+        vm->capture_debug_pause(L, depth, chunk, line, DebugPauseReason::Pause, 0);
+        return;
+    }
+
+    for (const auto& bp : vm->breakpoints_) {
+        if (bp.enabled && bp.line == line && bp.chunk == chunk) {
+            vm->capture_debug_pause(L, depth, chunk, line, DebugPauseReason::Breakpoint, bp.id);
+            return;
+        }
+    }
+}
+
 // ---------------- LuauVm ----------------
 
 LuauVm::LuauVm(EcsWorld& world, Vfs& vfs, LuauSandboxConfig config) noexcept
@@ -1581,6 +1657,8 @@ VoidResult LuauVm::initialize() noexcept {
     lua_Callbacks* cb = lua_callbacks(L_);
     cb->userdata = this;
     cb->interrupt = &on_luau_interrupt;
+    cb->debugstep = &on_luau_debugstep;
+    cb->debugbreak = &on_luau_debugstep;
 
     luaL_openlibs(L_);
     install_stdlib_guards(L_);
@@ -1649,7 +1727,7 @@ Result<std::vector<std::byte>> LuauVm::compile_source(std::string_view source, i
 #if MOONLITE_ENABLE_LUAU_COMPILER
     lua_CompileOptions opts{};
     opts.optimizationLevel = opt_level;
-    opts.debugLevel = 1;
+    opts.debugLevel = 2; // full local/upvalue names for DAP debugger inspection
     opts.typeInfoLevel = 1;
     size_t out_sz = 0;
     char* bc = luau_compile(source.data(), source.size(), &opts, &out_sz);
@@ -1698,10 +1776,28 @@ VoidResult LuauVm::run_protected_thread(lua_State* thread, int nargs, uint8_t me
     lua_setmemcat(thread, memcat);
     const auto token = world_.commands().begin_segment();
     begin_budget(memcat, deadline_ms);
+    const bool hook_active = needs_vm_hook();
+    if (hook_active) {
+        lua_singlestep(thread, 1);
+        debug_root_thread_ = thread;
+        profile_last_tick_ = std::chrono::steady_clock::now();
+    }
 
     const int rc = lua_resume(thread, L_, nargs);
 
+    debug_root_thread_ = nullptr;
+    if (hook_active) lua_singlestep(thread, 0);
     end_budget();
+
+    if (rc == LUA_BREAK || debug_paused_) {
+        // Debug breakpoint/step: keep the suspended coroutine alive in the registry so a
+        // subsequent DAP continue/step can resume exactly where execution stopped.
+        world_.commands().commit_segment(token);
+        debug_memcat_ = memcat;
+        debug_deadline_ms_ = deadline_ms;
+        store_paused_thread(thread);
+        return {};
+    }
 
     if (rc == LUA_OK) {
         world_.commands().commit_segment(token);
@@ -1903,6 +1999,323 @@ VoidResult LuauVm::call_entity_script(std::string_view module_name, std::string_
     auto res = run_protected_thread(thread, 2, memcat, deadline_ms);
     lua_pop(L_, 1);
     return res;
+}
+
+// ---------------- M4 Luau debug hook + DAP state ----------------
+
+void LuauVm::set_debugger_enabled(bool enabled) noexcept {
+    debugger_enabled_ = enabled;
+    if (!enabled) {
+        debug_pause_requested_ = false;
+        debug_step_mode_ = DebugStepMode::Continue;
+    }
+}
+
+uint32_t LuauVm::add_breakpoint(std::string_view chunk, uint32_t line) noexcept {
+    if (chunk.empty() || line == 0 || breakpoints_.size() >= 1024) return 0;
+    for (const auto& bp : breakpoints_) {
+        if (bp.chunk == chunk && bp.line == line) return bp.id;
+    }
+    const uint32_t id = next_breakpoint_id_++;
+    breakpoints_.push_back(DebugBreakpoint{id, std::string(chunk), line, true});
+    return id;
+}
+
+std::vector<uint32_t> LuauVm::set_breakpoints(std::string_view chunk,
+                                              std::span<const uint32_t> lines) noexcept {
+    std::vector<uint32_t> ids;
+    // Replace all breakpoints previously configured for this source.
+    breakpoints_.erase(std::remove_if(breakpoints_.begin(), breakpoints_.end(),
+                                      [&](const DebugBreakpoint& bp) { return bp.chunk == chunk; }),
+                       breakpoints_.end());
+    ids.reserve(lines.size());
+    for (uint32_t line : lines) {
+        const uint32_t id = add_breakpoint(chunk, line);
+        if (id != 0) ids.push_back(id);
+    }
+    return ids;
+}
+
+void LuauVm::remove_breakpoint(uint32_t id) noexcept {
+    breakpoints_.erase(std::remove_if(breakpoints_.begin(), breakpoints_.end(),
+                                      [&](const DebugBreakpoint& bp) { return bp.id == id; }),
+                       breakpoints_.end());
+}
+
+void LuauVm::store_paused_thread(lua_State* thread) noexcept {
+    paused_thread_ = thread;
+    if (!L_ || lua_gettop(L_) <= 0) return;
+    // Caller has the thread value at the top of the main stack; copy it into the registry
+    // so popping the stack slot does not let GC collect the suspended coroutine.
+    lua_pushvalue(L_, -1);
+    lua_setfield(L_, LUA_REGISTRYINDEX, "_MOONLITE_DEBUG_THREAD");
+}
+
+void LuauVm::capture_debug_pause(lua_State* thread, int depth, const std::string& chunk,
+                                 uint32_t line, DebugPauseReason reason, uint32_t bp_id) noexcept {
+    debug_state_ = DebugPauseState{};
+    debug_state_.paused = true;
+    debug_state_.reason = reason;
+    debug_state_.breakpoint_id = bp_id;
+    debug_state_.chunk = chunk;
+    debug_state_.line = line;
+    debug_state_.stack_depth = depth;
+
+    // Stack trace via lua_getinfo on the paused thread (no 'f' request => no stack mutation).
+    for (int level = 0; level < 24; ++level) {
+        lua_Debug ar{};
+        if (!lua_getinfo(thread, level, "sln", &ar)) break;
+        DebugStackFrame frame{};
+        frame.chunk = normalize_chunk_source(ar.source);
+        frame.line = ar.currentline > 0 ? static_cast<uint32_t>(ar.currentline) : 0u;
+        if (ar.name) frame.function = ar.name;
+        else if (ar.what) frame.function = ar.what;
+        else frame.function.push_back('?');
+        debug_state_.stack.push_back(std::move(frame));
+    }
+
+    // Locals of the innermost frame.
+    const int saved_top = lua_gettop(thread);
+    for (int n = 1; n <= 32; ++n) {
+        const char* raw = lua_getlocal(thread, 0, n);
+        if (!raw) break;
+        std::string name(raw);
+        if (!name.empty() && name[0] != '(') {
+            std::string value;
+            const int t = lua_type(thread, -1);
+            if (t == LUA_TNIL) value = "nil";
+            else if (t == LUA_TBOOLEAN) value = lua_toboolean(thread, -1) ? "true" : "false";
+            else if (t == LUA_TNUMBER) {
+                char buf[64]{};
+                std::snprintf(buf, sizeof(buf), "%.6g", static_cast<double>(lua_tonumber(thread, -1)));
+                value = buf;
+            } else if (t == LUA_TSTRING) {
+                size_t len = 0;
+                const char* s = lua_tolstring(thread, -1, &len);
+                if (s) value.assign(s, std::min<size_t>(len, 96));
+            } else if (t == LUA_TTABLE) value = "table";
+            else if (t == LUA_TFUNCTION) value = "function";
+            else value = lua_typename(thread, t) ? lua_typename(thread, t) : "value";
+            debug_state_.locals.push_back(DebugVariable{std::move(name), std::move(value)});
+        }
+        lua_pop(thread, 1);
+    }
+    while (lua_gettop(thread) > saved_top) lua_pop(thread, 1);
+
+    debug_paused_ = true;
+    debug_pause_requested_ = false;
+    debug_step_mode_ = DebugStepMode::Continue;
+    resume_skip_active_ = true;
+    resume_skip_chunk_ = chunk;
+    resume_skip_line_ = line;
+    resume_skip_depth_ = depth;
+    lua_break(thread);
+    if (debug_callback_) debug_callback_(debug_state_);
+}
+
+VoidResult LuauVm::resume_debug_run(double deadline_ms) noexcept {
+    if (!L_ || !paused_thread_) {
+        return make_error(ErrorCode::InvalidArgument, "debugger is not paused");
+    }
+    lua_getfield(L_, LUA_REGISTRYINDEX, "_MOONLITE_DEBUG_THREAD");
+    lua_State* th = lua_tothread(L_, -1);
+    if (!th) {
+        lua_pop(L_, 1);
+        paused_thread_ = nullptr;
+        debug_paused_ = false;
+        return make_error(ErrorCode::InternalError, "paused script thread missing");
+    }
+    const uint8_t memcat = debug_memcat_;
+    const double dl = deadline_ms > 0.0 ? deadline_ms : debug_deadline_ms_;
+    auto res = run_protected_thread(th, 0, memcat, dl);
+    if (!debug_paused_) {
+        lua_pushnil(L_);
+        lua_setfield(L_, LUA_REGISTRYINDEX, "_MOONLITE_DEBUG_THREAD");
+        paused_thread_ = nullptr;
+    }
+    lua_pop(L_, 1);
+    return res;
+}
+
+VoidResult LuauVm::debug_continue(double deadline_ms) noexcept {
+    if (!debug_paused_) {
+        return make_error(ErrorCode::InvalidArgument, "debugger is not paused");
+    }
+    debug_paused_ = false;
+    debug_state_.paused = false;
+    debug_step_mode_ = DebugStepMode::Continue;
+    return resume_debug_run(deadline_ms);
+}
+
+VoidResult LuauVm::request_debug_step(DebugStepMode mode, double deadline_ms) noexcept {
+    if (!debug_paused_) {
+        return make_error(ErrorCode::InvalidArgument, "debugger is not paused");
+    }
+    debug_step_mode_ = mode;
+    debug_step_depth_ = debug_state_.stack_depth;
+    debug_step_chunk_ = debug_state_.chunk;
+    debug_step_line_ = debug_state_.line;
+    debug_paused_ = false;
+    debug_state_.paused = false;
+    return resume_debug_run(deadline_ms);
+}
+
+VoidResult LuauVm::debug_step_in(double deadline_ms) noexcept {
+    return request_debug_step(DebugStepMode::StepIn, deadline_ms);
+}
+
+VoidResult LuauVm::debug_step_over(double deadline_ms) noexcept {
+    return request_debug_step(DebugStepMode::StepOver, deadline_ms);
+}
+
+VoidResult LuauVm::debug_step_out(double deadline_ms) noexcept {
+    return request_debug_step(DebugStepMode::StepOut, deadline_ms);
+}
+
+void LuauVm::debug_abort() noexcept {
+    if (L_) {
+        lua_pushnil(L_);
+        lua_setfield(L_, LUA_REGISTRYINDEX, "_MOONLITE_DEBUG_THREAD");
+    }
+    paused_thread_ = nullptr;
+    debug_paused_ = false;
+    debug_state_.paused = false;
+    debug_step_mode_ = DebugStepMode::Continue;
+    resume_skip_active_ = false;
+    debug_pause_requested_ = false;
+}
+
+// ---------------- M4 per-script flame graph profiler ----------------
+
+void LuauVm::set_profiling_enabled(bool enabled) noexcept {
+    profiling_enabled_ = enabled;
+    if (!enabled) {
+        profile_stack_.clear();
+    }
+}
+
+void LuauVm::reset_script_profile() noexcept {
+    profile_nodes_.clear();
+    profile_stack_.clear();
+    profile_roots_.clear();
+    profile_base_depth_ = -1;
+    profile_last_depth_ = 0;
+    profile_last_tick_ = std::chrono::steady_clock::now();
+}
+
+void LuauVm::update_debug_profile(const std::string& chunk, int depth) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    double delta = std::chrono::duration<double, std::milli>(now - profile_last_tick_).count();
+    profile_last_tick_ = now;
+    if (!std::isfinite(delta) || delta < 0.0 || delta > 250.0) delta = 0.0;
+    if (chunk.empty()) return;
+
+    if (profile_base_depth_ < 0) {
+        profile_base_depth_ = depth;
+        profile_last_depth_ = depth;
+    }
+    auto attach = [&](bool as_root, uint32_t parent, const std::string& name) noexcept -> uint32_t {
+        if (!as_root) {
+            for (uint32_t c : profile_nodes_[parent].children) {
+                if (profile_nodes_[c].name == name) {
+                    ++profile_nodes_[c].calls;
+                    return c;
+                }
+            }
+        }
+        if (profile_nodes_.size() >= 4096) {
+            if (!as_root && !profile_nodes_[parent].children.empty()) {
+                return profile_nodes_[parent].children.front();
+            }
+            return parent;
+        }
+        const uint32_t idx = static_cast<uint32_t>(profile_nodes_.size());
+        profile_nodes_.push_back(DebugProfileNode{name, 0.0, 1u, {}});
+        if (as_root) profile_roots_.push_back(idx);
+        else profile_nodes_[parent].children.push_back(idx);
+        return idx;
+    };
+
+    auto replace_top = [&](const std::string& name) noexcept {
+        if (profile_stack_.size() <= 1) {
+            if (!profile_stack_.empty()) profile_stack_.pop_back();
+            const uint32_t idx = attach(true, 0, name);
+            profile_stack_.push_back(idx);
+        } else {
+            profile_stack_.pop_back();
+            const uint32_t parent = profile_stack_.back();
+            const uint32_t idx = attach(false, parent, name);
+            profile_stack_.push_back(idx);
+        }
+    };
+
+    if (profile_stack_.empty()) {
+        profile_stack_.push_back(attach(true, 0, chunk));
+    } else if (depth > profile_last_depth_) {
+        const uint32_t parent = profile_stack_.back();
+        profile_stack_.push_back(attach(false, parent, chunk));
+    } else if (depth < profile_last_depth_) {
+        const int32_t desired = std::max<int32_t>(1, depth - profile_base_depth_ + 1);
+        while (static_cast<int32_t>(profile_stack_.size()) > desired && !profile_stack_.empty()) {
+            profile_stack_.pop_back();
+        }
+        if (profile_stack_.empty()) profile_stack_.push_back(attach(true, 0, chunk));
+        else if (profile_nodes_[profile_stack_.back()].name != chunk) replace_top(chunk);
+    } else if (!profile_nodes_.empty() &&
+               profile_nodes_[profile_stack_.back()].name != chunk) {
+        replace_top(chunk);
+    }
+
+    if (!profile_stack_.empty()) {
+        profile_nodes_[profile_stack_.back()].self_ms += delta;
+        ++profile_nodes_[profile_stack_.back()].calls;
+    }
+    profile_last_depth_ = depth;
+}
+
+ScriptProfileSnapshot LuauVm::script_profile_snapshot() const noexcept {
+    ScriptProfileSnapshot snap;
+    if (profile_nodes_.empty()) return snap;
+
+    auto aggregate_script = [&](const DebugProfileNode& n, double total_ms) {
+        for (size_t i = 0; i < snap.scripts.size(); ++i) {
+            if (snap.scripts[i].module == n.name) {
+                snap.scripts[i].self_ms += n.self_ms;
+                snap.scripts[i].total_ms += total_ms;
+                snap.scripts[i].calls += n.calls;
+                return;
+            }
+        }
+        snap.scripts.push_back(core::ScriptTimeStat{n.name, n.self_ms, total_ms, n.calls});
+    };
+
+    auto build = [&](auto&& self, uint32_t idx) noexcept -> core::FlameNode {
+        const DebugProfileNode& src = profile_nodes_[idx];
+        core::FlameNode out;
+        out.name = src.name;
+        out.self_ms = src.self_ms;
+        out.calls = src.calls;
+        for (uint32_t child_idx : src.children) {
+            if (child_idx >= profile_nodes_.size()) continue;
+            out.children.push_back(self(self, child_idx));
+            out.total_ms += out.children.back().total_ms;
+        }
+        out.total_ms += out.self_ms;
+        aggregate_script(src, out.total_ms);
+        return out;
+    };
+
+    for (uint32_t root_idx : profile_roots_) {
+        if (root_idx >= profile_nodes_.size()) continue;
+        core::FlameNode root = build(build, root_idx);
+        snap.total_ms += root.total_ms;
+        snap.roots.push_back(std::move(root));
+    }
+    return snap;
+}
+
+std::vector<core::FlameNode> LuauVm::script_flame_graph() const noexcept {
+    return script_profile_snapshot().roots;
 }
 
 void LuauVm::set_memcat_limit(uint8_t cat, size_t max_bytes) noexcept {

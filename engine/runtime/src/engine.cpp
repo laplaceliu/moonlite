@@ -436,6 +436,10 @@ VoidResult MoonLiteEngine::initialize() noexcept {
     });
 
     input_actions_.register_default_actions();
+    profiler_.set_enabled(config_.enable_profiler);
+    if (config_.enable_script_profiling) {
+        luau_->set_profiling_enabled(true);
+    }
     log_message(LogLevel::Info, "MoonLite", "Engine initialized");
     return {};
 }
@@ -489,7 +493,13 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
     memory_.frame().reset();
     luau_->reset_frame_alloc_stats();
     rhi_.reset_frame_counters();
-    task_graph_.tick();
+    profiler_.set_enabled(config_.enable_profiler);
+    profiler_.begin_frame(profiler_frame_index_++, dt_seconds);
+    if (luau_->profiling_enabled()) luau_->reset_script_profile();
+    {
+        core::ScopedProfile profile(&profiler_, "TaskGraph");
+        task_graph_.tick();
+    }
     input_actions_.update(host_.input_state(), host_.gamepad_state());
     last_tick_dt_ = dt_seconds;
 
@@ -498,7 +508,7 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
     const uint32_t height = vp.height > 0 ? vp.height : 720;
     const double scaled_dt = dt_seconds * static_cast<double>(time_scale_);
 
-    return loop_.step(
+    FrameTiming timing = loop_.step(
         scaled_dt,
         [&](double fixed_dt) {
             // Synchronization point: PreUpdate
@@ -506,21 +516,27 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
             event_bus_.dispatch_all();
             world_.flush_commands();
 
-            if (has_entry_module_) {
-                (void)luau_->call_module_function(entry_module_, "on_update", fixed_dt);
+            {
+                core::ScopedProfile profile(&profiler_, "Script");
+                if (has_entry_module_) {
+                    (void)luau_->call_module_function(entry_module_, "on_update", fixed_dt);
+                }
+                // Coroutine scheduler + ScriptComponent behaviours advance with game time
+                (void)luau_->step_scheduler(fixed_dt);
+                update_script_components(fixed_dt);
             }
-            // Coroutine scheduler + ScriptComponent behaviours advance with game time
-            (void)luau_->step_scheduler(fixed_dt);
-            update_script_components(fixed_dt);
             elapsed_time_ += fixed_dt;
             // Synchronization point: PostUpdate
             world_.flush_commands();
             if (phase_cb_) phase_cb_(SystemPhase::PostUpdate, fixed_dt);
 
-            // C++ hot MovementSystem + Physics simulation + ECS sync
-            (void)MovementSystem::integrate_velocities(world_, static_cast<float>(fixed_dt));
-            physics_.step(static_cast<float>(fixed_dt), &jobs_);
-            physics_.sync_to_ecs(world_);
+            {
+                core::ScopedProfile profile(&profiler_, "Physics");
+                // C++ hot MovementSystem + Physics simulation + ECS sync
+                (void)MovementSystem::integrate_velocities(world_, static_cast<float>(fixed_dt));
+                physics_.step(static_cast<float>(fixed_dt), &jobs_);
+                physics_.sync_to_ecs(world_);
+            }
 
             // Drain Jolt ContactListener events into EventBus and script buffer queue
             auto collisions = physics_.drain_collision_events();
@@ -559,24 +575,46 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
                 render_lights_.push_back(light);
             }
 
-            update_animators(static_cast<float>(scaled_dt));
-
-            transforms_.update(world_);
-            renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, render_lights_, width, height);
-            if (config_.render_to_surface) {
-                (void)rhi_.present_surface();
+            {
+                core::ScopedProfile profile(&profiler_, "Render");
+                update_animators(static_cast<float>(scaled_dt));
+                transforms_.update(world_);
+                renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, render_lights_, width, height);
+                if (config_.render_to_surface) {
+                    (void)rhi_.present_surface();
+                }
             }
             frame_lights_.clear();
             // Produce sample-rate accurate output for the elapsed tick (e.g. 800 stereo frames
             // per 1/60 s at 48 kHz) instead of a fixed 256-frame block.
-            std::array<float, 2048> stereo_mix{};
-            size_t frames_left = audio_.mix_buffer_frames(scaled_dt);
-            while (frames_left > 0) {
-                const size_t n = std::min<size_t>(frames_left, 1024);
-                audio_.mix_and_submit(std::span<float>(stereo_mix.data(), n * 2));
-                frames_left -= n;
+            {
+                core::ScopedProfile profile(&profiler_, "Audio");
+                std::array<float, 2048> stereo_mix{};
+                size_t frames_left = audio_.mix_buffer_frames(scaled_dt);
+                while (frames_left > 0) {
+                    const size_t n = std::min<size_t>(frames_left, 1024);
+                    audio_.mix_and_submit(std::span<float>(stereo_mix.data(), n * 2));
+                    frames_left -= n;
+                }
             }
         });
+
+    if (luau_->profiling_enabled()) {
+        auto script_snapshot = luau_->script_profile_snapshot();
+        for (const auto& script : script_snapshot.scripts) {
+            profiler_.record_script(script.module, script.self_ms, script.total_ms, script.calls);
+        }
+        profiler_.set_flame_roots(std::move(script_snapshot.roots));
+    }
+    const auto& render_stats = renderer_.last_stats();
+    profiler_.set_render_counters(render_stats.visible_instances, render_stats.active_lights,
+                                  render_stats.executed_passes);
+    profiler_.set_physics_bodies(static_cast<uint32_t>(physics_.body_count()));
+    profiler_.set_audio_emitters(static_cast<uint32_t>(audio_.emitter_count()));
+    const auto& alloc_stats = luau_->alloc_stats();
+    profiler_.set_script_memory(alloc_stats.live_bytes, alloc_stats.peak_bytes, alloc_stats.frame_alloc_bytes);
+    profiler_.end_frame();
+    return timing;
 }
 
 SceneSpawnContext MoonLiteEngine::scene_context() noexcept {

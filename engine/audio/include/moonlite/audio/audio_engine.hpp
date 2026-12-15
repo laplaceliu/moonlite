@@ -157,6 +157,11 @@ public:
     void mix_and_submit(std::span<float> out_interleaved_stereo) noexcept;
 
     SpscAudioRingBuffer<16384>& output_ring() noexcept { return ring_; }
+    size_t emitter_count() const noexcept {
+        size_t n = 0;
+        for (const auto& e : emitters_) if (e.alive) ++n;
+        return n;
+    }
 
     // script::ResourceHandleTarget
     void add_script_ref(uint32_t resource_id) noexcept override;

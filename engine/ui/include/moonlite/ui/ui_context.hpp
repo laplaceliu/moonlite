@@ -129,6 +129,7 @@ public:
     size_t widget_count() const noexcept { return widget_count_; }
     bool text_input_active() const noexcept { return active_text_id_ != 0; }
     uint64_t last_frame_rect_count() const noexcept { return rects_.size(); }
+    size_t last_frame_text_count() const noexcept { return texts_.size(); }
     const UiRect& last_item_rect() const noexcept { return last_item_rect_; }
 
 private:

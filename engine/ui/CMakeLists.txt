@@ -1,4 +1,5 @@
 add_library(moonlite_ui STATIC
+    src/profiler_panel.cpp
     src/ui_context.cpp
 )
 

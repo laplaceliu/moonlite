@@ -3,6 +3,7 @@ add_library(moonlite_core STATIC
     src/memory.cpp
     src/hash.cpp
     src/job_system.cpp
+    src/profiler.cpp
     src/task_graph.cpp
 )
 

@@ -4,9 +4,11 @@
 #include "moonlite/core/job_system.hpp"
 #include "moonlite/core/main_loop.hpp"
 #include "moonlite/core/memory.hpp"
+#include "moonlite/core/profiler.hpp"
 #include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/navmesh/navmesh.hpp"
 #include "moonlite/render/font_atlas.hpp"
 #include "moonlite/render/generated_shaders.hpp"
 #include "moonlite/render/ktx2_asset.hpp"
@@ -14,8 +16,10 @@
 #include "moonlite/render/outdoor_systems.hpp"
 #include "moonlite/runtime/engine.hpp"
 #include "moonlite/script/buffer_protocol.hpp"
+#include "moonlite/script/dap_server.hpp"
 #include "moonlite/script/luau_trampoline.hpp"
 #include "moonlite/script/luau_vm.hpp"
+#include "moonlite/ui/profiler_panel.hpp"
 #include "moonlite/ui/ui_context.hpp"
 #include "moonlite/vfs/gpak.hpp"
 #include "moonlite/vfs/http_range.hpp"
@@ -3022,6 +3026,314 @@ void test_m3_pbr_compression_and_ui() {
     std::printf("  UI M3             : Flex row, scroll clamp, UTF-8 input + dynamic glyph atlas verified\n");
 }
 
+// ---- M4: NavMesh pathfinding + Luau debug hook/DAP/flame graph + runtime profiler ----
+void test_m4_navmesh_debugger_and_profiler() {
+    using namespace moonlite;
+    std::printf("[Test] M4 NavMesh + Luau debug hook/DAP + flame graph + runtime profiler...\n");
+
+    // 1. NavMesh A* around obstacles, corner safety, unreachable islands and terrain rasterization.
+    {
+        std::vector<uint8_t> blocked(8 * 8, 0);
+        for (int z = 0; z < 7; ++z) blocked[static_cast<size_t>(z) * 8 + 4] = 1;
+        auto mesh = navmesh::NavMesh::build_from_grid(8, 8, 1.0f, blocked);
+        ML_CHECK(mesh.has_value());
+        if (mesh) {
+            const auto path = mesh->find_path({0.5f, 0.0f, 0.5f}, {7.5f, 0.0f, 0.5f});
+            ML_CHECK(path.valid);
+            ML_CHECK(path.points.size() >= 2);
+            ML_CHECK(path.length > 8.0f); // must detour around the wall through the z=7 gap
+            ML_CHECK(mesh->is_walkable(0, 0));
+            ML_CHECK(!mesh->is_walkable(4, 0));
+            ML_CHECK(mesh->line_of_sight(0, 0, 3, 0));
+            ML_CHECK(!mesh->line_of_sight(0, 0, 7, 0));
+
+            Vec3 nearest{};
+            ML_CHECK(mesh->nearest_walkable({4.5f, 0.0f, 3.5f}, nearest));
+            ML_CHECK(!mesh->is_walkable(4, 3));
+        }
+
+        std::vector<uint8_t> wall(8 * 8, 0);
+        for (int z = 0; z < 8; ++z) wall[static_cast<size_t>(z) * 8 + 4] = 1;
+        auto blocked_mesh = navmesh::NavMesh::build_from_grid(8, 8, 1.0f, wall);
+        ML_CHECK(blocked_mesh.has_value());
+        if (blocked_mesh) {
+            const auto none = blocked_mesh->find_path({0.5f, 0.0f, 0.5f}, {7.5f, 0.0f, 0.5f});
+            ML_CHECK(!none.valid);
+            ML_CHECK(none.points.empty());
+        }
+
+        // Obstacle inflation + terrain rasterization.
+        navmesh::NavMeshBuildInput input;
+        input.bounds_min = {0.0f, 0.0f, 0.0f};
+        input.bounds_max = {10.0f, 1.0f, 10.0f};
+        input.obstacles.push_back(navmesh::NavMeshObstacle{{4.0f, 0.0f, 0.0f}, {5.0f, 1.0f, 8.0f}, true});
+        navmesh::NavMeshConfig cfg;
+        cfg.cell_size = 1.0f;
+        cfg.agent_radius = 0.4f;
+        auto obstacle_mesh = navmesh::NavMesh::build(input, cfg);
+        ML_CHECK(obstacle_mesh.has_value());
+        if (obstacle_mesh) {
+            const auto path = obstacle_mesh->find_path({1.0f, 0.0f, 4.0f}, {9.0f, 0.0f, 4.0f});
+            ML_CHECK(path.valid);
+            ML_CHECK(path.length > 8.5f);
+            ML_CHECK(!obstacle_mesh->is_walkable(4, 4));
+        }
+
+        navmesh::NavMeshBuildInput terrain;
+        terrain.bounds_min = {0.0f, 0.0f, 0.0f};
+        terrain.bounds_max = {4.0f, 2.0f, 4.0f};
+        terrain.rasterize_terrain = true;
+        terrain.vertices = {{0, 0, 0}, {4, 0, 0}, {4, 0, 4}, {0, 0, 4}};
+        terrain.indices = {0, 1, 2, 0, 2, 3};
+        auto terrain_mesh = navmesh::NavMesh::build(terrain, cfg);
+        ML_CHECK(terrain_mesh.has_value());
+        if (terrain_mesh) {
+            ML_CHECK(terrain_mesh->walkable_cells() == 16);
+            const auto tpath = terrain_mesh->find_path({0.5f, 0.0f, 0.5f}, {3.5f, 0.0f, 3.5f});
+            ML_CHECK(tpath.valid);
+        }
+    }
+
+    // 2. Luau debug hook: breakpoint -> stack/locals -> step over -> continue loop -> finish.
+    {
+        EcsWorld dbg_world;
+        Vfs dbg_vfs;
+        script::LuauVm vm(dbg_world, dbg_vfs);
+        ML_CHECK(vm.initialize().has_value());
+        int pause_callbacks = 0;
+        vm.set_debug_hook_callback([&](const script::DebugPauseState&) { ++pause_callbacks; });
+        vm.set_debugger_enabled(true);
+        ML_CHECK(vm.add_breakpoint("dbg_script", 2) != 0);
+
+        const char* src =
+            "local function add(a, b)\n"
+            "    local sum = a + b\n"
+            "    return sum\n"
+            "end\n"
+            "local total = 0\n"
+            "for i = 1, 3 do\n"
+            "    total = add(total, i)\n"
+            "end\n"
+            "persistent.result = total\n";
+        auto run = vm.exec_source(src, "dbg_script");
+        ML_CHECK(run.has_value());
+        ML_CHECK(vm.debug_paused());
+        ML_CHECK(pause_callbacks == 1);
+        const auto& state = vm.debug_state();
+        ML_CHECK(state.reason == script::DebugPauseReason::Breakpoint);
+        ML_CHECK(state.chunk == "dbg_script");
+        ML_CHECK(state.line == 2);
+        ML_CHECK(state.stack.size() >= 2);
+        bool saw_local = false;
+        for (const auto& local : state.locals) {
+            if (local.name == "a" || local.name == "b") saw_local = true;
+        }
+        ML_CHECK(saw_local);
+
+        auto step = vm.debug_step_over();
+        ML_CHECK(step.has_value());
+        ML_CHECK(vm.debug_paused());
+        ML_CHECK(vm.debug_state().reason == script::DebugPauseReason::Step);
+        ML_CHECK(vm.debug_state().line == 3);
+
+        int guard = 0;
+        while (vm.debug_paused() && guard++ < 12) {
+            auto cont = vm.debug_continue();
+            ML_CHECK(cont.has_value());
+        }
+        ML_CHECK(!vm.debug_paused());
+        ML_CHECK(guard > 0);
+        auto verify = vm.exec_source("assert(persistent.result == 6, 'debug loop result')", "dbg_check");
+        ML_CHECK(verify.has_value());
+        vm.debug_abort();
+        vm.clear_breakpoints();
+        vm.set_debugger_enabled(false);
+
+        // 3. Debug-hook sampled per-script flame graph.
+        vm.set_profiling_enabled(true);
+        vm.reset_script_profile();
+        const char* prof_src =
+            "local function inner(x)\n"
+            "    return x * 2\n"
+            "end\n"
+            "local s = 0\n"
+            "for i = 1, 60 do\n"
+            "    s = s + inner(i)\n"
+            "end\n"
+            "persistent.prof = s\n";
+        auto prof_run = vm.exec_source(prof_src, "prof_script");
+        ML_CHECK(prof_run.has_value());
+        const auto snapshot = vm.script_profile_snapshot();
+        ML_CHECK(!snapshot.roots.empty());
+        ML_CHECK(!snapshot.scripts.empty());
+        ML_CHECK(snapshot.total_ms > 0.0);
+        if (!snapshot.roots.empty()) {
+            ML_CHECK(snapshot.roots.front().name == "prof_script");
+            ML_CHECK(snapshot.roots.front().calls > 0);
+        }
+        bool saw_prof = false;
+        for (const auto& s : snapshot.scripts) {
+            if (s.module == "prof_script") saw_prof = true;
+        }
+        ML_CHECK(saw_prof);
+        ML_CHECK(!vm.script_flame_graph().empty());
+    }
+
+    // 4. DAP wire protocol: initialize/setBreakpoints/stopped/stackTrace/scopes/variables/next/continue.
+    {
+        EcsWorld dap_world;
+        Vfs dap_vfs;
+        script::LuauVm vm(dap_world, dap_vfs);
+        ML_CHECK(vm.initialize().has_value());
+        script::DapSession dap(vm);
+        auto send = [&](std::string_view json) { return dap.handle_framed(script::DapSession::frame(json)); };
+
+        std::string out = send(R"({"seq":1,"type":"request","command":"initialize"})");
+        ML_CHECK(out.find("\"type\":\"response\"") != std::string::npos);
+        ML_CHECK(out.find("\"event\":\"initialized\"") != std::string::npos);
+        ML_CHECK(out.find("\"supportsConfigurationDoneRequest\":true") != std::string::npos);
+
+        out = send(R"({"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"name":"dap_main.luau","path":"scripts/dap_main.luau"},"breakpoints":[{"line":2}]}})");
+        ML_CHECK(out.find("\"verified\":true") != std::string::npos);
+
+        const char* dap_src =
+            "local function compute(x)\n"
+            "    local y = x * 2\n"
+            "    return y\n"
+            "end\n"
+            "local sum = compute(21)\n"
+            "persistent.dap_result = sum\n";
+        auto launch = dap.launch_source(dap_src, "dap_main");
+        ML_CHECK(launch.has_value());
+        ML_CHECK(vm.debug_paused());
+        ML_CHECK(vm.debug_state().line == 2);
+
+        out = send(R"({"seq":3,"type":"request","command":"threads"})");
+        ML_CHECK(out.find("\"event\":\"stopped\"") != std::string::npos);
+        ML_CHECK(out.find("\"reason\":\"breakpoint\"") != std::string::npos);
+        ML_CHECK(out.find("\"threads\":") != std::string::npos);
+
+        out = send(R"({"seq":4,"type":"request","command":"stackTrace","arguments":{"threadId":1}})");
+        ML_CHECK(out.find("\"stackFrames\"") != std::string::npos);
+        ML_CHECK(out.find("\"line\":2") != std::string::npos);
+        ML_CHECK(out.find("dap_main") != std::string::npos);
+
+        out = send(R"({"seq":5,"type":"request","command":"scopes","arguments":{"frameId":1}})");
+        ML_CHECK(out.find("\"variablesReference\":1") != std::string::npos);
+        out = send(R"({"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1}})");
+        ML_CHECK(out.find("\"variables\"") != std::string::npos);
+        ML_CHECK(out.find("\"name\":\"x\"") != std::string::npos);
+
+        out = send(R"({"seq":7,"type":"request","command":"next","arguments":{"threadId":1}})");
+        ML_CHECK(out.find("\"event\":\"stopped\"") != std::string::npos);
+        ML_CHECK(out.find("\"reason\":\"step\"") != std::string::npos);
+        ML_CHECK(vm.debug_paused());
+        ML_CHECK(vm.debug_state().line == 3);
+
+        out = send(R"({"seq":8,"type":"request","command":"continue","arguments":{"threadId":1}})");
+        ML_CHECK(out.find("\"allThreadsContinued\":true") != std::string::npos);
+        ML_CHECK(out.find("\"event\":\"terminated\"") != std::string::npos);
+        ML_CHECK(!vm.debug_paused());
+        ML_CHECK(vm.exec_source("assert(persistent.dap_result == 42, 'dap compute result')", "dap_check").has_value());
+        out = send(R"({"seq":9,"type":"request","command":"disconnect"})");
+        ML_CHECK(out.find("\"command\":\"disconnect\"") != std::string::npos);
+    }
+
+    // 5. Runtime frame profiler + built-in profiler UI panel + engine integration.
+    {
+        core::FrameProfiler pf;
+        pf.set_enabled(true);
+        for (uint64_t f = 0; f < 5; ++f) {
+            pf.begin_frame(f, 1.0 / 60.0);
+            pf.record("Render", 2.0);
+            pf.record("Render", 0.5);
+            pf.record("Script", 1.0);
+            pf.record_script("main", 1.0, 2.0, 2);
+            pf.set_script_memory(4096, 8192, 256);
+            pf.set_render_counters(12, 3, 9);
+            pf.set_physics_bodies(7);
+            pf.set_audio_emitters(2);
+            core::FlameNode root;
+            root.name = "main";
+            root.self_ms = 1.0;
+            root.total_ms = 2.0;
+            root.calls = 2;
+            pf.set_flame_roots({root});
+            pf.end_frame();
+        }
+        const auto& frame = pf.last_frame();
+        ML_CHECK(pf.history().size() == 5);
+        ML_CHECK(frame.scopes.size() == 2);
+        ML_CHECK(frame.scopes[0].name == "Render");
+        ML_CHECK(std::fabs(frame.scopes[0].ms - 2.5) < 1e-6);
+        ML_CHECK(frame.scopes[0].calls == 2);
+        ML_CHECK(frame.scripts.size() == 1 && frame.scripts[0].module == "main");
+        ML_CHECK(frame.flame_roots.size() == 1 && frame.flame_roots[0].total_ms == 2.0);
+        ML_CHECK(frame.visible_instances == 12 && frame.physics_bodies == 7 && frame.audio_emitters == 2);
+        ML_CHECK(frame.script_live_bytes == 4096 && frame.script_peak_bytes == 8192);
+        ML_CHECK(std::fabs(pf.average_frame_ms() - 1000.0 / 60.0) < 0.1);
+        ML_CHECK(std::fabs(pf.average_fps() - 60.0) < 0.5);
+        ML_CHECK(pf.p95_frame_ms() > 16.0 && pf.max_frame_ms() > 16.0);
+
+        ui::UiContext ui;
+        ui.begin_frame(1280.0f, 720.0f, 0.0f, 0.0f, false);
+        ui::ProfilerPanel panel;
+        ui::ProfilerPanelState state;
+        panel.draw(ui, pf, state);
+        ML_CHECK(ui.last_frame_rect_count() > 0);
+        ML_CHECK(ui.last_frame_text_count() >= 5);
+        state.visible = false;
+        ui.begin_frame(1280.0f, 720.0f, 0.0f, 0.0f, false);
+        panel.draw(ui, pf, state);
+        ML_CHECK(ui.last_frame_rect_count() == 0);
+
+        namespace fs = std::filesystem;
+        const fs::path pdir = fs::temp_directory_path() / "moonlite_m4_prof_project";
+        std::error_code ec;
+        fs::remove_all(pdir, ec);
+        fs::create_directories(pdir / "scripts", ec);
+        if (std::FILE* f = std::fopen((pdir / "scripts" / "main.luau").string().c_str(), "wb")) {
+            const char* project_script =
+                "local function on_init()\n"
+                "    persistent.m4_init = true\n"
+                "end\n"
+                "local function on_update(dt)\n"
+                "    persistent.m4_updates = (persistent.m4_updates or 0) + 1\n"
+                "end\n"
+                "return { on_init = on_init, on_update = on_update }\n";
+            std::fwrite(project_script, 1, std::strlen(project_script), f);
+            std::fclose(f);
+        }
+        platform::HeadlessPlatformHost host;
+        EngineConfig cfg;
+        cfg.enable_webgpu = false;
+        cfg.enable_profiler = true;
+        cfg.enable_script_profiling = true;
+        MoonLiteEngine engine(host, cfg);
+        ML_CHECK(engine.initialize().has_value());
+        ML_CHECK(engine.boot_project_dir(pdir.string(), "main").has_value());
+        for (int i = 0; i < 2; ++i) engine.tick(1.0 / 60.0);
+        const auto& last = engine.profiler().last_frame();
+        ML_CHECK(last.dt_ms > 16.0 && last.cpu_ms >= 0.0);
+        bool has_render = false, has_script = false, has_physics = false;
+        for (const auto& s : last.scopes) {
+            if (s.name == "Render") has_render = true;
+            if (s.name == "Script") has_script = true;
+            if (s.name == "Physics") has_physics = true;
+        }
+        ML_CHECK(has_render && has_script && has_physics);
+        ML_CHECK(last.script_live_bytes > 0);
+        ML_CHECK(!last.scripts.empty());
+        ML_CHECK(!last.flame_roots.empty());
+        ML_CHECK(engine.profiler().history().size() >= 2);
+        fs::remove_all(pdir, ec);
+    }
+
+    std::printf("  NavMesh           : A* + obstacle inflation + terrain rasterization + LOS smoothing\n");
+    std::printf("  Luau debug/DAP    : breakpoints, locals/stack, step over/continue, DAP stack/scopes/next\n");
+    std::printf("  Profiler/flame    : hook-sampled flame graph + frame percentiles + UI panel + engine ticks\n");
+}
+
 #if MOONLITE_HAS_FORGE_LIB
 void test_m1_luau_lsp_scaffold() {
     using namespace moonlite;
@@ -3121,6 +3433,172 @@ void test_m1_luau_lsp_scaffold() {
     std::printf("  Scaffold          : %zu files, luau-lsp wiring + out-of-the-box run verified\n",
                 sizeof(expected) / sizeof(expected[0]));
 }
+
+// ---- M4 Forge visual editor: hierarchy, picking, gizmo, inspector undo, PIE rollback ----
+void test_m4_forge_editor() {
+    using namespace moonlite;
+    std::printf("[Test] M4 Forge editor: hierarchy/picking/gizmo/inspector/PIE rollback...\n");
+
+    EcsWorld world;
+    forge::EditorSession editor(world);
+    Transform cube_t{};
+    cube_t.position = {0.0f, 0.0f, 0.0f};
+    cube_t.scale = {1.0f, 1.0f, 1.0f};
+    const EntityId cube = editor.create_entity("Cube", cube_t);
+    ML_CHECK(!cube.is_null());
+    Transform lamp_t{};
+    lamp_t.position = {3.0f, 0.0f, 0.0f};
+    lamp_t.scale = {0.4f, 0.4f, 0.4f};
+    const EntityId lamp = editor.create_entity("Lamp", lamp_t);
+    ML_CHECK(editor.set_parent(lamp, cube));
+
+    // 1. Hierarchy tree with depth/selection flags.
+    auto rows = editor.hierarchy();
+    ML_CHECK(rows.size() == 2);
+    bool saw_cube = false, saw_lamp = false;
+    for (const auto& row : rows) {
+        if (row.name == "Cube") { saw_cube = true; ML_CHECK(row.depth == 0); }
+        if (row.name == "Lamp") { saw_lamp = true; ML_CHECK(row.depth == 1); ML_CHECK(row.parent == cube); }
+    }
+    ML_CHECK(saw_cube && saw_lamp);
+
+    // 2. Attach components and edit material/light with undo/redo.
+    ML_CHECK(editor.attach_mesh(cube, 1u, 2u));
+    RenderMaterial mat{};
+    mat.base_color = {0.2f, 0.4f, 0.6f};
+    mat.roughness = 0.9f;
+    mat.metallic = 0.1f;
+    ML_CHECK(editor.set_material(cube, mat, true));
+    LightComponent light{};
+    light.color = {1.0f, 0.8f, 0.5f};
+    light.intensity = 2.0f;
+    light.radius = 12.0f;
+    light.flags = 1u;
+    ML_CHECK(editor.set_light(cube, light, true));
+
+    forge::InspectorSnapshot insp{};
+    ML_CHECK(editor.inspect_entity(cube, insp));
+    ML_CHECK(insp.valid && insp.has_mesh && insp.has_material && insp.has_light);
+    ML_CHECK(std::fabs(insp.material.roughness - 0.9f) < 1e-5f);
+    ML_CHECK(std::fabs(insp.light.intensity - 2.0f) < 1e-5f);
+
+    LightComponent brighter = light;
+    brighter.intensity = 5.0f;
+    ML_CHECK(editor.set_light(cube, brighter, true));
+    ML_CHECK(editor.inspect_entity(cube, insp) && std::fabs(insp.light.intensity - 5.0f) < 1e-5f);
+    ML_CHECK(editor.undo_last());
+    ML_CHECK(editor.inspect_entity(cube, insp) && std::fabs(insp.light.intensity - 2.0f) < 1e-5f);
+    ML_CHECK(editor.redo_last());
+    ML_CHECK(editor.inspect_entity(cube, insp) && std::fabs(insp.light.intensity - 5.0f) < 1e-5f);
+
+    // 3. Viewport picking via camera ray.
+    render::CameraState cam{};
+    cam.position = {0.0f, 2.0f, 6.0f};
+    cam.target = {0.0f, 0.0f, 0.0f};
+    cam.fov_y_rad = 1.04719755f;
+    cam.aspect = 1280.0f / 720.0f;
+    const EntityId picked = editor.pick_entity(cam, 640.0f, 360.0f, 1280.0f, 720.0f);
+    ML_CHECK(picked == cube);
+    editor.select(picked);
+    ML_CHECK(editor.selected() == cube);
+    ML_CHECK(editor.pick_entity(cam, 2.0f, 2.0f, 1280.0f, 720.0f).is_null());
+
+    float px = 0.0f, py = 0.0f;
+    ML_CHECK(editor.world_to_screen(cam, cube_t.position, 1280.0f, 720.0f, px, py));
+    ML_CHECK(std::fabs(px - 640.0f) < 1.0f && std::fabs(py - 360.0f) < 1.0f);
+
+    // 4. 3D transform gizmo: translate/rotate/scale each coalesced into one undo command.
+    ML_CHECK(editor.begin_gizmo_drag(cube, forge::GizmoMode::Translate, forge::GizmoAxis::X,
+                                     editor.screen_ray(cam, 640.0f, 360.0f, 1280.0f, 720.0f)));
+    float sx = 0.0f, sy = 0.0f;
+    ML_CHECK(editor.world_to_screen(cam, {2.0f, 0.0f, 0.0f}, 1280.0f, 720.0f, sx, sy));
+    ML_CHECK(editor.update_gizmo_drag(editor.screen_ray(cam, sx, sy, 1280.0f, 720.0f)));
+    ML_CHECK(editor.end_gizmo_drag());
+    ML_CHECK(std::fabs(world.try_get<Transform>(cube)->position.x - 2.0f) < 0.2f);
+    ML_CHECK(editor.undo_last());
+    ML_CHECK(std::fabs(world.try_get<Transform>(cube)->position.x) < 1e-4f);
+    ML_CHECK(editor.redo_last());
+    ML_CHECK(std::fabs(world.try_get<Transform>(cube)->position.x - 2.0f) < 0.2f);
+
+    // Rotation around Y from +X toward +Z.
+    ML_CHECK(editor.set_transform(cube, cube_t, false));
+    editor.undo().clear();
+    ML_CHECK(editor.world_to_screen(cam, {1.0f, 0.0f, 0.0f}, 1280.0f, 720.0f, sx, sy));
+    ML_CHECK(editor.begin_gizmo_drag(cube, forge::GizmoMode::Rotate, forge::GizmoAxis::Y,
+                                     editor.screen_ray(cam, sx, sy, 1280.0f, 720.0f)));
+    ML_CHECK(editor.world_to_screen(cam, {0.0f, 0.0f, 1.0f}, 1280.0f, 720.0f, sx, sy));
+    ML_CHECK(editor.update_gizmo_drag(editor.screen_ray(cam, sx, sy, 1280.0f, 720.0f)));
+    ML_CHECK(editor.end_gizmo_drag());
+    const Quat rot = world.try_get<Transform>(cube)->rotation;
+    ML_CHECK(std::fabs(rot.y) > 0.5f);
+    ML_CHECK(editor.undo_last());
+    ML_CHECK(std::fabs(world.try_get<Transform>(cube)->rotation.y) < 1e-4f);
+
+    // Scale along X.
+    editor.undo().clear();
+    ML_CHECK(editor.world_to_screen(cam, {0.0f, 0.0f, 0.0f}, 1280.0f, 720.0f, sx, sy));
+    ML_CHECK(editor.begin_gizmo_drag(cube, forge::GizmoMode::Scale, forge::GizmoAxis::X,
+                                     editor.screen_ray(cam, sx, sy, 1280.0f, 720.0f)));
+    ML_CHECK(editor.world_to_screen(cam, {1.0f, 0.0f, 0.0f}, 1280.0f, 720.0f, sx, sy));
+    ML_CHECK(editor.update_gizmo_drag(editor.screen_ray(cam, sx, sy, 1280.0f, 720.0f)));
+    ML_CHECK(editor.end_gizmo_drag());
+    ML_CHECK(std::fabs(world.try_get<Transform>(cube)->scale.x - 2.0f) < 0.2f);
+    ML_CHECK(editor.undo_last());
+    ML_CHECK(std::fabs(world.try_get<Transform>(cube)->scale.x - 1.0f) < 1e-4f);
+
+    // 5. Scene persistence (.scene binary) keeps names/components and reloads cleanly.
+    const forge::SceneDocument doc = editor.capture_scene("M4Scene");
+    ML_CHECK(doc.entities.size() == 2);
+    auto bytes = doc.serialize();
+    ML_CHECK(bytes.has_value());
+    auto decoded = forge::SceneDocument::deserialize(*bytes);
+    ML_CHECK(decoded.has_value() && decoded->entities.size() == 2);
+    if (decoded) {
+        EcsWorld world2;
+        forge::EditorSession editor2(world2);
+        ML_CHECK(editor2.load_scene(*decoded));
+        auto rows2 = editor2.hierarchy();
+        ML_CHECK(rows2.size() == 2);
+        bool cube2 = false;
+        for (const auto& row : rows2) {
+            if (row.name == "Cube") {
+                cube2 = true;
+                forge::InspectorSnapshot snap{};
+                ML_CHECK(editor2.inspect_entity(row.id, snap));
+                ML_CHECK(snap.has_mesh && snap.has_material && snap.has_light);
+            }
+        }
+        ML_CHECK(cube2);
+    }
+
+    // 6. Play-in-Editor mutation rollback restores transform/components/names.
+    editor.undo().clear();
+    ML_CHECK(editor.set_transform(cube, cube_t, false));
+    ML_CHECK(editor.enter_play());
+    ML_CHECK(editor.is_playing());
+    if (auto* t = world.try_get_mut<Transform>(cube)) {
+        t->position = {9.0f, 9.0f, 9.0f};
+        t->scale = {4.0f, 4.0f, 4.0f};
+    }
+    ML_CHECK(editor.exit_play_rollback());
+    ML_CHECK(!editor.is_playing());
+    bool restored = false;
+    auto rows_after = editor.hierarchy();
+    ML_CHECK(rows_after.size() == 2);
+    for (const auto& row : rows_after) {
+        if (row.name == "Cube") {
+            forge::InspectorSnapshot snap{};
+            ML_CHECK(editor.inspect_entity(row.id, snap));
+            if (std::fabs(snap.transform.position.x) < 1e-4f &&
+                std::fabs(snap.transform.scale.x - 1.0f) < 1e-4f) {
+                restored = true;
+            }
+        }
+    }
+    ML_CHECK(restored);
+
+    std::printf("  Forge editor      : hierarchy + GPU-era CPU pick + gizmo T/R/S undo + PIE rollback\n");
+}
 #endif
 } // namespace
 
@@ -3149,6 +3627,10 @@ int main() {
     test_m2_gamepad_and_touch_input();
     test_m2_http_range_streaming();
     test_m3_pbr_compression_and_ui();
+    test_m4_navmesh_debugger_and_profiler();
+#if MOONLITE_HAS_FORGE_LIB
+    test_m4_forge_editor();
+#endif
     run_benchmarks();
 
     if (g_failures > 0) {
