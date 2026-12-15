@@ -16,9 +16,60 @@ else()
     option(MOONLITE_ENABLE_SDL3 "Use SDL3 window host on native desktop" ON)
 endif()
 
-set(MOONLITE_WGPU_SDK_DIR "/home/antigravity/sdk/wgpu" CACHE PATH "Path to wgpu-native SDK")
-set(MOONLITE_EMDAWNWEBGPU_PORT "/home/antigravity/sdk/emdawnwebgpu/emdawnwebgpu_pkg/emdawnwebgpu.port.py" CACHE FILEPATH "Path to emdawnwebgpu port")
-set(MOONLITE_SLANGC "/home/antigravity/sdk/slang/bin/slangc" CACHE FILEPATH "Path to slangc compiler")
+# ---------------------------------------------------------------------------
+# External SDK / toolchain locations.
+#
+# Each value can be overridden with -D<VAR>=<path> on the CMake command line or
+# through the matching environment variable. When neither is provided, a
+# generic default under $HOME is used (or the tool is looked up on PATH), so no
+# absolute path of a particular developer's machine is baked into the build.
+# ---------------------------------------------------------------------------
+
+# Common root for the optional SDKs (emsdk, emdawnwebgpu, slang, wgpu-native).
+# Override with -DMOONLITE_SDK_ROOT=... or the MOONLITE_SDK_ROOT env var.
+set(MOONLITE_SDK_ROOT "$ENV{MOONLITE_SDK_ROOT}" CACHE PATH
+    "Root directory holding MoonLite SDK dependencies (default: \$HOME/.local)")
+if(NOT MOONLITE_SDK_ROOT)
+    set(MOONLITE_SDK_ROOT "$ENV{HOME}/.local" CACHE PATH
+        "Root directory holding MoonLite SDK dependencies" FORCE)
+endif()
+
+# wgpu-native SDK: -DMOONLITE_WGPU_SDK_DIR=... or env MOONLITE_WGPU_SDK_DIR.
+set(MOONLITE_WGPU_SDK_DIR "$ENV{MOONLITE_WGPU_SDK_DIR}" CACHE PATH
+    "Path to wgpu-native SDK")
+if(NOT MOONLITE_WGPU_SDK_DIR)
+    set(MOONLITE_WGPU_SDK_DIR "${MOONLITE_SDK_ROOT}/wgpu" CACHE PATH
+        "Path to wgpu-native SDK" FORCE)
+endif()
+
+# emdawnwebgpu port: -DMOONLITE_EMDAWNWEBGPU_PORT=... or env MOONLITE_EMDAWNWEBGPU_PORT.
+set(MOONLITE_EMDAWNWEBGPU_PORT "$ENV{MOONLITE_EMDAWNWEBGPU_PORT}" CACHE FILEPATH
+    "Path to emdawnwebgpu port")
+if(NOT MOONLITE_EMDAWNWEBGPU_PORT)
+    set(MOONLITE_EMDAWNWEBGPU_PORT
+        "${MOONLITE_SDK_ROOT}/emdawnwebgpu/emdawnwebgpu_pkg/emdawnwebgpu.port.py"
+        CACHE FILEPATH "Path to emdawnwebgpu port" FORCE)
+endif()
+
+# slangc: -DMOONLITE_SLANGC=... or env MOONLITE_SLANGC, otherwise auto-detect
+# from PATH / VULKAN_SDK / the SDK root.
+if(NOT DEFINED MOONLITE_SLANGC OR MOONLITE_SLANGC MATCHES "NOTFOUND$")
+    if(DEFINED ENV{MOONLITE_SLANGC} AND NOT "$ENV{MOONLITE_SLANGC}" STREQUAL "")
+        set(MOONLITE_SLANGC "$ENV{MOONLITE_SLANGC}" CACHE FILEPATH
+            "Path to slangc compiler" FORCE)
+    else()
+        find_program(_MOONLITE_SLANGC_PATH NAMES slangc
+            HINTS "$ENV{VULKAN_SDK}/bin" "${MOONLITE_SDK_ROOT}/slang/bin")
+        if(_MOONLITE_SLANGC_PATH)
+            set(MOONLITE_SLANGC "${_MOONLITE_SLANGC_PATH}" CACHE FILEPATH
+                "Path to slangc compiler" FORCE)
+        else()
+            set(MOONLITE_SLANGC "${MOONLITE_SDK_ROOT}/slang/bin/slangc"
+                CACHE FILEPATH "Path to slangc compiler" FORCE)
+        endif()
+    endif()
+    unset(_MOONLITE_SLANGC_PATH CACHE)
+endif()
 
 function(moonlite_configure_target target)
     target_compile_features(${target} PUBLIC cxx_std_23)
@@ -81,7 +132,8 @@ function(moonlite_configure_target target)
 endfunction()
 
 option(MOONLITE_ENABLE_WASM_OPT "Run Binaryen wasm-opt -O3 --strip-debug on WASM outputs" ON)
-find_program(MOONLITE_WASM_OPT wasm-opt HINTS "$ENV{EMSDK}/upstream/bin" "/home/antigravity/sdk/emsdk/upstream/bin")
+find_program(MOONLITE_WASM_OPT wasm-opt
+    HINTS "$ENV{EMSDK}/upstream/bin" "${MOONLITE_SDK_ROOT}/emsdk/upstream/bin")
 
 function(moonlite_optimize_wasm target)
     if(EMSCRIPTEN AND MOONLITE_ENABLE_WASM_OPT AND MOONLITE_WASM_OPT)

@@ -33,9 +33,26 @@ ctest --test-dir build --output-on-failure
 xvfb-run -a ./build/samples/moonlite_windborne_isle --sdl --autoplay --frames 10
 ```
 
+### SDK / toolchain paths
+
+No SDK path is hardcoded in the build files. Every path can be overridden with a
+CMake `-D` flag or the matching environment variable; the default is derived from
+`$HOME/.local` (or from `PATH` for `slangc`):
+
+| CMake variable | Environment variable | Default |
+| --- | --- | --- |
+| `MOONLITE_SDK_ROOT` | `MOONLITE_SDK_ROOT` | `$HOME/.local` |
+| `MOONLITE_WGPU_SDK_DIR` | `MOONLITE_WGPU_SDK_DIR` | `$MOONLITE_SDK_ROOT/wgpu` |
+| `MOONLITE_EMDAWNWEBGPU_PORT` | `MOONLITE_EMDAWNWEBGPU_PORT` | `$MOONLITE_SDK_ROOT/emdawnwebgpu/emdawnwebgpu_pkg/emdawnwebgpu.port.py` |
+| `MOONLITE_SLANGC` | `MOONLITE_SLANGC` | found on `PATH` / `$MOONLITE_SDK_ROOT/slang/bin/slangc` |
+| `MOONLITE_WASM_OPT` | — | found via `$EMSDK/upstream/bin` / `$MOONLITE_SDK_ROOT/emsdk/upstream/bin` |
+
+For example: `cmake -S . -B build -DMOONLITE_WGPU_SDK_DIR=/path/to/wgpu-native`.
+
 ### WASM Production Builds (`emsdk` + `emdawnwebgpu` + `Jolt` SIMD + LTO + `wasm-opt`)
 ```bash
-source /home/antigravity/sdk/emsdk/emsdk_env.sh
+# Activate your emsdk checkout: point EMSDK at it, or adjust the path below.
+source "${EMSDK:-$HOME/.local/emsdk}/emsdk_env.sh"
 # Single-threaded LTO + wasm-opt + Core Breach + Windborne Isle + Luau standalone size probe
 emcmake cmake -S . -B build-wasm -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
