@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <unordered_map>
 
 namespace moonlite::forge {
 
@@ -67,35 +68,6 @@ std::string b64_encode(std::span<const std::byte> data) noexcept {
         out.push_back((i + 2 < data.size()) ? kTbl[t & 0x3F] : '=');
     }
     return out;
-}
-
-template <typename T>
-void append_pod(std::vector<std::byte>& out, const T& val) noexcept {
-    const auto* b = reinterpret_cast<const std::byte*>(&val);
-    out.insert(out.end(), b, b + sizeof(T));
-}
-
-void append_str(std::vector<std::byte>& out, std::string_view s) noexcept {
-    const uint32_t len = static_cast<uint32_t>(s.size());
-    append_pod(out, len);
-    const auto* b = reinterpret_cast<const std::byte*>(s.data());
-    out.insert(out.end(), b, b + len);
-}
-
-template <typename T>
-bool read_pod(std::span<const std::byte> data, size_t& pos, T& out) noexcept {
-    if (sizeof(T) > data.size() - pos) return false;
-    std::memcpy(&out, data.data() + pos, sizeof(T));
-    pos += sizeof(T);
-    return true;
-}
-
-bool read_str(std::span<const std::byte> data, size_t& pos, std::string& out) noexcept {
-    uint32_t len = 0;
-    if (!read_pod(data, pos, len) || len > data.size() - pos) return false;
-    out.assign(reinterpret_cast<const char*>(data.data() + pos), len);
-    pos += len;
-    return true;
 }
 
 } // namespace
@@ -238,24 +210,71 @@ Result<PublishBundleResult> publish_gpak_bundle(std::string_view project_dir,
     };
 }
 
+SceneAsset SceneDocument::to_scene_asset() const noexcept {
+    SceneAsset asset;
+    asset.name = name;
+    asset.entities = entities;
+    return asset;
+}
+
+SceneDocument SceneDocument::from_scene_asset(const SceneAsset& asset) noexcept {
+    SceneDocument doc;
+    doc.name = asset.name;
+    doc.entities = asset.entities;
+    return doc;
+}
+
 SceneDocument SceneDocument::capture_from_world(EcsWorld& world, std::string scene_name) noexcept {
     SceneDocument doc;
     doc.name = std::move(scene_name);
-    world.each<Transform>([&](EntityId id, Transform& t) {
-        SceneEntityDesc desc;
-        desc.name = "Entity_" + std::to_string(id.index);
-        desc.transform = t;
+
+    std::vector<EntityId> ids;
+    world.each<Transform>([&](EntityId id, Transform&) { ids.push_back(id); });
+    std::unordered_map<uint32_t, int32_t> index_of;
+    index_of.reserve(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        index_of[static_cast<uint32_t>(ids[i].to_bits())] = static_cast<int32_t>(i);
+    }
+
+    doc.entities.reserve(ids.size());
+    for (EntityId id : ids) {
+        SceneEntityTemplate t;
+        t.name = "Entity_" + std::to_string(id.index);
+        if (const auto* tr = world.try_get<Transform>(id)) t.transform = *tr;
         if (const auto* mr = world.try_get<MeshRenderer>(id)) {
-            desc.has_mesh = true;
-            desc.mesh_id = mr->mesh_id;
-            desc.material_id = mr->material_id;
+            t.has_mesh = true;
+            t.mesh = *mr;
+        }
+        if (const auto* rm = world.try_get<RenderMaterial>(id)) {
+            t.has_material = true;
+            t.material = *rm;
         }
         if (const auto* vel = world.try_get<Velocity>(id)) {
-            desc.has_velocity = true;
-            desc.velocity = vel->linear;
+            t.has_velocity = true;
+            t.velocity = *vel;
         }
-        doc.entities.push_back(std::move(desc));
-    });
+        if (const auto* light = world.try_get<LightComponent>(id)) {
+            t.has_light = true;
+            t.light.color = light->color;
+            t.light.intensity = light->intensity;
+            t.light.radius = light->radius;
+            t.light.enabled = (light->flags & 1u) != 0 ? 1 : 0;
+        }
+        if (const auto* animator = world.try_get<AnimatorComponent>(id)) {
+            t.has_animator = true;
+            t.animator.animator_id = animator->animator_id;
+            t.animator.speed = animator->speed;
+        }
+        if (const auto* script = world.try_get<ScriptComponent>(id)) {
+            t.has_script = true;
+            t.script.module = script->module;
+        }
+        if (const auto* parent = world.try_get<Parent>(id)) {
+            const auto it = index_of.find(static_cast<uint32_t>(parent->entity.to_bits()));
+            if (it != index_of.end()) t.parent_index = it->second;
+        }
+        doc.entities.push_back(std::move(t));
+    }
     return doc;
 }
 
@@ -265,96 +284,54 @@ void SceneDocument::restore_to_world(EcsWorld& world) const noexcept {
     for (EntityId id : alive_ids) {
         world.destroy(id);
     }
+
+    std::vector<EntityId> spawned;
+    spawned.reserve(entities.size());
     for (const auto& ed : entities) {
         const EntityId id = world.spawn();
         if (id.is_null()) break;
-        (void)world.add_component<Transform>(id, ed.transform);
+        Transform tr = ed.transform;
+        tr.dirty = 1;
+        (void)world.add_component<Transform>(id, tr);
         (void)world.add_component<WorldTransform>(id, WorldTransform{});
-        if (ed.has_mesh) {
-            (void)world.add_component<MeshRenderer>(id, MeshRenderer{ed.mesh_id, ed.material_id, 1u});
+        if (ed.has_mesh) (void)world.add_component<MeshRenderer>(id, ed.mesh);
+        if (ed.has_material) (void)world.add_component<RenderMaterial>(id, ed.material);
+        if (ed.has_velocity) (void)world.add_component<Velocity>(id, ed.velocity);
+        if (ed.has_light) {
+            (void)world.add_component<LightComponent>(id, LightComponent{
+                ed.light.color, ed.light.intensity, ed.light.radius, ed.light.enabled ? 1u : 0u});
         }
-        if (ed.has_velocity) {
-            (void)world.add_component<Velocity>(id, Velocity{ed.velocity, {}});
+        if (ed.has_animator) {
+            (void)world.add_component<AnimatorComponent>(id, AnimatorComponent{
+                ed.animator.animator_id, ed.animator.speed, 1u});
+        }
+        if (ed.has_script) {
+            ScriptComponent sc{};
+            const size_t n = std::min(ed.script.module.size(), sizeof(sc.module) - 1);
+            std::memcpy(sc.module, ed.script.module.data(), n);
+            sc.module[n] = '\0';
+            (void)world.add_component<ScriptComponent>(id, sc);
+        }
+        spawned.push_back(id);
+    }
+
+    for (size_t i = 0; i < spawned.size() && i < entities.size(); ++i) {
+        const int32_t pidx = entities[i].parent_index;
+        if (pidx >= 0 && static_cast<size_t>(pidx) < spawned.size()) {
+            (void)world.add_component<Parent>(spawned[i], Parent{spawned[static_cast<size_t>(pidx)], 1, 0});
         }
     }
+    world.flush_commands();
 }
 
 Result<std::vector<std::byte>> SceneDocument::serialize() const noexcept {
-    std::vector<std::byte> out;
-    append_pod(out, kMagic);
-    append_pod(out, uint32_t{1});
-    append_str(out, name);
-    append_pod(out, static_cast<uint32_t>(entities.size()));
-    for (const auto& e : entities) {
-        append_str(out, e.name);
-        append_pod(out, e.transform);
-        append_pod(out, static_cast<uint8_t>(e.has_mesh ? 1 : 0));
-        append_pod(out, e.mesh_id);
-        append_pod(out, e.material_id);
-        append_pod(out, static_cast<uint8_t>(e.has_velocity ? 1 : 0));
-        append_pod(out, e.velocity);
-    }
-    return out;
+    return to_scene_asset().serialize_binary();
 }
 
 Result<SceneDocument> SceneDocument::deserialize(std::span<const std::byte> data) noexcept {
-    size_t pos = 0;
-    uint32_t magic = 0, ver = 0, count = 0;
-    SceneDocument doc;
-    if (!read_pod(data, pos, magic) || magic != kMagic ||
-        !read_pod(data, pos, ver) || ver != 1 ||
-        !read_str(data, pos, doc.name) ||
-        !read_pod(data, pos, count)) {
-        return make_error(ErrorCode::InvalidFormat, "invalid scene header");
-    }
-    doc.entities.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        SceneEntityDesc e;
-        uint8_t hm = 0, hv = 0;
-        if (!read_str(data, pos, e.name) ||
-            !read_pod(data, pos, e.transform) ||
-            !read_pod(data, pos, hm) ||
-            !read_pod(data, pos, e.mesh_id) ||
-            !read_pod(data, pos, e.material_id) ||
-            !read_pod(data, pos, hv) ||
-            !read_pod(data, pos, e.velocity)) {
-            return make_error(ErrorCode::OutOfBounds, "scene entity truncated");
-        }
-        e.has_mesh = (hm != 0);
-        e.has_velocity = (hv != 0);
-        doc.entities.push_back(std::move(e));
-    }
-    return doc;
-}
-
-Result<std::vector<std::byte>> MaterialAssetDoc::serialize() const noexcept {
-    std::vector<std::byte> out;
-    append_pod(out, kMagic);
-    append_pod(out, uint32_t{1});
-    append_str(out, name);
-    append_pod(out, base_color);
-    append_pod(out, roughness);
-    append_pod(out, metallic);
-    append_pod(out, ao);
-    append_str(out, albedo_ktx2_path);
-    return out;
-}
-
-Result<MaterialAssetDoc> MaterialAssetDoc::deserialize(std::span<const std::byte> data) noexcept {
-    size_t pos = 0;
-    uint32_t magic = 0, ver = 0;
-    MaterialAssetDoc mat;
-    if (!read_pod(data, pos, magic) || magic != kMagic ||
-        !read_pod(data, pos, ver) || ver != 1 ||
-        !read_str(data, pos, mat.name) ||
-        !read_pod(data, pos, mat.base_color) ||
-        !read_pod(data, pos, mat.roughness) ||
-        !read_pod(data, pos, mat.metallic) ||
-        !read_pod(data, pos, mat.ao) ||
-        !read_str(data, pos, mat.albedo_ktx2_path)) {
-        return make_error(ErrorCode::InvalidFormat, "invalid .mat asset");
-    }
-    return mat;
+    auto asset = SceneAsset::deserialize_binary(data);
+    if (!asset) return std::unexpected(asset.error());
+    return from_scene_asset(*asset);
 }
 
 bool PlayModeSession::enter_play(EcsWorld& world) noexcept {

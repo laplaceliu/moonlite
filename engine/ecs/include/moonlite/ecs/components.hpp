@@ -99,4 +99,44 @@ struct RenderMaterial {
     uint32_t bone_index{0};
 };
 
+// Clustered Forward+ dynamic point light attached to an entity (collected by the runtime each frame)
+struct LightComponent {
+    Vec3 color{1.0f, 1.0f, 1.0f};
+    float intensity{1.0f};
+    float radius{10.0f};
+    uint32_t flags{1}; // bit 0: enabled
+};
+
+// Spatial audio emitter attached to an entity (emitter_id is owned by audio::AudioEngine)
+struct AudioEmitterComponent {
+    uint32_t emitter_id{0};
+    float gain{1.0f};
+    float frequency_hz{440.0f};
+    float min_distance{1.0f};
+    float max_distance{50.0f};
+    uint32_t loop{0};
+};
+
+// Animation state machine handle (animator_id is owned by anim::AnimatorRegistry)
+struct AnimatorComponent {
+    uint32_t animator_id{0};
+    float speed{1.0f};
+    uint32_t flags{1}; // bit 0: enabled
+};
+
+// Luau behaviour attached to an entity (module name resolved through VFS require)
+struct ScriptComponent {
+    char module[48]{};
+    uint32_t flags{1}; // bit 0: enabled
+};
+
+static_assert(sizeof(LightComponent) == 24);
+static_assert(sizeof(AudioEmitterComponent) == 24);
+static_assert(sizeof(AnimatorComponent) == 12);
+static_assert(sizeof(ScriptComponent) == 52);
+static_assert(TrivialComponent<LightComponent>);
+static_assert(TrivialComponent<AudioEmitterComponent>);
+static_assert(TrivialComponent<AnimatorComponent>);
+static_assert(TrivialComponent<ScriptComponent>);
+
 } // namespace moonlite

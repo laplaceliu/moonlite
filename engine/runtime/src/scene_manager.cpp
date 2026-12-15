@@ -6,8 +6,15 @@ namespace moonlite {
 
 namespace {
 
-constexpr uint32_t kSceneMagic = 0x43534C4Du; // "MLSC"
-constexpr uint32_t kSceneVersion = 1u;
+constexpr uint32_t kMaskMesh = 1u << 0;
+constexpr uint32_t kMaskMaterial = 1u << 1;
+constexpr uint32_t kMaskVelocity = 1u << 2;
+constexpr uint32_t kMaskPhysicsBody = 1u << 3;
+constexpr uint32_t kMaskLight = 1u << 4;
+constexpr uint32_t kMaskAudioEmitter = 1u << 5;
+constexpr uint32_t kMaskAnimator = 1u << 6;
+constexpr uint32_t kMaskScript = 1u << 7;
+constexpr uint32_t kMaskMaterialName = 1u << 8;
 
 template <typename T>
 void append_pod(std::vector<std::byte>& out, const T& val) {
@@ -17,18 +24,17 @@ void append_pod(std::vector<std::byte>& out, const T& val) {
 }
 
 void append_str(std::vector<std::byte>& out, std::string_view s) {
-    const uint32_t len = static_cast<uint32_t>(s.size());
-    append_pod(out, len);
-    if (len > 0) {
+    append_pod(out, static_cast<uint32_t>(s.size()));
+    if (!s.empty()) {
         const size_t off = out.size();
-        out.resize(off + len);
-        std::memcpy(out.data() + off, s.data(), len);
+        out.resize(off + s.size());
+        std::memcpy(out.data() + off, s.data(), s.size());
     }
 }
 
 template <typename T>
 bool read_pod(std::span<const std::byte> data, size_t& cursor, T& out) noexcept {
-    if (cursor + sizeof(T) > data.size()) return false;
+    if (sizeof(T) > data.size() - cursor) return false;
     std::memcpy(&out, data.data() + cursor, sizeof(T));
     cursor += sizeof(T);
     return true;
@@ -36,8 +42,7 @@ bool read_pod(std::span<const std::byte> data, size_t& cursor, T& out) noexcept 
 
 bool read_str(std::span<const std::byte> data, size_t& cursor, std::string& out) noexcept {
     uint32_t len = 0;
-    if (!read_pod(data, cursor, len)) return false;
-    if (cursor + len > data.size()) return false;
+    if (!read_pod(data, cursor, len) || len > data.size() - cursor) return false;
     out.assign(reinterpret_cast<const char*>(data.data() + cursor), len);
     cursor += len;
     return true;
@@ -47,12 +52,11 @@ bool read_str(std::span<const std::byte> data, size_t& cursor, std::string& out)
 
 std::vector<std::byte> SceneAsset::serialize_binary() const noexcept {
     std::vector<std::byte> out;
-    out.reserve(64 + entities.size() * 96);
-    append_pod(out, kSceneMagic);
-    append_pod(out, kSceneVersion);
+    out.reserve(64 + entities.size() * 128);
+    append_pod(out, kMagic);
+    append_pod(out, kVersion);
     append_str(out, name);
-    const uint32_t count = static_cast<uint32_t>(entities.size());
-    append_pod(out, count);
+    append_pod(out, static_cast<uint32_t>(entities.size()));
 
     for (const auto& e : entities) {
         append_str(out, e.name);
@@ -60,11 +64,31 @@ std::vector<std::byte> SceneAsset::serialize_binary() const noexcept {
         append_pod(out, e.transform.position);
         append_pod(out, e.transform.rotation);
         append_pod(out, e.transform.scale);
-        const uint8_t mask = (e.has_mesh ? 1u : 0u) | (e.has_material ? 2u : 0u) | (e.has_velocity ? 4u : 0u);
+
+        const uint32_t mask = (e.has_mesh ? kMaskMesh : 0u) |
+                              (e.has_material ? kMaskMaterial : 0u) |
+                              (e.has_velocity ? kMaskVelocity : 0u) |
+                              (e.has_physics_body ? kMaskPhysicsBody : 0u) |
+                              (e.has_light ? kMaskLight : 0u) |
+                              (e.has_audio_emitter ? kMaskAudioEmitter : 0u) |
+                              (e.has_animator ? kMaskAnimator : 0u) |
+                              (e.has_script ? kMaskScript : 0u) |
+                              (!e.material_name.empty() ? kMaskMaterialName : 0u);
         append_pod(out, mask);
+
         if (e.has_mesh) append_pod(out, e.mesh);
         if (e.has_material) append_pod(out, e.material);
         if (e.has_velocity) append_pod(out, e.velocity);
+        if (e.has_physics_body) append_pod(out, e.physics_body);
+        if (e.has_light) append_pod(out, e.light);
+        if (e.has_audio_emitter) append_pod(out, e.audio_emitter);
+        if (e.has_animator) {
+            append_pod(out, e.animator.animator_id);
+            append_pod(out, e.animator.speed);
+            append_str(out, e.animator.initial_state);
+        }
+        if (e.has_script) append_str(out, e.script.module);
+        if (!e.material_name.empty()) append_str(out, e.material_name);
     }
     return out;
 }
@@ -76,7 +100,7 @@ Result<SceneAsset> SceneAsset::deserialize_binary(std::span<const std::byte> dat
     if (!read_pod(data, cursor, magic) || !read_pod(data, cursor, version)) {
         return make_error(ErrorCode::InvalidFormat, "scene binary header truncated");
     }
-    if (magic != kSceneMagic || version != kSceneVersion) {
+    if (magic != kMagic || (version != 1u && version != kVersion)) {
         return make_error(ErrorCode::InvalidFormat, "scene binary magic or version mismatch");
     }
 
@@ -100,13 +124,28 @@ Result<SceneAsset> SceneAsset::deserialize_binary(std::span<const std::byte> dat
             return make_error(ErrorCode::InvalidFormat, "scene entity transform truncated");
         }
         e.transform.dirty = 1;
-        uint8_t mask = 0;
-        if (!read_pod(data, cursor, mask)) {
+
+        uint32_t mask = 0;
+        if (version == 1u) {
+            uint8_t mask8 = 0;
+            if (!read_pod(data, cursor, mask8)) {
+                return make_error(ErrorCode::InvalidFormat, "scene entity mask truncated");
+            }
+            mask = mask8;
+        } else if (!read_pod(data, cursor, mask)) {
             return make_error(ErrorCode::InvalidFormat, "scene entity mask truncated");
         }
-        e.has_mesh = (mask & 1u) != 0;
-        e.has_material = (mask & 2u) != 0;
-        e.has_velocity = (mask & 4u) != 0;
+
+        e.has_mesh = (mask & kMaskMesh) != 0;
+        e.has_material = (mask & kMaskMaterial) != 0;
+        e.has_velocity = (mask & kMaskVelocity) != 0;
+        e.has_physics_body = (mask & kMaskPhysicsBody) != 0;
+        e.has_light = (mask & kMaskLight) != 0;
+        e.has_audio_emitter = (mask & kMaskAudioEmitter) != 0;
+        e.has_animator = (mask & kMaskAnimator) != 0;
+        e.has_script = (mask & kMaskScript) != 0;
+        const bool has_material_name = (mask & kMaskMaterialName) != 0;
+
         if (e.has_mesh && !read_pod(data, cursor, e.mesh)) {
             return make_error(ErrorCode::InvalidFormat, "scene entity mesh truncated");
         }
@@ -116,15 +155,51 @@ Result<SceneAsset> SceneAsset::deserialize_binary(std::span<const std::byte> dat
         if (e.has_velocity && !read_pod(data, cursor, e.velocity)) {
             return make_error(ErrorCode::InvalidFormat, "scene entity velocity truncated");
         }
+        if (e.has_physics_body && !read_pod(data, cursor, e.physics_body)) {
+            return make_error(ErrorCode::InvalidFormat, "scene entity physics body truncated");
+        }
+        if (e.has_light && !read_pod(data, cursor, e.light)) {
+            return make_error(ErrorCode::InvalidFormat, "scene entity light truncated");
+        }
+        if (e.has_audio_emitter && !read_pod(data, cursor, e.audio_emitter)) {
+            return make_error(ErrorCode::InvalidFormat, "scene entity audio emitter truncated");
+        }
+        if (e.has_animator &&
+            (!read_pod(data, cursor, e.animator.animator_id) ||
+             !read_pod(data, cursor, e.animator.speed) ||
+             !read_str(data, cursor, e.animator.initial_state))) {
+            return make_error(ErrorCode::InvalidFormat, "scene entity animator truncated");
+        }
+        if (e.has_script && !read_str(data, cursor, e.script.module)) {
+            return make_error(ErrorCode::InvalidFormat, "scene entity script truncated");
+        }
+        if (has_material_name && !read_str(data, cursor, e.material_name)) {
+            return make_error(ErrorCode::InvalidFormat, "scene entity material name truncated");
+        }
         scene.entities.push_back(std::move(e));
     }
     return scene;
 }
 
+void SceneManager::release_entity_resources(EcsWorld& world, EntityId id, const SceneSpawnContext& ctx) noexcept {
+    if (!world.is_alive(id)) return;
+    if (ctx.physics) {
+        if (const auto* rb = world.try_get<RigidBodyComponent>(id)) {
+            ctx.physics->destroy_body(rb->body_id);
+        }
+    }
+    if (ctx.audio) {
+        if (const auto* ae = world.try_get<AudioEmitterComponent>(id)) {
+            ctx.audio->destroy_emitter(ae->emitter_id);
+        }
+    }
+}
+
 std::vector<EntityId> SceneManager::spawn_templates(EcsWorld& world,
                                                     std::span<const SceneEntityTemplate> templates,
                                                     const Vec3& offset,
-                                                    EntityId root_parent) noexcept {
+                                                    EntityId root_parent,
+                                                    const SceneSpawnContext& ctx) noexcept {
     std::vector<EntityId> spawned;
     spawned.reserve(templates.size());
     for (size_t i = 0; i < templates.size(); ++i) {
@@ -136,9 +211,81 @@ std::vector<EntityId> SceneManager::spawn_templates(EcsWorld& world,
             tr.position += offset;
         }
         world.add_component(id, tr);
-        if (tpl.has_mesh) world.add_component(id, tpl.mesh);
+
+        if (tpl.has_mesh) {
+            MeshRenderer mr = tpl.mesh;
+            if (!tpl.material_name.empty() && ctx.materials) {
+                mr.material_id = ctx.materials->resolve(tpl.material_name);
+            }
+            world.add_component(id, mr);
+        }
         if (tpl.has_material) world.add_component(id, tpl.material);
         if (tpl.has_velocity) world.add_component(id, tpl.velocity);
+
+        if (tpl.has_light) {
+            world.add_component(id, LightComponent{
+                tpl.light.color, tpl.light.intensity, tpl.light.radius,
+                tpl.light.enabled ? 1u : 0u});
+        }
+
+        if (tpl.has_physics_body) {
+            uint32_t body_id = 0;
+            if (ctx.physics) {
+                physics::BodyDesc desc{};
+                desc.entity = id;
+                desc.shape = tpl.physics_body.shape <= 4u
+                                 ? static_cast<physics::ShapeType>(tpl.physics_body.shape)
+                                 : physics::ShapeType::Box;
+                desc.motion = tpl.physics_body.motion <= 2u
+                                  ? static_cast<physics::MotionType>(tpl.physics_body.motion)
+                                  : physics::MotionType::Static;
+                desc.position = tr.position;
+                desc.rotation = tr.rotation;
+                desc.half_extents = tpl.physics_body.half_extents;
+                desc.mass = tpl.physics_body.mass;
+                desc.restitution = tpl.physics_body.restitution;
+                desc.is_sensor = tpl.physics_body.is_sensor != 0;
+                body_id = ctx.physics->create_body(desc);
+            }
+            world.add_component(id, RigidBodyComponent{
+                body_id, tpl.physics_body.shape, tpl.physics_body.mass,
+                static_cast<uint8_t>(tpl.physics_body.motion == 2u ? 1 : 0), {0, 0, 0}});
+        }
+
+        if (tpl.has_audio_emitter) {
+            uint32_t emitter_id = 0;
+            if (ctx.audio) {
+                audio::SoundEmitterDesc desc{};
+                desc.position = tr.position;
+                desc.gain = tpl.audio_emitter.gain;
+                desc.frequency_hz = tpl.audio_emitter.frequency_hz;
+                desc.min_distance = tpl.audio_emitter.min_distance;
+                desc.max_distance = tpl.audio_emitter.max_distance;
+                desc.loop_clip = tpl.audio_emitter.loop != 0;
+                emitter_id = ctx.audio->create_emitter(desc);
+            }
+            world.add_component(id, AudioEmitterComponent{
+                emitter_id, tpl.audio_emitter.gain, tpl.audio_emitter.frequency_hz,
+                tpl.audio_emitter.min_distance, tpl.audio_emitter.max_distance,
+                static_cast<uint32_t>(tpl.audio_emitter.loop)});
+        }
+
+        if (tpl.has_animator) {
+            world.add_component(id, AnimatorComponent{tpl.animator.animator_id, tpl.animator.speed, 1u});
+            if (ctx.animators && !tpl.animator.initial_state.empty()) {
+                (void)ctx.animators->play(tpl.animator.animator_id, tpl.animator.initial_state);
+            }
+        }
+
+        if (tpl.has_script) {
+            ScriptComponent sc{};
+            const size_t n = std::min(tpl.script.module.size(), sizeof(sc.module) - 1);
+            std::memcpy(sc.module, tpl.script.module.data(), n);
+            sc.module[n] = '\0';
+            sc.flags = 1u;
+            world.add_component(id, sc);
+        }
+
         spawned.push_back(id);
     }
 
@@ -164,30 +311,35 @@ std::vector<EntityId> SceneManager::spawn_templates(EcsWorld& world,
 std::vector<EntityId> SceneManager::instantiate_prefab(EcsWorld& world,
                                                        const Prefab& prefab,
                                                        const Vec3& offset,
-                                                       EntityId root_parent) noexcept {
-    return spawn_templates(world, prefab.entities, offset, root_parent);
+                                                       EntityId root_parent,
+                                                       const SceneSpawnContext& ctx) noexcept {
+    return spawn_templates(world, prefab.entities, offset, root_parent, ctx);
 }
 
-std::vector<EntityId> SceneManager::load_additive(EcsWorld& world, const SceneAsset& scene) noexcept {
-    auto entities = spawn_templates(world, scene.entities, {0.0f, 0.0f, 0.0f}, EntityId::null());
+std::vector<EntityId> SceneManager::load_additive(EcsWorld& world, const SceneAsset& scene,
+                                                  const SceneSpawnContext& ctx) noexcept {
+    auto entities = spawn_templates(world, scene.entities, {0.0f, 0.0f, 0.0f}, EntityId::null(), ctx);
     auto& bucket = loaded_scenes_[scene.name];
     bucket.insert(bucket.end(), entities.begin(), entities.end());
     if (active_scene_.empty()) active_scene_ = scene.name;
     return entities;
 }
 
-std::vector<EntityId> SceneManager::switch_scene(EcsWorld& world, const SceneAsset& scene) noexcept {
+std::vector<EntityId> SceneManager::switch_scene(EcsWorld& world, const SceneAsset& scene,
+                                                 const SceneSpawnContext& ctx) noexcept {
     if (!active_scene_.empty()) {
-        unload_scene(world, active_scene_);
+        unload_scene(world, active_scene_, ctx);
     }
     active_scene_ = scene.name;
-    return load_additive(world, scene);
+    return load_additive(world, scene, ctx);
 }
 
-void SceneManager::unload_scene(EcsWorld& world, std::string_view scene_name) noexcept {
+void SceneManager::unload_scene(EcsWorld& world, std::string_view scene_name,
+                                const SceneSpawnContext& ctx) noexcept {
     auto it = loaded_scenes_.find(std::string(scene_name));
     if (it == loaded_scenes_.end()) return;
     for (EntityId id : it->second) {
+        release_entity_resources(world, id, ctx);
         if (world.is_alive(id)) {
             world.destroy(id);
         }
@@ -199,10 +351,11 @@ void SceneManager::unload_scene(EcsWorld& world, std::string_view scene_name) no
     }
 }
 
-void SceneManager::unload_all(EcsWorld& world) noexcept {
+void SceneManager::unload_all(EcsWorld& world, const SceneSpawnContext& ctx) noexcept {
     for (auto& [name, ents] : loaded_scenes_) {
         (void)name;
         for (EntityId id : ents) {
+            release_entity_resources(world, id, ctx);
             if (world.is_alive(id)) {
                 world.destroy(id);
             }

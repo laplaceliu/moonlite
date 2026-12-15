@@ -76,4 +76,40 @@ private:
     std::vector<Mat4> globals_;
 };
 
+// Engine-owned registry of animation state machines addressed by stable uint32 handles.
+// Scene templates and scripts reference animators by id so ECS components stay trivially copyable.
+class AnimatorRegistry {
+public:
+    static constexpr uint32_t kInvalid = 0;
+
+    AnimatorRegistry() noexcept = default;
+
+    static Skeleton make_single_bone_skeleton() noexcept;
+
+    uint32_t create(const Skeleton& skel = make_single_bone_skeleton()) noexcept;
+    bool destroy(uint32_t id) noexcept;
+    bool is_alive(uint32_t id) const noexcept;
+    size_t count() const noexcept;
+
+    bool add_state(uint32_t id, AnimState state) noexcept;
+    bool play(uint32_t id, std::string_view state_name, float blend_duration_sec = 0.0f) noexcept;
+    bool set_event_callback(uint32_t id, AnimatorStateMachine::EventCallback cb) noexcept;
+
+    // Advances the state machine and writes skin matrices; out_root_delta receives root motion.
+    bool update(uint32_t id, float dt, std::span<Mat4> out_skin_matrices, Vec3& out_root_delta) noexcept;
+
+    const Skeleton* skeleton(uint32_t id) const noexcept;
+    const AnimatorStateMachine* machine(uint32_t id) const noexcept;
+    std::string_view current_state(uint32_t id) const noexcept;
+
+private:
+    struct Slot {
+        Skeleton skel{};
+        AnimatorStateMachine machine{};
+        bool alive{false};
+    };
+
+    std::vector<Slot> slots_{Slot{}}; // index 0 is the invalid handle
+};
+
 } // namespace moonlite::anim

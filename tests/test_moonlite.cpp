@@ -1409,6 +1409,181 @@ return M
     }
 }
 
+void test_m1_scene_data_model() {
+    using namespace moonlite;
+    std::printf("[Test] M1 Scene Data Model v2 (PhysicsBody/Animator/AudioEmitter/Light/Script + .mat registry)...\n");
+
+    // 1. v2 round-trip carrying every supported component kind
+    SceneAsset scene{};
+    scene.name = "Arena";
+
+    SceneEntityTemplate floor_e{};
+    floor_e.name = "Floor";
+    floor_e.transform.position = {0.0f, -0.25f, 0.0f};
+    floor_e.transform.scale = {28.0f, 0.5f, 32.0f};
+    floor_e.has_mesh = true;
+    floor_e.mesh = MeshRenderer{1, 1, 1};
+    floor_e.has_material = true;
+    floor_e.material = RenderMaterial{{0.2f, 0.25f, 0.3f}, 0.3f, {0.0f, 0.0f, 0.0f}, 0.7f, 1.0f, 0};
+    floor_e.has_physics_body = true;
+    floor_e.physics_body.shape = 1;  // Box
+    floor_e.physics_body.motion = 0; // Static
+    floor_e.physics_body.half_extents = {14.0f, 0.25f, 16.0f};
+
+    SceneEntityTemplate lamp_e{};
+    lamp_e.name = "Lamp";
+    lamp_e.parent_index = 0;
+    lamp_e.transform.position = {2.0f, 3.0f, -4.0f};
+    lamp_e.has_mesh = true;
+    lamp_e.mesh = MeshRenderer{1, 1, 1};
+    lamp_e.has_light = true;
+    lamp_e.light = SceneLight{{0.2f, 0.9f, 1.0f}, 4.5f, 11.0f, 1};
+    lamp_e.has_audio_emitter = true;
+    lamp_e.audio_emitter = SceneAudioEmitter{0.8f, 220.0f, 2.0f, 40.0f, 1};
+    lamp_e.has_animator = true;
+    lamp_e.animator = SceneAnimator{7u, 1.5f, "idle"};
+    lamp_e.has_script = true;
+    lamp_e.script.module = "game/lamp";
+    lamp_e.material_name = "steel";
+
+    scene.entities = {floor_e, lamp_e};
+    const auto bin = scene.serialize_binary();
+    auto parsed = SceneAsset::deserialize_binary(bin);
+    ML_CHECK(parsed.has_value());
+    if (parsed) {
+        ML_CHECK(parsed->name == "Arena" && parsed->entities.size() == 2);
+        const auto& p = parsed->entities[1];
+        ML_CHECK(p.parent_index == 0);
+        ML_CHECK(p.has_light && std::fabs(p.light.intensity - 4.5f) < 1e-5f && std::fabs(p.light.radius - 11.0f) < 1e-5f);
+        ML_CHECK(p.has_audio_emitter && std::fabs(p.audio_emitter.frequency_hz - 220.0f) < 1e-5f);
+        ML_CHECK(p.has_animator && p.animator.animator_id == 7u && p.animator.initial_state == "idle");
+        ML_CHECK(p.has_script && p.script.module == "game/lamp");
+        ML_CHECK(p.material_name == "steel");
+        ML_CHECK(parsed->entities[0].has_physics_body);
+        ML_CHECK(std::fabs(parsed->entities[0].physics_body.half_extents.x - 14.0f) < 1e-5f);
+        ML_CHECK(std::fabs(parsed->entities[0].transform.scale.z - 32.0f) < 1e-5f);
+    }
+
+    // 2. v1 documents (mesh/material/velocity only) still load
+    {
+        std::vector<std::byte> v1;
+        auto put32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i) v1.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFF));
+        };
+        auto put_str = [&](std::string_view s) {
+            put32(static_cast<uint32_t>(s.size()));
+            for (char c : s) v1.push_back(static_cast<std::byte>(c));
+        };
+        auto put_pod = [&](const auto& v) {
+            const auto* b = reinterpret_cast<const std::byte*>(&v);
+            v1.insert(v1.end(), b, b + sizeof(v));
+        };
+        put32(SceneAsset::kMagic);
+        put32(1u);
+        put_str("Legacy");
+        put32(1u);
+        put_str("Box");
+        const int32_t parent = -1;
+        put_pod(parent);
+        const Transform t{{1.0f, 2.0f, 3.0f}, Quat::identity(), {1.0f, 1.0f, 1.0f}, 1};
+        put_pod(t.position);
+        put_pod(t.rotation);
+        put_pod(t.scale);
+        const uint8_t mask = 1u; // mesh only
+        put_pod(mask);
+        const MeshRenderer mr{1, 3, 1};
+        put_pod(mr);
+
+        auto legacy = SceneAsset::deserialize_binary(v1);
+        ML_CHECK(legacy.has_value());
+        if (legacy) {
+            ML_CHECK(legacy->name == "Legacy" && legacy->entities.size() == 1);
+            ML_CHECK(legacy->entities[0].has_mesh && legacy->entities[0].mesh.material_id == 3);
+            ML_CHECK(!legacy->entities[0].has_light && !legacy->entities[0].has_script);
+            ML_CHECK(std::fabs(legacy->entities[0].transform.position.y - 2.0f) < 1e-5f);
+        }
+    }
+
+    // 3. Instantiation with subsystem context creates real bodies/emitters and releases them on unload
+    if (parsed) {
+        EcsWorld world;
+        SceneManager sm;
+        physics::PhysicsWorld pw;
+        audio::AudioEngine audio_eng;
+        anim::AnimatorRegistry animators;
+        Vfs vfs;
+        rhi::RhiDevice rhi_dev;
+        render::ForwardPlusRenderer renderer;
+        MaterialRegistry materials(vfs, renderer, rhi_dev);
+        vfs.put_overlay_file("materials/steel.mat",
+                             *MaterialAssetDoc{"steel", {0.5f, 0.5f, 0.55f, 1.0f}, 0.35f, 0.9f, 1.0f, ""}.serialize());
+
+        SceneSpawnContext ctx{&pw, &audio_eng, &animators, &materials};
+        const size_t bodies_before = pw.body_count();
+        const auto ents = sm.load_additive(world, *parsed, ctx);
+        ML_CHECK(ents.size() == 2);
+
+        const auto* rb = world.try_get<RigidBodyComponent>(ents[0]);
+        ML_CHECK(rb != nullptr && rb->body_id != 0);
+        ML_CHECK(pw.body_count() == bodies_before + 1);
+
+        const auto* light = world.try_get<LightComponent>(ents[1]);
+        ML_CHECK(light != nullptr && std::fabs(light->radius - 11.0f) < 1e-5f);
+
+        const auto* emitter = world.try_get<AudioEmitterComponent>(ents[1]);
+        ML_CHECK(emitter != nullptr && emitter->emitter_id != 0);
+        const uint32_t emitter_id = emitter ? emitter->emitter_id : 0;
+        ML_CHECK(audio_eng.is_alive(emitter_id));
+
+        const auto* animator = world.try_get<AnimatorComponent>(ents[1]);
+        ML_CHECK(animator != nullptr && animator->animator_id == 7u);
+
+        const auto* script = world.try_get<ScriptComponent>(ents[1]);
+        ML_CHECK(script != nullptr && std::string_view(script->module) == "game/lamp");
+
+        const auto* mesh = world.try_get<MeshRenderer>(ents[1]);
+        ML_CHECK(mesh != nullptr && mesh->material_id == MaterialRegistry::kFirstId);
+        ML_CHECK(materials.find("steel") == MaterialRegistry::kFirstId);
+
+        // Named material keeps its id across a .mat reload
+        ML_CHECK(materials.reload_name("steel"));
+        ML_CHECK(materials.find("steel") == MaterialRegistry::kFirstId);
+        ML_CHECK(materials.id_for_path("materials/steel.mat") == MaterialRegistry::kFirstId);
+
+        sm.unload_scene(world, "Arena", ctx);
+        ML_CHECK(pw.body_count() == bodies_before);
+        ML_CHECK(!audio_eng.is_alive(emitter_id));
+        ML_CHECK(world.alive_count() == 0);
+    }
+
+    // 4. AnimatorRegistry handle lifecycle
+    {
+        anim::AnimatorRegistry reg;
+        const uint32_t id = reg.create();
+        ML_CHECK(id != anim::AnimatorRegistry::kInvalid && reg.is_alive(id));
+
+        anim::AnimState st;
+        st.name = "idle";
+        st.clip.duration = 1.0f;
+        st.clip.looping = true;
+        anim::BoneTrack track;
+        track.bone_index = 0;
+        track.translations.push_back(anim::Vec3Key{0.0f, {0.0f, 0.0f, 0.0f}});
+        track.translations.push_back(anim::Vec3Key{1.0f, {1.0f, 0.0f, 0.0f}});
+        st.clip.tracks.push_back(track);
+        ML_CHECK(reg.add_state(id, std::move(st)));
+        ML_CHECK(reg.play(id, "idle"));
+
+        std::vector<Mat4> skin(1);
+        Vec3 root{};
+        ML_CHECK(reg.update(id, 0.5f, skin, root));
+        ML_CHECK(reg.current_state(id) == "idle");
+        ML_CHECK(reg.count() == 1);
+        ML_CHECK(reg.destroy(id) && !reg.is_alive(id));
+        ML_CHECK(!reg.update(id, 0.1f, skin, root));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1426,6 +1601,7 @@ int main() {
 #endif
     test_extended_subsystems_and_security();
     test_p0_p1_production_features();
+    test_m1_scene_data_model();
     run_benchmarks();
 
     if (g_failures > 0) {

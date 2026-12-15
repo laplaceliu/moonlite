@@ -4,6 +4,8 @@
 #include "moonlite/core/hash.hpp"
 #include "moonlite/core/math.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/runtime/material_asset.hpp"
+#include "moonlite/runtime/scene_manager.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -41,39 +43,22 @@ Result<PublishBundleResult> publish_gpak_bundle(std::string_view project_dir,
                                                 std::string_view out_dir,
                                                 std::string_view entry_module = "main") noexcept;
 
-// Scene & Material document serialization (for .scene / .mat IDE persistence & Play-mode ECS snapshot)
-struct SceneEntityDesc {
-    std::string name;
-    Transform transform;
-    bool has_mesh{false};
-    uint32_t mesh_id{0};
-    uint32_t material_id{0};
-    bool has_velocity{false};
-    Vec3 velocity{0.0f, 0.0f, 0.0f};
-};
+// Scene & Material document serialization (for .scene / .mat IDE persistence & Play-mode ECS snapshot).
+// SceneDocument is a thin editor-side view over the runtime SceneAsset model so that the editor
+// and the runtime always agree on a single ".scene" binary format (MLSC v2) and one ".mat" model.
+using MaterialAssetDoc = moonlite::MaterialAssetDoc;
 
 struct SceneDocument {
-    static constexpr uint32_t kMagic = 0x4E43534Du; // "MSCN"
     std::string name{"MainScene"};
-    std::vector<SceneEntityDesc> entities;
+    std::vector<SceneEntityTemplate> entities;
+
+    SceneAsset to_scene_asset() const noexcept;
+    static SceneDocument from_scene_asset(const SceneAsset& asset) noexcept;
 
     static SceneDocument capture_from_world(EcsWorld& world, std::string scene_name = "Scene") noexcept;
     void restore_to_world(EcsWorld& world) const noexcept;
     Result<std::vector<std::byte>> serialize() const noexcept;
     static Result<SceneDocument> deserialize(std::span<const std::byte> data) noexcept;
-};
-
-struct MaterialAssetDoc {
-    static constexpr uint32_t kMagic = 0x54414D4Du; // "MMAT"
-    std::string name{"DefaultPbr"};
-    float base_color[4]{0.8f, 0.8f, 0.8f, 1.0f};
-    float roughness{0.4f};
-    float metallic{0.0f};
-    float ao{1.0f};
-    std::string albedo_ktx2_path;
-
-    Result<std::vector<std::byte>> serialize() const noexcept;
-    static Result<MaterialAssetDoc> deserialize(std::span<const std::byte> data) noexcept;
 };
 
 // IDE Play-Mode snapshot & rollback controller (engine_design.md Part II §4)

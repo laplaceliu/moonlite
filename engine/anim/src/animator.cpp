@@ -182,4 +182,84 @@ Vec3 AnimatorStateMachine::update(const Skeleton& skel, float dt, std::span<Mat4
     return root_delta;
 }
 
+// ---------------- AnimatorRegistry ----------------
+
+Skeleton AnimatorRegistry::make_single_bone_skeleton() noexcept {
+    Skeleton skel;
+    skel.joints.push_back(JointDesc{"root", -1, Mat4::identity()});
+    return skel;
+}
+
+uint32_t AnimatorRegistry::create(const Skeleton& skel) noexcept {
+    for (size_t i = 1; i < slots_.size(); ++i) {
+        if (!slots_[i].alive) {
+            slots_[i] = Slot{skel, AnimatorStateMachine{}, true};
+            return static_cast<uint32_t>(i);
+        }
+    }
+    slots_.push_back(Slot{skel, AnimatorStateMachine{}, true});
+    return static_cast<uint32_t>(slots_.size() - 1);
+}
+
+bool AnimatorRegistry::destroy(uint32_t id) noexcept {
+    if (id == kInvalid || id >= slots_.size() || !slots_[id].alive) return false;
+    slots_[id].alive = false;
+    slots_[id].machine = AnimatorStateMachine{};
+    slots_[id].skel = Skeleton{};
+    return true;
+}
+
+bool AnimatorRegistry::is_alive(uint32_t id) const noexcept {
+    return id != kInvalid && id < slots_.size() && slots_[id].alive;
+}
+
+size_t AnimatorRegistry::count() const noexcept {
+    size_t n = 0;
+    for (size_t i = 1; i < slots_.size(); ++i) {
+        if (slots_[i].alive) ++n;
+    }
+    return n;
+}
+
+bool AnimatorRegistry::add_state(uint32_t id, AnimState state) noexcept {
+    if (!is_alive(id)) return false;
+    slots_[id].machine.add_state(std::move(state));
+    return true;
+}
+
+bool AnimatorRegistry::play(uint32_t id, std::string_view state_name, float blend_duration_sec) noexcept {
+    if (!is_alive(id)) return false;
+    if (blend_duration_sec > 0.0f) {
+        return slots_[id].machine.crossfade_to(state_name, blend_duration_sec);
+    }
+    return slots_[id].machine.play(state_name);
+}
+
+bool AnimatorRegistry::set_event_callback(uint32_t id, AnimatorStateMachine::EventCallback cb) noexcept {
+    if (!is_alive(id)) return false;
+    slots_[id].machine.set_event_callback(std::move(cb));
+    return true;
+}
+
+bool AnimatorRegistry::update(uint32_t id, float dt, std::span<Mat4> out_skin_matrices, Vec3& out_root_delta) noexcept {
+    out_root_delta = {0.0f, 0.0f, 0.0f};
+    if (!is_alive(id)) return false;
+    const size_t n = std::min(slots_[id].skel.joints.size(), out_skin_matrices.size());
+    if (n == 0) return false;
+    out_root_delta = slots_[id].machine.update(slots_[id].skel, dt, out_skin_matrices.subspan(0, n));
+    return true;
+}
+
+const Skeleton* AnimatorRegistry::skeleton(uint32_t id) const noexcept {
+    return is_alive(id) ? &slots_[id].skel : nullptr;
+}
+
+const AnimatorStateMachine* AnimatorRegistry::machine(uint32_t id) const noexcept {
+    return is_alive(id) ? &slots_[id].machine : nullptr;
+}
+
+std::string_view AnimatorRegistry::current_state(uint32_t id) const noexcept {
+    return is_alive(id) ? std::string_view(slots_[id].machine.current_state()) : std::string_view{};
+}
+
 } // namespace moonlite::anim
