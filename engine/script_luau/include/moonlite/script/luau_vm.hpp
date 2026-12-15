@@ -511,6 +511,27 @@ struct EmbeddedLuauModule {
 EmbeddedLuauModule scheduler_prelude() noexcept;
 
 // Isolated UGC / Mod VM pool: each mod runs in its own lua_State without platform capabilities
+struct ModLimits {
+    size_t memory_cap_bytes{8ULL * 1024ULL * 1024ULL};
+    double cpu_deadline_ms{2.0};
+};
+
+enum class ModStatus : uint8_t {
+    Unloaded = 0,
+    Loaded,
+    FusedMemory,
+    FusedCpu,
+    RuntimeError,
+    SignatureRejected,
+};
+
+struct ModTickResult {
+    ModStatus status{ModStatus::Unloaded};
+    bool executed{false};
+    ErrorCode error_code{ErrorCode::Ok};
+    size_t memory_live_bytes{0};
+};
+
 class ModVmPool {
 public:
     explicit ModVmPool(EcsWorld& world, Vfs& vfs, LuauSandboxConfig base_config = {}) noexcept
@@ -521,13 +542,31 @@ public:
                                       IScriptEngineBridge* bridge = nullptr) noexcept;
     LuauVm* find_mod(std::string_view mod_id) noexcept;
     void unload_mod(std::string_view mod_id) noexcept;
-    size_t active_mod_count() const noexcept { return mods_.size(); }
+    size_t active_mod_count() const noexcept;
+
+    // ---- M5 UGC sandbox: signed MLSG mods + memory/CPU circuit breaker ----
+    Result<uint32_t> load_signed_mod(std::string_view mod_id,
+                                     std::span<const std::byte> signed_packet,
+                                     const ModLimits& limits = {},
+                                     const Hash256& signing_key = {}) noexcept;
+    ModTickResult tick_mod(std::string_view mod_id, double dt = 0.0,
+                           double budget_ms = -1.0) noexcept;
+    ModStatus mod_status(std::string_view mod_id) const noexcept;
+    bool fuse_mod(std::string_view mod_id, ModStatus reason) noexcept;
+    size_t loaded_mod_count() const noexcept { return active_mod_count(); }
 
 private:
+    struct ModEntry {
+        std::unique_ptr<LuauVm> vm;
+        ModStatus status{ModStatus::Unloaded};
+        ModLimits limits{};
+        std::string signed_path;
+    };
+
     EcsWorld& world_;
     Vfs& vfs_;
     LuauSandboxConfig base_config_;
-    std::unordered_map<std::string, std::unique_ptr<LuauVm>> mods_;
+    std::unordered_map<std::string, ModEntry> mods_;
 };
 
 } // namespace moonlite::script

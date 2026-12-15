@@ -60,6 +60,7 @@ void print_usage() {
         "  forge inspect <file.gpak>\n"
         "  forge watch <project_dir> [port]   (.luau/.scene/.mat/.slang hot reload)\n"
         "  forge scene-build <in.scene.txt> <out.scene>\n"
+        "  forge sign-mod <in.luau> <out.mlmod> <signing_key>   (MLSG signed UGC bytecode)\n"
         "  forge debug <project_dir> <module> [--fn on_update] [--break line]...\n"
         "  forge new <project_dir> [--name Title] [--entry main]   (VS Code luau-lsp scaffold)\n");
 }
@@ -323,6 +324,29 @@ int main(int argc, char** argv) {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
+        return 0;
+    }
+
+    if (cmd == "sign-mod" && argc >= 5) {
+        std::vector<std::byte> source_bytes;
+        if (!read_file_bytes(argv[2], source_bytes)) {
+            std::fprintf(stderr, "Failed to read %s\n", argv[2]);
+            return 1;
+        }
+        const std::string_view source(reinterpret_cast<const char*>(source_bytes.data()), source_bytes.size());
+        auto bytecode = moonlite::script::LuauVm::compile_source(source, 1);
+        if (!bytecode) {
+            std::fprintf(stderr, "Luau compile failed for %s\n", argv[2]);
+            return 1;
+        }
+        const moonlite::Hash256 key = moonlite::blake3_256(argv[4]);
+        const std::vector<std::byte> signed_packet =
+            moonlite::script::LuauVm::sign_bytecode(key, *bytecode);
+        if (!write_file_bytes(argv[3], signed_packet)) {
+            std::fprintf(stderr, "Failed to write %s\n", argv[3]);
+            return 1;
+        }
+        std::printf("Signed mod %s -> %s (%zu bytes, MLSG)\n", argv[2], argv[3], signed_packet.size());
         return 0;
     }
 

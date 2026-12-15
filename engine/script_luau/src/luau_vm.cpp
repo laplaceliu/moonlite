@@ -2528,8 +2528,8 @@ Result<LuauVm*> ModVmPool::get_or_create_mod(std::string_view mod_id,
                                               size_t memory_cap_bytes,
                                               IScriptEngineBridge* bridge) noexcept {
     const std::string key(mod_id);
-    if (auto it = mods_.find(key); it != mods_.end()) {
-        return it->second.get();
+    if (auto it = mods_.find(key); it != mods_.end() && it->second.vm) {
+        return it->second.vm.get();
     }
     LuauSandboxConfig cfg = base_config_;
     cfg.global_memory_limit_bytes = memory_cap_bytes;
@@ -2546,17 +2546,153 @@ Result<LuauVm*> ModVmPool::get_or_create_mod(std::string_view mod_id,
     // Untrusted UGC VMs start with strict memcat 2 cap and zero capabilities
     vm->set_memcat_limit(2, memory_cap_bytes);
     LuauVm* ptr = vm.get();
-    mods_.emplace(key, std::move(vm));
+    ModEntry entry{};
+    entry.vm = std::move(vm);
+    entry.status = ModStatus::Loaded;
+    entry.limits.memory_cap_bytes = memory_cap_bytes;
+    entry.limits.cpu_deadline_ms = base_config_.default_cpu_deadline_ms;
+    mods_[key] = std::move(entry);
     return ptr;
 }
 
 LuauVm* ModVmPool::find_mod(std::string_view mod_id) noexcept {
     auto it = mods_.find(std::string(mod_id));
-    return (it == mods_.end()) ? nullptr : it->second.get();
+    return (it == mods_.end()) ? nullptr : it->second.vm.get();
 }
 
 void ModVmPool::unload_mod(std::string_view mod_id) noexcept {
-    mods_.erase(std::string(mod_id));
+    const std::string key(mod_id);
+    auto it = mods_.find(key);
+    if (it != mods_.end()) {
+        if (!it->second.signed_path.empty()) vfs_.remove_overlay_file(it->second.signed_path);
+        mods_.erase(it);
+    }
+}
+
+size_t ModVmPool::active_mod_count() const noexcept {
+    size_t count = 0;
+    for (const auto& kv : mods_) {
+        if (kv.second.status == ModStatus::Loaded && kv.second.vm) ++count;
+    }
+    return count;
+}
+
+Result<uint32_t> ModVmPool::load_signed_mod(std::string_view mod_id,
+                                             std::span<const std::byte> signed_packet,
+                                             const ModLimits& limits,
+                                             const Hash256& signing_key) noexcept {
+    if (mod_id.empty() || signed_packet.empty()) {
+        return make_error(ErrorCode::InvalidArgument, "mod id and signed packet required");
+    }
+    const std::string key(mod_id);
+    unload_mod(key);
+
+    // Verify MLSG (keyed BLAKE3-256) envelope before creating any VM or touching VFS.
+    auto verified = LuauVm::verify_signed_bytecode(signing_key, signed_packet);
+    if (!verified) {
+        ModEntry rejected{};
+        rejected.status = ModStatus::SignatureRejected;
+        rejected.limits = limits;
+        mods_[key] = std::move(rejected);
+        return make_error(ErrorCode::ScriptCompileError, "mod signature rejected");
+    }
+
+    ModLimits eff = limits;
+    if (eff.memory_cap_bytes < 64ULL * 1024ULL) eff.memory_cap_bytes = 64ULL * 1024ULL;
+    if (!(eff.cpu_deadline_ms > 0.0)) eff.cpu_deadline_ms = 2.0;
+
+    LuauSandboxConfig cfg = base_config_;
+    cfg.global_memory_limit_bytes = eff.memory_cap_bytes;
+    cfg.default_cpu_deadline_ms = eff.cpu_deadline_ms;
+    cfg.allow_loadstring = false;
+    cfg.strict_vfs_require = true;
+    cfg.require_signed_bytecode = true;
+    cfg.bytecode_hmac_key = signing_key;
+
+    const std::string vfs_path = "scripts/" + key + ".luauc";
+    vfs_.put_overlay_file(vfs_path, std::vector<std::byte>(signed_packet.begin(), signed_packet.end()));
+
+    auto vm = std::make_unique<LuauVm>(world_, vfs_, cfg);
+    if (auto r = vm->initialize(); !r) {
+        vfs_.remove_overlay_file(vfs_path);
+        return std::unexpected(r.error());
+    }
+    vm->set_memcat_limit(2, eff.memory_cap_bytes);
+
+    ModEntry entry{};
+    entry.vm = std::move(vm);
+    entry.status = ModStatus::Loaded;
+    entry.limits = eff;
+    entry.signed_path = vfs_path;
+    mods_[key] = std::move(entry);
+
+    auto& stored = mods_[key];
+    auto init_res = stored.vm->call_module_function(key, "on_init", 0.0, 2, eff.cpu_deadline_ms);
+    if (!init_res && init_res.error().code != ErrorCode::NotFound) {
+        if (init_res.error().code == ErrorCode::ScriptTimeout) {
+            stored.status = ModStatus::FusedCpu;
+        } else if (init_res.error().code == ErrorCode::ScriptMemoryLimit) {
+            stored.status = ModStatus::FusedMemory;
+        } else {
+            stored.status = ModStatus::RuntimeError;
+        }
+        stored.vm.reset();
+    }
+    return static_cast<uint32_t>(1);
+}
+
+ModTickResult ModVmPool::tick_mod(std::string_view mod_id, double dt, double budget_ms) noexcept {
+    ModTickResult out{};
+    auto it = mods_.find(std::string(mod_id));
+    if (it == mods_.end()) {
+        out.status = ModStatus::Unloaded;
+        return out;
+    }
+    ModEntry& entry = it->second;
+    out.status = entry.status;
+    if (entry.status != ModStatus::Loaded || !entry.vm) {
+        out.error_code = entry.status == ModStatus::FusedCpu ? ErrorCode::ScriptTimeout
+                         : entry.status == ModStatus::FusedMemory ? ErrorCode::ScriptMemoryLimit
+                         : ErrorCode::Ok;
+        return out;
+    }
+    const double deadline = budget_ms > 0.0 ? budget_ms : entry.limits.cpu_deadline_ms;
+    auto res = entry.vm->call_module_function(mod_id, "on_update", dt, 2, deadline);
+    out.memory_live_bytes = entry.vm->alloc_stats().live_bytes;
+    if (res) {
+        out.executed = true;
+        out.status = ModStatus::Loaded;
+        return out;
+    }
+    out.error_code = res.error().code;
+    if (res.error().code == ErrorCode::ScriptTimeout) {
+        entry.status = ModStatus::FusedCpu;
+        entry.vm.reset();
+    } else if (res.error().code == ErrorCode::ScriptMemoryLimit) {
+        entry.status = ModStatus::FusedMemory;
+        entry.vm.reset();
+    } else {
+        entry.status = ModStatus::RuntimeError;
+        entry.vm.reset();
+    }
+    out.status = entry.status;
+    return out;
+}
+
+ModStatus ModVmPool::mod_status(std::string_view mod_id) const noexcept {
+    auto it = mods_.find(std::string(mod_id));
+    return it == mods_.end() ? ModStatus::Unloaded : it->second.status;
+}
+
+bool ModVmPool::fuse_mod(std::string_view mod_id, ModStatus reason) noexcept {
+    auto it = mods_.find(std::string(mod_id));
+    if (it == mods_.end()) return false;
+    it->second.status = reason;
+    it->second.vm.reset();
+    if (!it->second.signed_path.empty()) {
+        vfs_.remove_overlay_file(it->second.signed_path);
+    }
+    return true;
 }
 
 } // namespace moonlite::script

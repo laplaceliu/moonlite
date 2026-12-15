@@ -1,6 +1,7 @@
 #pragma once
 
 #include "moonlite/core/error.hpp"
+#include "moonlite/platform/host_protocol.hpp"
 
 #include <cstdint>
 #include <span>
@@ -159,8 +160,18 @@ public:
     void set_input_state(const InputSnapshot& in) noexcept { input_ = in; }
     void set_gamepad_state(const RawGamepadState& pad) noexcept { gamepad_ = pad; }
 
+    // ---- Host Protocol v1 (standardized postMessage storefront SDK) ----
+    void configure_protocol(std::string_view app_id, std::string_view session_id) noexcept;
+    void send_host_hello() noexcept;
+    const std::vector<std::string>& sent_messages() const noexcept { return sent_messages_; }
+    void clear_sent_messages() noexcept { sent_messages_.clear(); }
+    void inject_host_message(std::string_view json) noexcept;
+    bool take_host_response(uint32_t id, HostProtocolEnvelope& out) noexcept;
+    uint32_t protocol_version() const noexcept { return HostProtocolV1::kVersion; }
+
 private:
-    void post_host_event(std::string_view type, std::string_view json_payload) const noexcept;
+    void post_host_message(std::string_view json) noexcept;
+    uint32_t send_request(std::string_view method, std::string_view params) noexcept;
 
     ViewportConfig cfg_;
     bool quit_requested_{false};
@@ -169,6 +180,11 @@ private:
     InputSnapshot input_{};
     RawGamepadState gamepad_{};
     std::vector<std::pair<std::string, std::vector<std::byte>>> local_cache_;
+    std::string app_id_{"moonlite-app"};
+    std::string session_id_{"local-session"};
+    uint32_t next_request_id_{1};
+    std::vector<std::string> sent_messages_;
+    std::vector<HostProtocolEnvelope> responses_;
 };
 
 #if MOONLITE_ENABLE_SDL3

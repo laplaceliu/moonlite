@@ -4,6 +4,7 @@ add_executable(moonlite_tests
 
 target_link_libraries(moonlite_tests PRIVATE
     moonlite_runtime
+    moonlite_net
     Luau.VM
 )
 

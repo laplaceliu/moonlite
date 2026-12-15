@@ -9,6 +9,8 @@
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
 #include "moonlite/navmesh/navmesh.hpp"
+#include "moonlite/net/net.hpp"
+#include "moonlite/platform/host_protocol.hpp"
 #include "moonlite/render/font_atlas.hpp"
 #include "moonlite/render/generated_shaders.hpp"
 #include "moonlite/render/ktx2_asset.hpp"
@@ -3334,6 +3336,337 @@ void test_m4_navmesh_debugger_and_profiler() {
     std::printf("  Profiler/flame    : hook-sampled flame graph + frame percentiles + UI panel + engine ticks\n");
 }
 
+// ---- M5: Host Protocol v1 + 16-player netcode (prediction/interpolation) + signed UGC mods ----
+void test_m5_host_protocol_netcode_and_mods() {
+    using namespace moonlite;
+    std::printf("[Test] M5 Host Protocol v1 + 16-player netcode + signed UGC mod sandbox...\n");
+
+    // 1. Host Protocol v1: hello, cloud save, leaderboard, IAP, multiplayer envelopes + base64 + responses.
+    {
+        platform::WebPlatformHost web;
+        web.configure_protocol("core_breach", "session-42");
+        web.send_host_hello();
+        ML_CHECK(web.sent_messages().size() == 1);
+        auto hello = platform::HostProtocolV1::parse(web.sent_messages().back());
+        ML_CHECK(hello.has_value());
+        ML_CHECK(hello && hello->version == 1 && hello->type == "event" && hello->method == "host.hello");
+        ML_CHECK(hello && hello->payload_json.find("core_breach") != std::string::npos);
+        ML_CHECK(hello && hello->payload_json.find("webtransport") != std::string::npos);
+        ML_CHECK(hello && hello->payload_json.find("cloud_save") != std::string::npos);
+        web.clear_sent_messages();
+
+        std::vector<std::byte> save = {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+        ML_CHECK(web.write_cloud_save("slot1", save).has_value());
+        auto read_back = web.read_cloud_save("slot1");
+        ML_CHECK(read_back.has_value() && *read_back == save);
+        ML_CHECK(web.submit_leaderboard("weekly", 1337).has_value());
+        auto iap = web.purchase_iap("starter_pack");
+        ML_CHECK(iap.has_value() && *iap);
+        std::vector<std::byte> relay = {std::byte{9}, std::byte{8}, std::byte{7}};
+        ML_CHECK(web.send_multiplayer_message("state", relay).has_value());
+
+        const auto& msgs = web.sent_messages();
+        ML_CHECK(msgs.size() == 4);
+        auto save_msg = platform::HostProtocolV1::parse(msgs[0]);
+        auto board_msg = platform::HostProtocolV1::parse(msgs[1]);
+        auto iap_msg = platform::HostProtocolV1::parse(msgs[2]);
+        auto net_msg = platform::HostProtocolV1::parse(msgs[3]);
+        ML_CHECK(save_msg && save_msg->type == "request" && save_msg->method == "host.cloudSave.write");
+        ML_CHECK(save_msg && save_msg->id == 1 && save_msg->payload_json.find("AQIDBA==") != std::string::npos);
+        ML_CHECK(board_msg && board_msg->method == "host.leaderboard.submit" &&
+                 board_msg->payload_json.find("1337") != std::string::npos);
+        ML_CHECK(iap_msg && iap_msg->method == "host.iap.purchase" &&
+                 iap_msg->payload_json.find("starter_pack") != std::string::npos);
+        ML_CHECK(net_msg && net_msg->method == "host.multiplayer.send" &&
+                 net_msg->payload_json.find("CQgH") != std::string::npos);
+        ML_CHECK(platform::HostProtocolV1::base64_encode(save) == "AQIDBA==");
+        auto decoded = platform::HostProtocolV1::base64_decode("AQIDBA==");
+        ML_CHECK(decoded.has_value() && *decoded == save);
+        ML_CHECK(!platform::HostProtocolV1::base64_decode("!!bad").has_value());
+
+        const std::string resp = platform::HostProtocolV1::make_response(1, true, "{\"saved\":true}");
+        auto parsed_resp = platform::HostProtocolV1::parse_response(resp, 1);
+        ML_CHECK(parsed_resp.has_value() && parsed_resp->ok && parsed_resp->id == 1);
+        ML_CHECK(!platform::HostProtocolV1::parse_response(resp, 99).has_value());
+        web.inject_host_message(resp);
+        platform::HostProtocolEnvelope injected{};
+        ML_CHECK(web.take_host_response(1, injected));
+        ML_CHECK(injected.payload_json.find("saved") != std::string::npos);
+        ML_CHECK(web.protocol_version() == 1);
+    }
+
+    // 2. 16-player authoritative netcode over loopback transport.
+    {
+        using namespace net;
+        LoopbackNetwork hub;
+        auto server_transport = hub.create_endpoint(0);
+        NetServer server(*server_transport);
+        ML_CHECK(server.start());
+
+        std::vector<std::unique_ptr<NetTransport>> transports;
+        std::vector<std::unique_ptr<NetClient>> clients;
+        for (uint64_t i = 1; i <= kMaxPlayers; ++i) {
+            transports.push_back(hub.create_endpoint(i));
+            clients.push_back(std::make_unique<NetClient>(*transports.back()));
+            ML_CHECK(clients.back()->connect(0));
+        }
+        server.poll_inputs(); // process 16 hellos, send welcomes
+        for (auto& c : clients) c->poll();
+        ML_CHECK(server.players().size() == kMaxPlayers);
+
+        for (size_t i = 0; i < clients.size(); ++i) {
+            NetInput in{};
+            in.dt = 1.0f / 60.0f;
+            in.move_x = 1.0f;
+            ML_CHECK(clients[i]->send_input(in));
+            ML_CHECK(clients[i]->predicted_local().position.x > 0.0f);
+        }
+        server.tick(1.0f / 60.0f);
+        ML_CHECK(server.players().size() == kMaxPlayers);
+        for (auto& c : clients) c->poll();
+        for (size_t i = 0; i < clients.size(); ++i) {
+            const NetSnapshot* snap = clients[i]->latest_snapshot();
+            ML_CHECK(snap != nullptr && snap->players.size() == kMaxPlayers);
+            ML_CHECK(clients[i]->last_ack_seq() == 1);
+            ML_CHECK(clients[i]->pending_input_count() == 0);
+            ML_CHECK(clients[i]->predicted_local().position.x > 0.0f);
+        }
+
+        // 17th peer is rejected without disturbing the 16 active players.
+        auto extra_transport = hub.create_endpoint(17);
+        NetClient extra(*extra_transport);
+        ML_CHECK(extra.connect(0));
+        NetInput extra_in{};
+        extra_in.move_x = 1.0f;
+        (void)extra.send_input(extra_in);
+        server.poll_inputs();
+        ML_CHECK(server.rejected_peers() == 1);
+        ML_CHECK(server.players().size() == kMaxPlayers);
+    }
+
+    // 3. Client-side prediction, server reconciliation and snapshot interpolation.
+    {
+        using namespace net;
+        LoopbackNetwork hub;
+        auto server_transport = hub.create_endpoint(0);
+        NetServer server(*server_transport);
+        ML_CHECK(server.start());
+        auto client_transport = hub.create_endpoint(3);
+        NetClient client(*client_transport);
+        ML_CHECK(client.connect(0));
+        server.poll_inputs();
+        client.poll();
+
+        NetInput in1{};
+        in1.dt = 1.0f / 60.0f;
+        in1.move_x = 1.0f;
+        ML_CHECK(client.send_input(in1));
+        NetInput in2 = in1;
+        ML_CHECK(client.send_input(in2));
+        ML_CHECK(client.pending_input_count() == 2);
+        const float predicted_x = client.predicted_local().position.x;
+        ML_CHECK(std::fabs(predicted_x - (2.0f * kPlayerSpeed / 60.0f)) < 1e-4f);
+
+        // Authoritative snapshot acknowledges only seq 1 and corrects position to x=10.
+        NetSnapshot correction{};
+        correction.tick = 7;
+        correction.server_time_ms = 1000;
+        PlayerState authoritative{};
+        authoritative.peer_id = 3;
+        authoritative.position = {10.0f, 0.0f, 0.0f};
+        authoritative.last_input_seq = 1;
+        correction.players.push_back(authoritative);
+        client.apply_snapshot(correction);
+        ML_CHECK(client.last_ack_seq() == 1);
+        ML_CHECK(client.pending_input_count() == 1); // seq 2 replayed on top of authoritative state
+        ML_CHECK(std::fabs(client.predicted_local().position.x - (10.0f + kPlayerSpeed / 60.0f)) < 1e-4f);
+
+        // Remote snapshot interpolation between t=2000 (x=0) and t=2100 (x=2).
+        NetSnapshot a{};
+        a.tick = 20;
+        a.server_time_ms = 2000;
+        PlayerState remote_a{};
+        remote_a.peer_id = 99;
+        remote_a.position = {0.0f, 0.0f, 0.0f};
+        a.players.push_back(remote_a);
+        NetSnapshot b = a;
+        b.tick = 26;
+        b.server_time_ms = 2100;
+        b.players[0].position = {2.0f, 0.0f, 0.0f};
+        client.apply_snapshot(a);
+        client.apply_snapshot(b);
+        Vec3 sampled{};
+        ML_CHECK(client.sample_remote(99, 2050, 0, sampled));
+        ML_CHECK(std::fabs(sampled.x - 1.0f) < 1e-4f);
+        ML_CHECK(client.sample_remote(99, 2100, 100, sampled));
+        ML_CHECK(std::fabs(sampled.x - 0.0f) < 1e-4f);
+        ML_CHECK(client.sample_remote(99, 3000, 0, sampled));
+        ML_CHECK(std::fabs(sampled.x - 2.0f) < 1e-4f);
+    }
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    // 3b. Native LAN UDP transport loopback smoke: packet delivery both directions.
+    {
+        using namespace net;
+        UdpTransport server_link(true);
+        ML_CHECK(server_link.start_server(0));
+        const uint16_t port = server_link.bound_port();
+        ML_CHECK(port != 0);
+        UdpTransport client_link(false, 1);
+        ML_CHECK(client_link.connect("udp://127.0.0.1:" + std::to_string(port)));
+        std::vector<std::byte> ping = {std::byte{0x11}, std::byte{0x22}, std::byte{0x33}};
+        ML_CHECK(client_link.send(0, ping, true));
+        NetPacket got{};
+        bool got_ping = false;
+        for (int tries = 0; tries < 200 && !got_ping; ++tries) {
+            std::vector<NetPacket> pkts;
+            server_link.poll(pkts);
+            if (!pkts.empty()) {
+                got = std::move(pkts.front());
+                got_ping = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ML_CHECK(got_ping);
+        ML_CHECK(got.from == 1);
+        ML_CHECK(got.data == ping);
+        std::vector<std::byte> pong = {std::byte{0xAA}, std::byte{0xBB}};
+        ML_CHECK(server_link.send(got.from, pong, false));
+        bool got_pong = false;
+        for (int tries = 0; tries < 200 && !got_pong; ++tries) {
+            std::vector<NetPacket> pkts;
+            client_link.poll(pkts);
+            if (!pkts.empty()) {
+                ML_CHECK(pkts.front().data == pong);
+                got_pong = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ML_CHECK(got_pong);
+    }
+#endif
+
+    // 4. Signed UGC mod sandbox + memory/CPU circuit breakers (MLSG + ModVmPool).
+    {
+        EcsWorld mod_world;
+        Vfs mod_vfs;
+        script::ModVmPool pool(mod_world, mod_vfs);
+        const Hash256 key = blake3_256("moonlite-m5-mod-signing-key");
+        auto compile_sign = [&](std::string_view src) {
+            auto bc = script::LuauVm::compile_source(src, 1);
+            ML_CHECK(bc.has_value());
+            if (!bc) return std::vector<std::byte>{};
+            return script::LuauVm::sign_bytecode(key, *bc);
+        };
+
+        const char* good_src =
+            "local M = {}\n"
+            "function M.on_init() persistent.mod_loaded = true end\n"
+            "function M.on_update(dt) persistent.ticks = (persistent.ticks or 0) + 1 end\n"
+            "return M\n";
+        auto signed_good = compile_sign(good_src);
+        ML_CHECK(!signed_good.empty());
+        auto loaded = pool.load_signed_mod("mod_good", signed_good, script::ModLimits{2ULL * 1024 * 1024, 5.0}, key);
+        ML_CHECK(loaded.has_value());
+        ML_CHECK(pool.mod_status("mod_good") == script::ModStatus::Loaded);
+        ML_CHECK(pool.active_mod_count() == 1);
+        auto tick_ok = pool.tick_mod("mod_good", 1.0 / 60.0);
+        ML_CHECK(tick_ok.status == script::ModStatus::Loaded && tick_ok.executed);
+        auto* good_vm = pool.find_mod("mod_good");
+        ML_CHECK(good_vm != nullptr);
+        if (good_vm) {
+            ML_CHECK(good_vm->exec_source("assert(moonlite.cloud_save == nil and moonlite.leaderboard == nil and "
+                                          "moonlite.iap == nil and moonlite.multiplayer == nil)", "mod_caps").has_value());
+            ML_CHECK(good_vm->exec_source("assert(persistent.mod_loaded == true and persistent.ticks == 1)",
+                                          "mod_tick_check").has_value());
+        }
+
+        // Tampered payload and wrong signing key are rejected before VM creation.
+        auto tampered = signed_good;
+        tampered.back() ^= std::byte{0xFF};
+        auto bad = pool.load_signed_mod("mod_bad", tampered, script::ModLimits{}, key);
+        ML_CHECK(!bad.has_value());
+        ML_CHECK(pool.mod_status("mod_bad") == script::ModStatus::SignatureRejected);
+        auto wrong_key = pool.load_signed_mod("mod_bad2", signed_good, script::ModLimits{},
+                                              blake3_256("wrong-signing-key"));
+        ML_CHECK(!wrong_key.has_value());
+        ML_CHECK(pool.mod_status("mod_bad2") == script::ModStatus::SignatureRejected);
+        ML_CHECK(pool.active_mod_count() == 1);
+
+        // Memory limit fuse.
+        const char* mem_src =
+            "local M = {}\n"
+            "function M.on_update()\n"
+            "    local t = {}\n"
+            "    for i = 1, 20000 do t[i] = string.rep('x', 1024) end\n"
+            "end\n"
+            "return M\n";
+        auto signed_mem = compile_sign(mem_src);
+        ML_CHECK(pool.load_signed_mod("mod_mem", signed_mem, script::ModLimits{1024ULL * 1024, 50.0}, key).has_value());
+        auto mem_res = pool.tick_mod("mod_mem", 1.0 / 60.0, 100.0);
+        ML_CHECK(mem_res.status == script::ModStatus::FusedMemory);
+        ML_CHECK(mem_res.error_code == ErrorCode::ScriptMemoryLimit);
+        ML_CHECK(pool.mod_status("mod_mem") == script::ModStatus::FusedMemory);
+        ML_CHECK(pool.active_mod_count() == 1);
+        auto mem_again = pool.tick_mod("mod_mem", 1.0 / 60.0, 100.0);
+        ML_CHECK(!mem_again.executed && mem_again.status == script::ModStatus::FusedMemory);
+
+        // CPU watchdog fuse on an infinite loop.
+        const char* cpu_src =
+            "local M = {}\n"
+            "function M.on_update()\n"
+            "    local x = 0\n"
+            "    while true do x = x + 1 end\n"
+            "end\n"
+            "return M\n";
+        auto signed_cpu = compile_sign(cpu_src);
+        ML_CHECK(pool.load_signed_mod("mod_cpu", signed_cpu, script::ModLimits{2ULL * 1024 * 1024, 2.0}, key).has_value());
+        auto cpu_res = pool.tick_mod("mod_cpu", 1.0 / 60.0, 2.0);
+        ML_CHECK(cpu_res.status == script::ModStatus::FusedCpu);
+        ML_CHECK(cpu_res.error_code == ErrorCode::ScriptTimeout);
+        ML_CHECK(pool.mod_status("mod_cpu") == script::ModStatus::FusedCpu);
+        ML_CHECK(pool.active_mod_count() == 1);
+        pool.unload_mod("mod_good");
+        ML_CHECK(pool.active_mod_count() == 0);
+        ML_CHECK(pool.mod_status("mod_good") == script::ModStatus::Unloaded);
+    }
+
+    // 5. Store launch sample #2: pure-Luau multiplayer-capable Relay Arena boots and simulates.
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = find_repo_root();
+        ML_CHECK(!root.empty());
+        if (!root.empty()) {
+            const fs::path sample = root / "samples" / "relay_arena_luau";
+            ML_CHECK(fs::exists(sample / "scripts" / "main.luau"));
+            platform::HeadlessPlatformHost host;
+            EngineConfig cfg;
+            cfg.enable_webgpu = false;
+            cfg.dev_flags.push_back({"autoplay", "1"});
+            MoonLiteEngine engine(host, cfg);
+            ML_CHECK(engine.initialize().has_value());
+            engine.luau().grant_capability("cloud_save", true);
+            engine.luau().grant_capability("leaderboard", true);
+            engine.luau().grant_capability("iap", true);
+            engine.luau().grant_capability("multiplayer", true);
+            ML_CHECK(engine.boot_project_dir(sample.string(), "main").has_value());
+            for (int f = 0; f < 60; ++f) engine.tick(1.0 / 60.0);
+            auto check = engine.luau().exec_source(
+                "assert(persistent.relay_ticks == 60, 'relay update ticks')\n"
+                "assert(persistent.relay_goal >= 1, 'autoplay scored a goal')\n",
+                "relay_sample_check");
+            ML_CHECK(check.has_value());
+        }
+    }
+
+    std::printf("  Host Protocol v1  : hello/cloud/leaderboard/IAP/multiplayer envelopes + base64 + responses\n");
+    std::printf("  Netcode           : 16 peers, 17th rejected, prediction/reconciliation + snapshot interpolation\n");
+    std::printf("  UGC mods          : MLSG signature gate + memory fuse + CPU watchdog fuse + no capabilities\n");
+    std::printf("  Store samples     : Core Breach + Relay Arena pure-Luau multiplayer boot verified\n");
+}
+
 #if MOONLITE_HAS_FORGE_LIB
 void test_m1_luau_lsp_scaffold() {
     using namespace moonlite;
@@ -3631,6 +3964,7 @@ int main() {
 #if MOONLITE_HAS_FORGE_LIB
     test_m4_forge_editor();
 #endif
+    test_m5_host_protocol_netcode_and_mods();
     run_benchmarks();
 
     if (g_failures > 0) {

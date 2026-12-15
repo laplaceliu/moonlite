@@ -1,5 +1,6 @@
 add_library(moonlite_platform STATIC
     src/platform_host.cpp
+    src/host_protocol.cpp
     src/sdl_platform_host.cpp
     src/input_actions.cpp
 )

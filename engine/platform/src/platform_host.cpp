@@ -12,6 +12,26 @@
 
 namespace moonlite::platform {
 
+namespace {
+
+std::string json_quote(std::string_view in) {
+    std::string out = "\"";
+    for (char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out.push_back(c); break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+} // namespace
+
 VoidResult HeadlessPlatformHost::write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept {
     for (auto& kv : cloud_saves_) {
         if (kv.first == key) {
@@ -32,19 +52,55 @@ Result<std::vector<std::byte>> HeadlessPlatformHost::read_cloud_save(std::string
     return make_error(ErrorCode::NotFound, "cloud save key not found");
 }
 
-void WebPlatformHost::post_host_event(std::string_view type, std::string_view json_payload) const noexcept {
+void WebPlatformHost::post_host_message(std::string_view json) noexcept {
+    const std::string payload(json);
+    sent_messages_.push_back(payload);
 #if defined(__EMSCRIPTEN__)
-    const std::string t(type);
-    const std::string p(json_payload);
     EM_ASM({
         if (typeof window !== 'undefined' && window.parent && window.parent.postMessage) {
-            window.parent.postMessage({ source: 'moonlite-engine', type: UTF8ToString($0), payload: UTF8ToString($1) }, '*');
+            try {
+                window.parent.postMessage(JSON.parse(UTF8ToString($0)), '*');
+            } catch (e) {}
         }
-    }, t.c_str(), p.c_str());
+    }, payload.c_str());
 #else
-    (void)type;
-    (void)json_payload;
+    (void)json;
 #endif
+}
+
+uint32_t WebPlatformHost::send_request(std::string_view method, std::string_view params) noexcept {
+    const uint32_t id = next_request_id_++;
+    const std::string msg = HostProtocolV1::make_request(id, method, params, app_id_);
+    post_host_message(msg);
+    return id;
+}
+
+void WebPlatformHost::configure_protocol(std::string_view app_id, std::string_view session_id) noexcept {
+    if (!app_id.empty()) app_id_ = std::string(app_id);
+    if (!session_id.empty()) session_id_ = std::string(session_id);
+}
+
+void WebPlatformHost::send_host_hello() noexcept {
+    post_host_message(HostProtocolV1::make_hello(app_id_, session_id_));
+}
+
+void WebPlatformHost::inject_host_message(std::string_view json) noexcept {
+    auto env = HostProtocolV1::parse(json);
+    if (!env) return;
+    if (env->type == "response") {
+        responses_.push_back(std::move(*env));
+    }
+}
+
+bool WebPlatformHost::take_host_response(uint32_t id, HostProtocolEnvelope& out) noexcept {
+    for (auto it = responses_.begin(); it != responses_.end(); ++it) {
+        if (it->id == id) {
+            out = std::move(*it);
+            responses_.erase(it);
+            return true;
+        }
+    }
+    return false;
 }
 
 #if defined(__EMSCRIPTEN__)
@@ -230,19 +286,25 @@ bool WebPlatformHost::poll_events() noexcept {
 }
 
 void WebPlatformHost::on_graphics_reset(uint32_t new_generation) noexcept {
-    post_host_event("onGraphicsReset", "{\"generation\":" + std::to_string(new_generation) + "}");
+    const std::string params = "{\"generation\":" + std::to_string(new_generation) + "}";
+    post_host_message(HostProtocolV1::make_event("host.graphicsReset", params, app_id_));
 }
 
 VoidResult WebPlatformHost::write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept {
+    bool replaced = false;
     for (auto& kv : local_cache_) {
         if (kv.first == key) {
             kv.second.assign(data.begin(), data.end());
-            post_host_event("cloud_save.write", std::string(key));
-            return {};
+            replaced = true;
+            break;
         }
     }
-    local_cache_.emplace_back(std::string(key), std::vector<std::byte>(data.begin(), data.end()));
-    post_host_event("cloud_save.write", std::string(key));
+    if (!replaced) {
+        local_cache_.emplace_back(std::string(key), std::vector<std::byte>(data.begin(), data.end()));
+    }
+    const std::string params = "{\"key\":" + json_quote(key) +
+                               ",\"data\":\"" + HostProtocolV1::base64_encode(data) + "\"}";
+    (void)send_request("host.cloudSave.write", params);
     return {};
 }
 
@@ -250,24 +312,29 @@ Result<std::vector<std::byte>> WebPlatformHost::read_cloud_save(std::string_view
     for (const auto& kv : local_cache_) {
         if (kv.first == key) return kv.second;
     }
+    const std::string params = "{\"key\":" + json_quote(key) + "}";
+    (void)send_request("host.cloudSave.read", params);
     return make_error(ErrorCode::NotFound, "cloud save key missing");
 }
 
 VoidResult WebPlatformHost::submit_leaderboard(std::string_view board, int64_t score) noexcept {
-    post_host_event("leaderboard.submit",
-                    "{\"board\":\"" + std::string(board) + "\",\"score\":" + std::to_string(score) + "}");
+    const std::string params = "{\"board\":" + json_quote(board) +
+                               ",\"score\":" + std::to_string(score) + "}";
+    (void)send_request("host.leaderboard.submit", params);
     return {};
 }
 
 Result<bool> WebPlatformHost::purchase_iap(std::string_view product_id) noexcept {
-    post_host_event("iap.purchase", "{\"product\":\"" + std::string(product_id) + "\"}");
+    const std::string params = "{\"product\":" + json_quote(product_id) + "}";
+    (void)send_request("host.iap.purchase", params);
     return true;
 }
 
 VoidResult WebPlatformHost::send_multiplayer_message(std::string_view channel,
                                                      std::span<const std::byte> payload) noexcept {
-    post_host_event("multiplayer.send",
-                    "{\"channel\":\"" + std::string(channel) + "\",\"bytes\":" + std::to_string(payload.size()) + "}");
+    const std::string params = "{\"channel\":" + json_quote(channel) +
+                               ",\"data\":\"" + HostProtocolV1::base64_encode(payload) + "\"}";
+    (void)send_request("host.multiplayer.send", params);
     return {};
 }
 
