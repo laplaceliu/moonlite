@@ -1,10 +1,6 @@
 #include "asset_importer.hpp"
 #include "daemon.hpp"
 #include "daemon_ws.hpp"
-#if defined(MOONLITE_HAS_EDITOR_HARNESS) && MOONLITE_HAS_EDITOR_HARNESS
-#include "editor_app.hpp"
-#endif
-#include "hot_reload_ws.hpp"
 #include "scene_editor.hpp"
 #include "project_scaffold.hpp"
 #include "scene_text.hpp"
@@ -65,13 +61,11 @@ void print_usage() {
         "  forge pack <input_dir> <out.gpak> [entry_module]\n"
         "  forge publish <project_dir> <out_dir> [entry_module]\n"
         "  forge inspect <file.gpak>\n"
-        "  forge watch <project_dir> [port]   (DEPRECATED legacy binary hot reload; use forge daemon)\n"
         "  forge daemon [--workspace dir] [--transport stdio|ws] [--port N]   (JSON-RPC asset/shader/watch daemon)\n"
         "  forge scene-build <in.scene.txt> <out.scene>\n"
         "  forge sign-mod <in.luau> <out.mlmod> <signing_key>   (MLSG signed UGC bytecode)\n"
         "  forge debug <project_dir> <module> [--fn on_update] [--break line]...\n"
-        "  forge new <project_dir> [--name Title] [--entry main]   (VS Code luau-lsp scaffold)\n"
-        "  forge editor <project_dir> [--scene path] [--frames N]   (DEPRECATED headless smoke; use MoonLite Studio; harness via MOONLITE_BUILD_EDITOR_HARNESS=ON)\n"
+        "  forge new <project_dir> [--name Title] [--entry main]   (MoonLite Studio Luau scaffold)\n"
         "  forge dap <project_dir> <module> [--fn on_update] [--dt 0.0166667]   (DAP over stdio)\n");
 }
 
@@ -343,27 +337,6 @@ int main(int argc, char** argv) {
         return moonlite::forge::run_stdio_daemon(workspace);
     }
 
-    if (cmd == "watch" && argc >= 3) {
-        std::fprintf(stderr, "forge watch is deprecated: migrate to `forge daemon` (watch.start/watch.changed).\n");
-        const uint16_t port = (argc >= 4) ? static_cast<uint16_t>(std::strtoul(argv[3], nullptr, 10)) : 9455;
-        moonlite::forge::HotReloadWsServer server;
-        if (auto r = server.start(argv[2], port); !r) {
-            std::fprintf(stderr, "Failed to start WebSocket watch server\n");
-            return 1;
-        }
-        std::printf("MoonLite Forge WebSocket Hot-Reload listening on ws://127.0.0.1:%u watching %s\n",
-                    server.bound_port(), argv[2]);
-        std::printf("Assets: .luau (bytecode), .scene, .mat, .slang (slangc: %s)\n", server.slangc().c_str());
-        while (server.is_running()) {
-            const uint32_t pushed = server.poll_once_and_broadcast();
-            if (pushed > 0) {
-                std::printf("Pushed %u hot-reloaded asset(s)\n", pushed);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        return 0;
-    }
-
     if (cmd == "sign-mod" && argc >= 5) {
         std::vector<std::byte> source_bytes;
         if (!read_file_bytes(argv[2], source_bytes)) {
@@ -385,89 +358,6 @@ int main(int argc, char** argv) {
         }
         std::printf("Signed mod %s -> %s (%zu bytes, MLSG)\n", argv[2], argv[3], signed_packet.size());
         return 0;
-    }
-
-    if (cmd == "editor" && argc >= 3) {
-        std::fprintf(stderr, "forge editor is deprecated: MoonLite Studio drives the viewport through moonlite_studio.wasm.\n");
-#if defined(MOONLITE_HAS_EDITOR_HARNESS) && MOONLITE_HAS_EDITOR_HARNESS
-        moonlite::forge::EditorOptions opts;
-        opts.project_dir = argv[2];
-        for (int i = 3; i < argc; ++i) {
-            if (std::strcmp(argv[i], "--sdl") == 0) {
-                opts.use_sdl = true;
-            } else if (std::strcmp(argv[i], "--no-gpu") == 0) {
-                opts.enable_webgpu = false;
-            } else if (std::strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
-                opts.scene_path = argv[++i];
-            } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-                opts.max_frames = std::atoi(argv[++i]);
-            } else {
-                print_usage();
-                return 1;
-            }
-        }
-        moonlite::forge::EditorApp app;
-        if (auto r = app.initialize(std::move(opts)); !r) {
-            std::fprintf(stderr, "Editor init failed: %.*s\n",
-                         static_cast<int>(r.error().message.size()), r.error().message.data());
-            return 1;
-        }
-        int frames = 0;
-        const int limit = app.options().max_frames;
-        while (app.poll_events()) {
-            app.frame(1.0 / 60.0);
-            ++frames;
-            if (limit > 0 && frames >= limit) break;
-        }
-        std::printf("Forge editor session finished: frames=%d entities=%zu scene='%s' host=%.*s\n",
-                    frames, app.editor().hierarchy().size(), app.scene_path().c_str(),
-                    static_cast<int>(app.host().host_name().size()), app.host().host_name().data());
-        return 0;
-#else
-        const std::string project_dir = argv[2];
-        std::string scene_path = "scenes/main.scene";
-        int max_frames = 1;
-        for (int i = 3; i < argc; ++i) {
-            if (std::strcmp(argv[i], "--sdl") == 0 || std::strcmp(argv[i], "--no-gpu") == 0) {
-                continue; // headless mode ignores presentation/GPU flags
-            } else if (std::strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
-                scene_path = argv[++i];
-            } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-                max_frames = std::atoi(argv[++i]);
-            } else {
-                print_usage();
-                return 1;
-            }
-        }
-        moonlite::Vfs vfs;
-        vfs.mount_host_root(project_dir);
-        moonlite::EcsWorld world;
-        moonlite::editor::EditorSession session(world);
-        bool loaded = false;
-        if (auto bytes = vfs.read_file(scene_path)) {
-            if (auto asset = moonlite::SceneAsset::deserialize_binary(*bytes)) {
-                session.load_scene(moonlite::editor::SceneDocument::from_scene_asset(*asset));
-                loaded = true;
-            }
-        }
-        if (!loaded) {
-            (void)session.create_entity(
-                "Cube", moonlite::Transform{{0.0f, 1.0f, 0.0f}, moonlite::Quat::identity(), {1.0f, 1.0f, 1.0f}, 1});
-        }
-        const int limit = max_frames > 0 ? max_frames : 1;
-        for (int i = 0; i < limit; ++i) {
-            world.flush_commands();
-        }
-        auto snapshot = session.capture_scene("HeadlessSmoke");
-        auto snapshot_bytes = snapshot.serialize();
-        if (!snapshot_bytes) {
-            std::fprintf(stderr, "Headless editor snapshot failed\n");
-            return 1;
-        }
-        std::printf("Forge headless editor finished: frames=%d entities=%zu scene='%s' loaded=%d\n",
-                    limit, session.hierarchy().size(), scene_path.c_str(), loaded ? 1 : 0);
-        return 0;
-#endif
     }
 
     if (cmd == "debug" && argc >= 4) {

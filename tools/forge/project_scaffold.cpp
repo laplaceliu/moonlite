@@ -26,7 +26,7 @@ std::string main_luau(std::string_view title) {
     std::string s;
     s += "-- " + std::string(title) + " - MoonLite Luau project.\n";
     s += "-- Run with:  moonlite_app_runner . --frames 600\n";
-    s += "-- Watch with: forge watch .   (scripts, scenes, materials and shaders hot-reload)\n";
+    s += "-- Open this project in MoonLite Studio for live edit/debug and hot reload.\n";
     s += "\n";
     s += "local M = {}\n";
     s += "\n";
