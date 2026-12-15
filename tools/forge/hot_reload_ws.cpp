@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 
@@ -150,11 +151,53 @@ bool read_luau_file(const std::filesystem::path& p, std::string& out) noexcept {
     return ok;
 }
 
+bool read_file_bytes(const std::filesystem::path& p, std::vector<std::byte>& out) noexcept {
+    std::FILE* f = std::fopen(p.string().c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::rewind(f);
+    if (sz < 0) { std::fclose(f); return false; }
+    out.resize(static_cast<size_t>(sz));
+    const bool ok = (sz == 0) || std::fread(out.data(), 1, static_cast<size_t>(sz), f) == static_cast<size_t>(sz);
+    std::fclose(f);
+    return ok;
+}
+
+// Entry point selection mirrors cmake/slang_to_header.py so hot-reloaded WGSL matches the
+// pipelines compiled into the shipping build.
+const char* shader_entry_for(std::string_view stem) noexcept {
+    if (stem == "gpu_cull" || stem == "cluster_light" || stem == "hiz_downsample" ||
+        stem == "gpu_particles_sim" || stem == "gpu_swarm_sim" || stem == "gpu_bullets_sim" ||
+        stem == "gpu_foliage_cull" || stem == "gpu_cloth_sim") {
+        return "cs_main";
+    }
+    if (stem == "depth_prepass") return "vs_main";
+    return nullptr; // slangc emits every entry point
+}
+
+bool compile_slang_to_wgsl(const std::filesystem::path& src, const std::string& slangc,
+                           std::vector<std::byte>& out) noexcept {
+    const std::string stem = src.stem().string();
+    const auto tmp = std::filesystem::temp_directory_path() / ("moonlite_hr_" + stem + ".wgsl");
+    std::string cmd = "\"" + slangc + "\" \"" + src.string() + "\" -target wgsl -matrix-layout-column-major";
+    if (const char* entry = shader_entry_for(stem)) {
+        cmd += " -entry ";
+        cmd += entry;
+    }
+    cmd += " -o \"" + tmp.string() + "\" > /dev/null 2>&1";
+    if (std::system(cmd.c_str()) != 0) return false;
+    const bool ok = read_file_bytes(tmp, out);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    return ok && !out.empty();
+}
+
 } // namespace
 
 std::vector<std::byte> HotReloadPacket::encode() const noexcept {
     std::vector<std::byte> out;
-    out.reserve(10 + module_name.size() + bytecode.size());
+    out.reserve(11 + path.size() + payload.size());
     auto write_u16 = [&](uint16_t v) {
         out.push_back(static_cast<std::byte>(v & 0xFF));
         out.push_back(static_cast<std::byte>((v >> 8) & 0xFF));
@@ -162,12 +205,13 @@ std::vector<std::byte> HotReloadPacket::encode() const noexcept {
     auto write_u32 = [&](uint32_t v) {
         for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFF));
     };
-    write_u32(kMagic);
-    write_u16(static_cast<uint16_t>(module_name.size()));
-    const auto mb = std::as_bytes(std::span{module_name.data(), module_name.size()});
-    out.insert(out.end(), mb.begin(), mb.end());
-    write_u32(static_cast<uint32_t>(bytecode.size()));
-    out.insert(out.end(), bytecode.begin(), bytecode.end());
+    write_u32(kMagicV2);
+    out.push_back(static_cast<std::byte>(static_cast<uint8_t>(kind)));
+    write_u16(static_cast<uint16_t>(path.size()));
+    const auto pb = std::as_bytes(std::span{path.data(), path.size()});
+    out.insert(out.end(), pb.begin(), pb.end());
+    write_u32(static_cast<uint32_t>(payload.size()));
+    out.insert(out.end(), payload.begin(), payload.end());
     return out;
 }
 
@@ -180,15 +224,35 @@ Result<HotReloadPacket> HotReloadPacket::decode(std::span<const std::byte> data)
         return uint32_t(uint8_t(data[off])) | (uint32_t(uint8_t(data[off + 1])) << 8) |
                (uint32_t(uint8_t(data[off + 2])) << 16) | (uint32_t(uint8_t(data[off + 3])) << 24);
     };
-    if (read_u32(0) != kMagic) return make_error(ErrorCode::InvalidFormat, "invalid MLHR magic");
+
+    const uint32_t magic = read_u32(0);
+    HotReloadPacket pkt;
+
+    if (magic == kMagicV2) {
+        // v2: magic + u8 kind + u16 path_len + path + u32 len + payload
+        const uint16_t plen = read_u16(5);
+        if (data.size() < 7 + size_t(plen) + 4) return make_error(ErrorCode::OutOfBounds, "path out of bounds");
+        pkt.kind = static_cast<HotReloadKind>(static_cast<uint8_t>(data[4]));
+        pkt.path.assign(reinterpret_cast<const char*>(data.data() + 7), plen);
+        const uint32_t blen = read_u32(7 + plen);
+        const size_t boff = 11 + plen;
+        if (blen > data.size() - boff) return make_error(ErrorCode::OutOfBounds, "payload out of bounds");
+        pkt.payload.assign(data.begin() + static_cast<ptrdiff_t>(boff),
+                            data.begin() + static_cast<ptrdiff_t>(boff + blen));
+        return pkt;
+    }
+
+    if (magic != kMagic) return make_error(ErrorCode::InvalidFormat, "invalid MLHR magic");
+
+    // v1 (script only): magic + u16 module_name_len + module_name + u32 len + bytecode
     const uint16_t nlen = read_u16(4);
     if (data.size() < 6 + size_t(nlen) + 4) return make_error(ErrorCode::OutOfBounds, "name out of bounds");
-    HotReloadPacket pkt;
-    pkt.module_name.assign(reinterpret_cast<const char*>(data.data() + 6), nlen);
+    pkt.kind = HotReloadKind::Script;
+    pkt.path.assign(reinterpret_cast<const char*>(data.data() + 6), nlen);
     const uint32_t blen = read_u32(6 + nlen);
     const size_t boff = 10 + nlen;
     if (blen > data.size() - boff) return make_error(ErrorCode::OutOfBounds, "bytecode out of bounds");
-    pkt.bytecode.assign(data.begin() + static_cast<ptrdiff_t>(boff),
+    pkt.payload.assign(data.begin() + static_cast<ptrdiff_t>(boff),
                         data.begin() + static_cast<ptrdiff_t>(boff + blen));
     return pkt;
 }
@@ -237,10 +301,16 @@ VoidResult HotReloadWsServer::start(std::string watch_dir, uint16_t port) noexce
     std::error_code ec;
     if (std::filesystem::exists(watch_dir_, ec)) {
         for (const auto& e : std::filesystem::recursive_directory_iterator(watch_dir_, ec)) {
-            if (e.is_regular_file(ec) && e.path().extension() == ".luau") {
-                mtimes_[e.path().string()] = e.last_write_time(ec);
-            }
+            if (!e.is_regular_file(ec)) continue;
+            const std::string ext = e.path().extension().string();
+            if (ext != ".luau" && ext != ".scene" && ext != ".mat" && ext != ".slang") continue;
+            mtimes_[e.path().string()] = e.last_write_time(ec);
         }
+    }
+
+    if (slangc_path_.empty()) {
+        if (const char* env = std::getenv("MOONLITE_SLANGC")) slangc_path_ = env;
+        else slangc_path_ = "slangc";
     }
 
     running_.store(true, std::memory_order_release);
@@ -335,26 +405,51 @@ uint32_t HotReloadWsServer::poll_once_and_broadcast() noexcept {
     if (!std::filesystem::exists(watch_dir_, ec)) return 0;
 
     for (const auto& e : std::filesystem::recursive_directory_iterator(watch_dir_, ec)) {
-        if (!e.is_regular_file(ec) || e.path().extension() != ".luau") continue;
+        if (!e.is_regular_file(ec)) continue;
+
+        const std::string ext = e.path().extension().string();
+        HotReloadKind kind = HotReloadKind::Script;
+        if (ext == ".luau") {
+            kind = HotReloadKind::Script;
+        } else if (ext == ".scene") {
+            kind = HotReloadKind::Scene;
+        } else if (ext == ".mat") {
+            kind = HotReloadKind::Material;
+        } else if (ext == ".slang") {
+            kind = HotReloadKind::Shader;
+        } else {
+            continue;
+        }
+
         const std::string pstr = e.path().string();
         const auto mtime = e.last_write_time(ec);
-        auto it = mtimes_.find(pstr);
-        if (it == mtimes_.end() || it->second != mtime) {
-            mtimes_[pstr] = mtime;
+        if (const auto it = mtimes_.find(pstr); it != mtimes_.end() && it->second == mtime) continue;
+        mtimes_[pstr] = mtime;
+
+        HotReloadPacket pkt;
+        pkt.kind = kind;
+        pkt.path = std::filesystem::relative(e.path(), watch_dir_, ec).generic_string();
+
+        if (kind == HotReloadKind::Script) {
             std::string src;
             if (!read_luau_file(e.path(), src)) continue;
             auto bc = script::LuauVm::compile_source(src, 1);
-            if (!bc) continue;
-
-            auto rel = std::filesystem::relative(e.path(), watch_dir_, ec).replace_extension("");
-            std::string mod_name = rel.generic_string();
-            if (mod_name.rfind("scripts/", 0) == 0) mod_name = mod_name.substr(8);
-
-            HotReloadPacket pkt{std::move(mod_name), std::move(*bc)};
-            const auto encoded = pkt.encode();
-            broadcast_binary(encoded);
-            ++pushed;
+            if (!bc) {
+                log_message(LogLevel::Error, "Forge", "hot-reload compile failed: " + pkt.path);
+                continue;
+            }
+            pkt.payload = std::move(*bc);
+        } else if (kind == HotReloadKind::Shader) {
+            if (!compile_slang_to_wgsl(e.path(), slangc_path_, pkt.payload)) {
+                log_message(LogLevel::Error, "Forge", "slangc failed for " + pkt.path);
+                continue;
+            }
+        } else {
+            if (!read_file_bytes(e.path(), pkt.payload) || pkt.payload.empty()) continue;
         }
+
+        broadcast_binary(pkt.encode());
+        ++pushed;
     }
     return pushed;
 }
@@ -470,10 +565,19 @@ Result<std::vector<HotReloadPacket>> HotReloadWsClient::poll_packets() noexcept 
 Result<uint32_t> HotReloadWsClient::poll_and_apply(MoonLiteEngine& engine) noexcept {
     auto pkts = poll_packets();
     if (!pkts) return std::unexpected(pkts.error());
+
+    static_assert(static_cast<uint8_t>(HotReloadKind::Script) == static_cast<uint8_t>(AssetKind::Script));
+    static_assert(static_cast<uint8_t>(HotReloadKind::Scene) == static_cast<uint8_t>(AssetKind::Scene));
+    static_assert(static_cast<uint8_t>(HotReloadKind::Material) == static_cast<uint8_t>(AssetKind::Material));
+    static_assert(static_cast<uint8_t>(HotReloadKind::Shader) == static_cast<uint8_t>(AssetKind::Shader));
+
     uint32_t applied = 0;
     for (auto& pkt : *pkts) {
-        if (auto r = engine.hot_reload_script(pkt.module_name, std::move(pkt.bytecode)); r) {
+        const auto kind = static_cast<AssetKind>(static_cast<uint8_t>(pkt.kind));
+        if (auto r = engine.hot_reload_asset(kind, pkt.path, pkt.payload); r) {
             ++applied;
+        } else {
+            log_message(LogLevel::Error, "Forge", "hot reload failed for " + pkt.path);
         }
     }
     return applied;

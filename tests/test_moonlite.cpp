@@ -7,6 +7,7 @@
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
 #include "moonlite/render/font_atlas.hpp"
+#include "moonlite/render/generated_shaders.hpp"
 #include "moonlite/render/ktx2_asset.hpp"
 #include "moonlite/render/mesh_asset.hpp"
 #include "moonlite/render/outdoor_systems.hpp"
@@ -567,6 +568,33 @@ void test_real_webgpu_slang_forward_plus() {
     auto pixels2 = rhi.readback_texture_rgba8(renderer.offscreen_color_target());
     ML_CHECK(pixels2.has_value());
     ML_CHECK((*pixels2)[mid + 0] > 30 || (*pixels2)[mid + 1] > 30 || (*pixels2)[mid + 2] > 30);
+
+    // M1-c: shader hot reload rebuilds the pipelines that consume the overridden WGSL
+    ML_CHECK(!renderer.has_shader_override("pbr_forward"));
+    ML_CHECK(!renderer.reload_shader(rhi, "not_a_shader", "@vertex fn vs_main() {}"));
+    ML_CHECK(!renderer.reload_shader(rhi, "pbr_forward", ""));
+
+    // A comment-only edit changes the pipeline state hash, so this really recompiles the shader
+    const std::string patched = std::string(render::shaders::kPbrForwardWgsl) + "\n// hot reload\n";
+    const auto sh0 = std::chrono::steady_clock::now();
+    ML_CHECK(renderer.reload_shader(rhi, "pbr_forward", patched));
+    const double shader_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - sh0).count();
+    std::printf("  Shader hot reload   : %.2f ms (target < 200 ms)\n", shader_ms);
+    ML_CHECK(shader_ms < 200.0);
+    ML_CHECK(renderer.has_shader_override("pbr_forward"));
+    ML_CHECK(renderer.shader_override_count() == 1);
+
+    // A broken edit must roll back to the last good source instead of wedging the renderer
+    ML_CHECK(!renderer.reload_shader(rhi, "pbr_forward", "this is definitely not wgsl"));
+    ML_CHECK(renderer.has_shader_override("pbr_forward"));
+    renderer.build_and_render(rhi, rg, world, transforms, cam, lights, 64, 64);
+    auto pixels3 = rhi.readback_texture_rgba8(renderer.offscreen_color_target());
+    ML_CHECK(pixels3.has_value());
+    ML_CHECK((*pixels3)[mid + 0] > 30 || (*pixels3)[mid + 1] > 30 || (*pixels3)[mid + 2] > 30);
+
+    renderer.clear_shader_overrides();
+    ML_CHECK(renderer.shader_override_count() == 0);
 }
 
 #if MOONLITE_HAS_FORGE_LIB
@@ -781,6 +809,216 @@ void test_forge_gltf_and_websocket_hot_reload() {
 
     std::filesystem::remove_all(tmp_dir, ec);
 }
+
+void test_m1_asset_hot_reload() {
+    using namespace moonlite;
+    std::printf("[Test] M1 full-asset hot reload (.luau/.scene/.mat over WebSocket, < 200 ms)...\n");
+
+    // 1. Packet v2 round-trip for every asset kind
+    const forge::HotReloadKind kinds[] = {
+        forge::HotReloadKind::Script, forge::HotReloadKind::Scene,
+        forge::HotReloadKind::Material, forge::HotReloadKind::Shader,
+    };
+    for (const auto kind : kinds) {
+        forge::HotReloadPacket pkt;
+        pkt.kind = kind;
+        pkt.path = "assets/thing.bin";
+        pkt.payload = {std::byte{1}, std::byte{2}, std::byte{3}};
+        auto dec = forge::HotReloadPacket::decode(pkt.encode());
+        ML_CHECK(dec.has_value());
+        if (dec) {
+            ML_CHECK(dec->kind == kind);
+            ML_CHECK(dec->path == "assets/thing.bin");
+            ML_CHECK(dec->payload.size() == 3);
+        }
+    }
+
+    // 2. v1 frames ("MLHR" + module name + bytecode) still decode as Script packets
+    {
+        const std::string mod = "live";
+        std::vector<std::byte> v1;
+        auto push_u16 = [&](uint16_t v) {
+            v1.push_back(static_cast<std::byte>(v & 0xFF));
+            v1.push_back(static_cast<std::byte>((v >> 8) & 0xFF));
+        };
+        auto push_u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i) v1.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFF));
+        };
+        push_u32(forge::HotReloadPacket::kMagic);
+        push_u16(static_cast<uint16_t>(mod.size()));
+        for (const char c : mod) v1.push_back(static_cast<std::byte>(c));
+        push_u32(2);
+        v1.push_back(std::byte{0xAA});
+        v1.push_back(std::byte{0xBB});
+
+        auto dec = forge::HotReloadPacket::decode(v1);
+        ML_CHECK(dec.has_value());
+        if (dec) {
+            ML_CHECK(dec->kind == forge::HotReloadKind::Script);
+            ML_CHECK(dec->module_name() == "live");
+            ML_CHECK(dec->bytecode().size() == 2);
+        }
+    }
+
+    // 3. Live server -> engine round trip for script / scene / material
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "moonlite_m1_hotreload";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "scripts", ec);
+    std::filesystem::create_directories(tmp_dir / "scenes", ec);
+    std::filesystem::create_directories(tmp_dir / "materials", ec);
+
+    auto write_text = [](const std::filesystem::path& p, std::string_view s) {
+        std::FILE* f = std::fopen(p.string().c_str(), "wb");
+        ML_CHECK(f != nullptr);
+        if (!f) return;
+        std::fwrite(s.data(), 1, s.size(), f);
+        std::fclose(f);
+    };
+    auto write_bytes = [](const std::filesystem::path& p, std::span<const std::byte> b) {
+        std::FILE* f = std::fopen(p.string().c_str(), "wb");
+        ML_CHECK(f != nullptr);
+        if (!f) return;
+        if (!b.empty()) std::fwrite(b.data(), 1, b.size(), f);
+        std::fclose(f);
+    };
+
+    const auto script_path = tmp_dir / "scripts" / "hr_game.luau";
+    const auto scene_path = tmp_dir / "scenes" / "arena.scene";
+    const auto mat_path = tmp_dir / "materials" / "steel.mat";
+
+    write_text(script_path,
+               "local M = {} function M.on_init() persistent.val = 1 end function M.on_update() end return M");
+
+    SceneEntityTemplate floor_e{};
+    floor_e.name = "Floor";
+    floor_e.transform.position = {0.0f, -0.25f, 0.0f};
+    SceneAsset scene_v1{};
+    scene_v1.name = "Arena";
+    scene_v1.entities = {floor_e};
+    write_bytes(scene_path, scene_v1.serialize_binary());
+
+    MaterialAssetDoc mat_v1{};
+    mat_v1.name = "steel";
+    mat_v1.base_color[0] = 0.2f;
+    mat_v1.base_color[1] = 0.2f;
+    mat_v1.base_color[2] = 0.2f;
+    mat_v1.roughness = 0.3f;
+    auto mat_v1_bytes = mat_v1.serialize();
+    ML_CHECK(mat_v1_bytes.has_value());
+    if (mat_v1_bytes) write_bytes(mat_path, *mat_v1_bytes);
+
+    forge::HotReloadWsServer server;
+    ML_CHECK(server.start(tmp_dir.string(), 0).has_value());
+
+    platform::HeadlessPlatformHost host;
+    EngineConfig ecfg;
+    ecfg.enable_webgpu = false;
+    MoonLiteEngine engine(host, ecfg);
+    ML_CHECK(engine.initialize().has_value());
+    engine.vfs().mount_host_root(tmp_dir.string());
+    ML_CHECK(engine.luau().call_module_function("hr_game", "on_init").has_value());
+    ML_CHECK(engine.load_scene_from_vfs("scenes/arena.scene", true));
+    ML_CHECK(engine.scenes().scene_entity_count("Arena") == 1);
+    const uint32_t mat_id = engine.materials().resolve("steel");
+    ML_CHECK(mat_id >= MaterialRegistry::kFirstId);
+
+    forge::HotReloadWsClient client;
+    ML_CHECK(client.connect("127.0.0.1", server.bound_port()).has_value());
+    for (int i = 0; i < 20 && server.client_count() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ML_CHECK(server.client_count() == 1);
+
+    // Edit all three assets on disk, then time compile + push + apply
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    write_text(script_path,
+               "local M = {} function M.on_update() persistent.val = persistent.val + 41 end return M");
+
+    SceneEntityTemplate lamp_e{};
+    lamp_e.name = "Lamp";
+    lamp_e.transform.position = {2.0f, 3.0f, -4.0f};
+    SceneAsset scene_v2 = scene_v1;
+    scene_v2.entities.push_back(lamp_e);
+    write_bytes(scene_path, scene_v2.serialize_binary());
+
+    MaterialAssetDoc mat_v2 = mat_v1;
+    mat_v2.base_color[0] = 0.9f;
+    mat_v2.base_color[1] = 0.1f;
+    mat_v2.base_color[2] = 0.1f;
+    mat_v2.roughness = 0.8f;
+    auto mat_v2_bytes = mat_v2.serialize();
+    ML_CHECK(mat_v2_bytes.has_value());
+    if (mat_v2_bytes) write_bytes(mat_path, *mat_v2_bytes);
+
+    const auto hr0 = std::chrono::steady_clock::now();
+    const uint32_t pushed = server.poll_once_and_broadcast();
+    ML_CHECK(pushed == 3);
+
+    uint32_t applied = 0;
+    for (int i = 0; i < 40 && applied < 3; ++i) {
+        auto r = client.poll_and_apply(engine);
+        if (r && *r > 0) applied += *r;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const double hr_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - hr0).count();
+    std::printf("  3-asset hot reload : %.2f ms (target < 200 ms)\n", hr_ms);
+    ML_CHECK(applied == 3);
+    ML_CHECK(hr_ms < 200.0);
+
+    // The script really reloaded
+    ML_CHECK(engine.luau().call_module_function("hr_game", "on_update").has_value());
+    ML_CHECK(engine.luau().exec_source("assert(persistent.val == 42)", "hr_check").has_value());
+    // The scene really replaced its live instance
+    ML_CHECK(engine.scenes().scene_entity_count("Arena") == 2);
+    // The material keeps its id so existing MeshRenderer components follow the edit
+    ML_CHECK(engine.materials().find("steel") == mat_id);
+
+    // Unknown shader stem / empty payload must fail cleanly instead of wedging the engine
+    ML_CHECK(!engine.hot_reload_asset(AssetKind::Shader, "shaders/nope.slang",
+                                      std::span<const std::byte>{}).has_value());
+
+
+    // 4. Optional: the server compiles .slang to WGSL (skipped when slangc is unavailable)
+    {
+        const char* slangc_env = std::getenv("MOONLITE_SLANGC");
+        const std::string slangc = slangc_env ? slangc_env : "slangc";
+        const std::string probe = "\"" + slangc + "\" -h > /dev/null 2>&1";
+        if (std::system(probe.c_str()) == 0) {
+            server.set_slangc(slangc);
+            const auto slang_path = tmp_dir / "shaders" / "hr_probe.slang";
+            std::filesystem::create_directories(tmp_dir / "shaders", ec);
+            write_text(slang_path,
+                       "[shader(\"vertex\")]\n"
+                       "float4 vs_main(float3 p : POSITION) : SV_Position { return float4(p, 1.0); }\n");
+
+            ML_CHECK(server.poll_once_and_broadcast() == 1);
+            bool got_shader = false;
+            for (int i = 0; i < 40 && !got_shader; ++i) {
+                auto pkts = client.poll_packets();
+                if (pkts) {
+                    for (const auto& p : *pkts) {
+                        if (p.kind != forge::HotReloadKind::Shader) continue;
+                        const std::string_view wgsl(reinterpret_cast<const char*>(p.payload.data()),
+                                                    p.payload.size());
+                        ML_CHECK(p.path == "shaders/hr_probe.slang");
+                        ML_CHECK(wgsl.find("@vertex") != std::string_view::npos);
+                        ML_CHECK(wgsl.find("vs_main") != std::string_view::npos);
+                        got_shader = true;
+                    }
+                }
+                if (!got_shader) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            ML_CHECK(got_shader);
+        } else {
+            std::printf("  (slangc unavailable, skipping .slang hot reload check)\n");
+        }
+    }
+    server.stop();
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 #endif
 
 void test_extended_subsystems_and_security() {
@@ -1947,6 +2185,7 @@ int main() {
 #endif
 #if MOONLITE_HAS_FORGE_LIB
     test_forge_gltf_and_websocket_hot_reload();
+    test_m1_asset_hot_reload();
 #endif
     test_extended_subsystems_and_security();
     test_p0_p1_production_features();

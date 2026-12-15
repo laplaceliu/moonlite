@@ -39,6 +39,14 @@ enum class SystemPhase : uint8_t {
     PreRender = 3,
 };
 
+// Asset kinds a live `forge watch` session can hot-reload into a running engine.
+enum class AssetKind : uint8_t {
+    Script = 0,   // .luau / .luauc module
+    Scene = 1,    // .scene (MLSC v1/v2)
+    Material = 2, // .mat (MMAT)
+    Shader = 3,   // .slang compiled to WGSL by the watch server
+};
+
 struct EngineVersion {
     static constexpr uint16_t kMajor = 0;
     static constexpr uint16_t kMinor = 1;
@@ -76,6 +84,9 @@ public:
     FrameTiming tick(double dt_seconds) noexcept;
 
     VoidResult hot_reload_script(std::string_view module_name, std::vector<std::byte> new_data) noexcept;
+    // Applies one hot-reloaded asset of any kind (script / scene / material / shader).
+    VoidResult hot_reload_asset(AssetKind kind, std::string_view path,
+                                std::span<const std::byte> payload) noexcept;
     VoidResult simulate_device_lost() noexcept;
     void set_phase_callback(PhaseCallback cb) noexcept { phase_cb_ = std::move(cb); }
 

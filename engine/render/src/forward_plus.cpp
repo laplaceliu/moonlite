@@ -503,84 +503,8 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
         },
     });
 
-    // Vertex layouts matching Slang -> WGSL locations
-    rhi::VertexBufferLayoutDesc vlayout{
-        sizeof(RenderVertex),
-        {
-            {rhi::VertexAttribFormat::Float32x3, 0, 0},
-            {rhi::VertexAttribFormat::Float32x3, sizeof(float) * 3, 1},
-            {rhi::VertexAttribFormat::Float32x2, sizeof(float) * 6, 2},
-        },
-    };
-    rhi::VertexBufferLayoutDesc ui_vlayout{
-        sizeof(UiVertex),
-        {
-            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, pos), 0},
-            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, is_msdf), 1}, // @location(1) isMsdf (first float)
-            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, uv), 2},      // @location(2) uv
-            {rhi::VertexAttribFormat::Float32x4, offsetof(UiVertex, color), 3},   // @location(3) color
-        },
-    };
-    const auto out_fmt = render_to_surface_
-                             ? (device.has_webgpu_device() ? device.surface_format()
-                                                           : rhi::TextureFormat::BGRA8Unorm)
-                             : rhi::TextureFormat::RGBA8Unorm;
-    surface_color_format_ = out_fmt;
-
-    auto r_cull = device.create_pipeline_async(rhi::PipelineDesc{
-        "GpuCullCompute", shaders::kGpuCullWgsl, "", "", "cs_main", true, 0x01, 0, {cull_bgl_}, {},
-        rhi::TextureFormat::RGBA8Unorm, false, rhi::TextureFormat::Depth32Float, false, false});
-    auto r_cluster = device.create_pipeline_async(rhi::PipelineDesc{
-        "ClusterLightCull", shaders::kClusterLightWgsl, "", "", "cs_main", true, 0x01, 0, {cluster_bgl_}, {},
-        rhi::TextureFormat::RGBA8Unorm, false, rhi::TextureFormat::Depth32Float, false, false});
-    auto r_hiz = device.create_pipeline_async(rhi::PipelineDesc{
-        "HiZDownsampleCompute", shaders::kHizDownsampleWgsl, "", "", "cs_main", true, 0x01, 0, {hiz_bgl_}, {},
-        rhi::TextureFormat::RGBA8Unorm, false, rhi::TextureFormat::Depth32Float, false, false});
-    auto r_depth = device.create_pipeline_async(rhi::PipelineDesc{
-        "DepthPrePassPipe", shaders::kDepthPrepassWgsl, "vs_main", "", "", false, 0x03, 0,
-        {depth_g0_bgl_, depth_g1_bgl_}, {vlayout}, rhi::TextureFormat::RGBA8Unorm, true,
-        rhi::TextureFormat::Depth32Float, true, true, true, false, false});
-    auto r_shadow = device.create_pipeline_async(rhi::PipelineDesc{
-        "ShadowCsmPipe", shaders::kDepthPrepassWgsl, "vs_main", "", "", false, 0x03, 0,
-        {depth_g0_bgl_, depth_g1_bgl_}, {vlayout}, rhi::TextureFormat::RGBA8Unorm, true,
-        rhi::TextureFormat::Depth32Float, true, false, true, false, false});
-    auto r_fwd = device.create_pipeline_async(rhi::PipelineDesc{
-        "PbrIblForwardPlus", shaders::kPbrForwardWgsl, "vs_main", "fs_main", "", false, 0x07, 0,
-        {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, rhi::TextureFormat::RGBA16Float, true,
-        rhi::TextureFormat::Depth32Float, false, true, false, false, false});
-    auto r_trans = device.create_pipeline_async(rhi::PipelineDesc{
-        "PbrTransparentPipe", shaders::kPbrForwardWgsl, "vs_main", "fs_main", "", false, 0x07, 0,
-        {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, rhi::TextureFormat::RGBA16Float, true,
-        rhi::TextureFormat::Depth32Float, false, false, false, true, false});
-    auto r_skybox = device.create_pipeline_async(rhi::PipelineDesc{
-        "IblSkyboxPipe", shaders::kSkyboxWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
-        {fwd_g0_bgl_}, {}, rhi::TextureFormat::RGBA16Float, true,
-        rhi::TextureFormat::Depth32Float, false, false, false, false, false});
-    auto r_post = device.create_pipeline_async(rhi::PipelineDesc{
-        "PostFxTonemapPipe", shaders::kPostFxWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
-        {post_fx_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false});
-    auto r_ui = device.create_pipeline_async(rhi::PipelineDesc{
-        "UiMsdfOverlayPipe", shaders::kUiOverlayWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
-        {ui_bgl_}, {ui_vlayout}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
-    auto r_pick = device.create_pipeline_async(rhi::PipelineDesc{
-        "ObjectIdPickPipe", shaders::kObjectIdPickWgsl, "vs_main", "fs_main", "", false, 0x03, 0,
-        {depth_g0_bgl_, pick_g1_bgl_}, {vlayout}, rhi::TextureFormat::R32Uint, true,
-        rhi::TextureFormat::Depth32Float, true, true, false, false, false});
-
-    if (!r_cull || !r_cluster || !r_hiz || !r_depth || !r_shadow || !r_fwd || !r_trans || !r_skybox || !r_post || !r_ui || !r_pick) {
-        return make_error(ErrorCode::InternalError, "failed to create Slang-WGSL Forward+ pipelines");
-    }
-    cull_pipe_ = *r_cull;
-    cluster_light_pipe_ = *r_cluster;
-    hiz_pipe_ = *r_hiz;
-    depth_prepass_pipe_ = *r_depth;
-    shadow_depth_pipe_ = *r_shadow;
-    pbr_forward_pipe_ = *r_fwd;
-    pbr_transparent_pipe_ = *r_trans;
-    skybox_pipe_ = *r_skybox;
-    post_fx_pipe_ = *r_post;
-    ui_overlay_pipe_ = *r_ui;
-    pick_pipe_ = *r_pick;
+    // Pipelines are created through create_pipelines() so shader hot reload can rebuild them.
+    if (auto r = create_pipelines(device); !r) return r;
 
     if (auto r = particles_.initialize(device); !r) return r;
     if (auto r = swarm_.initialize(device, cube_vb_, cube_ib_, 36); !r) return r;
@@ -770,6 +694,156 @@ void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
     });
 }
 
+std::string ForwardPlusRenderer::shader_source(std::string_view stem, const char* fallback) const {
+    if (const auto it = shader_overrides_.find(std::string(stem)); it != shader_overrides_.end()) {
+        return it->second;
+    }
+    return std::string(fallback);
+}
+
+bool ForwardPlusRenderer::pipelines_ready(rhi::RhiDevice& device) const noexcept {
+    const rhi::RhiPipelineHandle handles[] = {
+        cull_pipe_, cluster_light_pipe_, hiz_pipe_, depth_prepass_pipe_, shadow_depth_pipe_,
+        pbr_forward_pipe_, pbr_transparent_pipe_, skybox_pipe_, post_fx_pipe_, ui_overlay_pipe_, pick_pipe_,
+    };
+    for (const auto h : handles) {
+        if (!device.is_pipeline_ready(h)) return false;
+    }
+    return true;
+}
+bool ForwardPlusRenderer::has_shader_override(std::string_view stem) const noexcept {
+    return shader_overrides_.find(std::string(stem)) != shader_overrides_.end();
+}
+
+VoidResult ForwardPlusRenderer::create_pipelines(rhi::RhiDevice& device) noexcept {
+    // Vertex layouts matching Slang -> WGSL locations
+    rhi::VertexBufferLayoutDesc vlayout{
+        sizeof(RenderVertex),
+        {
+            {rhi::VertexAttribFormat::Float32x3, 0, 0},
+            {rhi::VertexAttribFormat::Float32x3, sizeof(float) * 3, 1},
+            {rhi::VertexAttribFormat::Float32x2, sizeof(float) * 6, 2},
+        },
+    };
+    rhi::VertexBufferLayoutDesc ui_vlayout{
+        sizeof(UiVertex),
+        {
+            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, pos), 0},
+            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, is_msdf), 1}, // @location(1) isMsdf (first float)
+            {rhi::VertexAttribFormat::Float32x2, offsetof(UiVertex, uv), 2},      // @location(2) uv
+            {rhi::VertexAttribFormat::Float32x4, offsetof(UiVertex, color), 3},   // @location(3) color
+        },
+    };
+    const auto out_fmt = render_to_surface_
+                             ? (device.has_webgpu_device() ? device.surface_format()
+                                                           : rhi::TextureFormat::BGRA8Unorm)
+                             : rhi::TextureFormat::RGBA8Unorm;
+    surface_color_format_ = out_fmt;
+
+    auto r_cull = device.create_pipeline_async(rhi::PipelineDesc{
+        "GpuCullCompute", shader_source("gpu_cull", shaders::kGpuCullWgsl), "", "", "cs_main", true, 0x01, 0,
+        {cull_bgl_}, {}, rhi::TextureFormat::RGBA8Unorm, false, rhi::TextureFormat::Depth32Float, false, false});
+    auto r_cluster = device.create_pipeline_async(rhi::PipelineDesc{
+        "ClusterLightCull", shader_source("cluster_light", shaders::kClusterLightWgsl), "", "", "cs_main", true, 0x01, 0,
+        {cluster_bgl_}, {}, rhi::TextureFormat::RGBA8Unorm, false, rhi::TextureFormat::Depth32Float, false, false});
+    auto r_hiz = device.create_pipeline_async(rhi::PipelineDesc{
+        "HiZDownsampleCompute", shader_source("hiz_downsample", shaders::kHizDownsampleWgsl), "", "", "cs_main", true,
+        0x01, 0, {hiz_bgl_}, {}, rhi::TextureFormat::RGBA8Unorm, false, rhi::TextureFormat::Depth32Float, false, false});
+    auto r_depth = device.create_pipeline_async(rhi::PipelineDesc{
+        "DepthPrePassPipe", shader_source("depth_prepass", shaders::kDepthPrepassWgsl), "vs_main", "", "", false, 0x03, 0,
+        {depth_g0_bgl_, depth_g1_bgl_}, {vlayout}, rhi::TextureFormat::RGBA8Unorm, true,
+        rhi::TextureFormat::Depth32Float, true, true, true, false, false});
+    auto r_shadow = device.create_pipeline_async(rhi::PipelineDesc{
+        "ShadowCsmPipe", shader_source("depth_prepass", shaders::kDepthPrepassWgsl), "vs_main", "", "", false, 0x03, 0,
+        {depth_g0_bgl_, depth_g1_bgl_}, {vlayout}, rhi::TextureFormat::RGBA8Unorm, true,
+        rhi::TextureFormat::Depth32Float, true, false, true, false, false});
+    auto r_fwd = device.create_pipeline_async(rhi::PipelineDesc{
+        "PbrIblForwardPlus", shader_source("pbr_forward", shaders::kPbrForwardWgsl), "vs_main", "fs_main", "", false, 0x07, 0,
+        {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, rhi::TextureFormat::RGBA16Float, true,
+        rhi::TextureFormat::Depth32Float, false, true, false, false, false});
+    auto r_trans = device.create_pipeline_async(rhi::PipelineDesc{
+        "PbrTransparentPipe", shader_source("pbr_forward", shaders::kPbrForwardWgsl), "vs_main", "fs_main", "", false, 0x07, 0,
+        {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, rhi::TextureFormat::RGBA16Float, true,
+        rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+    auto r_skybox = device.create_pipeline_async(rhi::PipelineDesc{
+        "IblSkyboxPipe", shader_source("skybox", shaders::kSkyboxWgsl), "vs_main", "fs_main", "", false, 0x01, 0,
+        {fwd_g0_bgl_}, {}, rhi::TextureFormat::RGBA16Float, true,
+        rhi::TextureFormat::Depth32Float, false, false, false, false, false});
+    auto r_post = device.create_pipeline_async(rhi::PipelineDesc{
+        "PostFxTonemapPipe", shader_source("post_fx", shaders::kPostFxWgsl), "vs_main", "fs_main", "", false, 0x01, 0,
+        {post_fx_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false});
+    auto r_ui = device.create_pipeline_async(rhi::PipelineDesc{
+        "UiMsdfOverlayPipe", shader_source("ui_overlay", shaders::kUiOverlayWgsl), "vs_main", "fs_main", "", false, 0x01, 0,
+        {ui_bgl_}, {ui_vlayout}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+    auto r_pick = device.create_pipeline_async(rhi::PipelineDesc{
+        "ObjectIdPickPipe", shader_source("object_id_pick", shaders::kObjectIdPickWgsl), "vs_main", "fs_main", "", false, 0x03, 0,
+        {depth_g0_bgl_, pick_g1_bgl_}, {vlayout}, rhi::TextureFormat::R32Uint, true,
+        rhi::TextureFormat::Depth32Float, true, true, false, false, false});
+
+    if (!r_cull || !r_cluster || !r_hiz || !r_depth || !r_shadow || !r_fwd || !r_trans || !r_skybox || !r_post || !r_ui || !r_pick) {
+        return make_error(ErrorCode::InternalError, "failed to create Slang-WGSL Forward+ pipelines");
+    }
+    cull_pipe_ = *r_cull;
+    cluster_light_pipe_ = *r_cluster;
+    hiz_pipe_ = *r_hiz;
+    depth_prepass_pipe_ = *r_depth;
+    shadow_depth_pipe_ = *r_shadow;
+    pbr_forward_pipe_ = *r_fwd;
+    pbr_transparent_pipe_ = *r_trans;
+    skybox_pipe_ = *r_skybox;
+    post_fx_pipe_ = *r_post;
+    ui_overlay_pipe_ = *r_ui;
+    pick_pipe_ = *r_pick;
+    return {};
+}
+
+bool ForwardPlusRenderer::reload_shader(rhi::RhiDevice& device, std::string_view stem, std::string_view wgsl) noexcept {
+    // Only the pipelines owned by this renderer can be rebuilt in place; GPU compute systems
+    // (particles / swarm / bullets) build their own pipelines during initialize().
+    static constexpr std::string_view kSupported[] = {
+        "gpu_cull", "cluster_light", "hiz_downsample", "depth_prepass",
+        "pbr_forward", "skybox", "post_fx", "ui_overlay", "object_id_pick",
+    };
+    if (wgsl.empty()) return false;
+    bool known = false;
+    for (const auto& s : kSupported) {
+        if (s == stem) {
+            known = true;
+            break;
+        }
+    }
+    if (!known) return false;
+
+    const std::string key(stem);
+    const auto prev = shader_overrides_.find(key);
+    const bool had_prev = (prev != shader_overrides_.end());
+    const std::string prev_value = had_prev ? prev->second : std::string();
+
+#if defined(__EMSCRIPTEN__)
+    // Dawn's Emscripten pipeline creation resolves through JS promises, so readiness cannot be
+    // verified synchronously; accept the override without the rollback check there.
+    const bool verify_ready = false;
+#else
+    const bool verify_ready = true;
+#endif
+
+    const uint64_t errors_before = device.uncaptured_error_count();
+    shader_overrides_[key] = std::string(wgsl);
+    const bool created = create_pipelines(device).has_value();
+    // wgpu returns non-null but invalid pipelines for a shader that fails to compile, so the
+    // validation-error counter (not the handle) decides whether the reload is usable.
+    const bool clean = (device.uncaptured_error_count() == errors_before);
+    if (created && clean && (!verify_ready || pipelines_ready(device))) return true;
+
+    // Roll back to the last known-good source so a broken edit cannot wedge the renderer.
+    if (had_prev) {
+        shader_overrides_[key] = prev_value;
+    } else {
+        shader_overrides_.erase(key);
+    }
+    (void)create_pipelines(device);
+    return false;
+}
 void ForwardPlusRenderer::rebuild_surface_pipelines(rhi::RhiDevice& device, rhi::TextureFormat format) noexcept {
     rhi::VertexBufferLayoutDesc ui_vlayout{
         sizeof(UiVertex),

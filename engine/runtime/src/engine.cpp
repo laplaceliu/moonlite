@@ -623,6 +623,74 @@ VoidResult MoonLiteEngine::hot_reload_script(std::string_view module_name, std::
     return res;
 }
 
+
+namespace {
+
+std::string strip_dir_and_ext(std::string_view path) noexcept {
+    const size_t slash = path.find_last_of('/');
+    std::string_view file = (slash == std::string_view::npos) ? path : path.substr(slash + 1);
+    const size_t dot = file.find_last_of('.');
+    if (dot != std::string_view::npos) file = file.substr(0, dot);
+    return std::string(file);
+}
+
+// "scripts/game/player.luau" -> "game/player"; a bare module name is returned unchanged.
+std::string module_name_from_path(std::string_view path) noexcept {
+    std::string mod(path);
+    if (mod.rfind("scripts/", 0) == 0) mod.erase(0, 8);
+    const size_t dot = mod.find_last_of('.');
+    if (dot != std::string::npos) {
+        const std::string_view ext(mod.data() + dot, mod.size() - dot);
+        if (ext == ".luau" || ext == ".luauc") mod.erase(dot);
+    }
+    return mod;
+}
+
+} // namespace
+
+VoidResult MoonLiteEngine::hot_reload_asset(AssetKind kind, std::string_view path,
+                                             std::span<const std::byte> payload) noexcept {
+    if (path.empty()) return make_error(ErrorCode::InvalidArgument, "hot reload needs an asset path");
+
+    switch (kind) {
+    case AssetKind::Script:
+        return hot_reload_script(module_name_from_path(path),
+                                 std::vector<std::byte>(payload.begin(), payload.end()));
+
+    case AssetKind::Scene: {
+        auto scene = SceneAsset::deserialize_binary(payload);
+        if (!scene) return std::unexpected(scene.error());
+        vfs_.put_overlay_file(std::string(path), std::vector<std::byte>(payload.begin(), payload.end()));
+        // Replace the live instance of this scene (if any) and re-run its ScriptComponent on_spawn hooks.
+        const bool was_active = (scenes_.active_scene() == scene->name);
+        if (scenes_.scene_entity_count(scene->name) > 0) {
+            scenes_.unload_scene(world_, scene->name, scene_context());
+        }
+        (void)instantiate_scene(*scene, was_active);
+        return {};
+    }
+
+    case AssetKind::Material: {
+        auto doc = MaterialAssetDoc::deserialize(payload);
+        if (!doc) return std::unexpected(doc.error());
+        vfs_.put_overlay_file(std::string(path), std::vector<std::byte>(payload.begin(), payload.end()));
+        if (!materials_->reload_path(path)) {
+            return make_error(ErrorCode::InvalidFormat, "failed to apply hot-reloaded material");
+        }
+        return {};
+    }
+
+    case AssetKind::Shader: {
+        const std::string stem = strip_dir_and_ext(path);
+        const std::string_view wgsl(reinterpret_cast<const char*>(payload.data()), payload.size());
+        if (!renderer_.reload_shader(rhi_, stem, wgsl)) {
+            return make_error(ErrorCode::InvalidFormat, "unsupported or invalid hot-reloaded shader");
+        }
+        return {};
+    }
+    }
+    return make_error(ErrorCode::InvalidArgument, "unknown asset kind");
+}
 VoidResult MoonLiteEngine::simulate_device_lost() noexcept {
     return rhi_.handle_device_lost();
 }

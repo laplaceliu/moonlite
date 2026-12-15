@@ -221,7 +221,8 @@ void on_device_lost_cb(WGPUDevice const* /*device*/, WGPUDeviceLostReason reason
 }
 
 void on_uncaptured_error_cb(WGPUDevice const* /*device*/, WGPUErrorType /*type*/, WGPUStringView msg,
-                            void* /*ud1*/, void* /*ud2*/) noexcept {
+                            void* ud1, void* /*ud2*/) noexcept {
+    if (auto* dev = static_cast<RhiDevice*>(ud1)) dev->note_uncaptured_error();
     if (msg.data && msg.length > 0) {
         log_message(LogLevel::Error, "WebGPU", std::string_view(msg.data, msg.length));
     }
@@ -315,6 +316,7 @@ VoidResult RhiDevice::initialize_webgpu(const platform::NativeSurfaceDesc& surfa
     ddesc.deviceLostCallbackInfo.callback = &on_device_lost_cb;
     ddesc.deviceLostCallbackInfo.userdata1 = gpu_.get();
     ddesc.uncapturedErrorCallbackInfo.callback = &on_uncaptured_error_cb;
+    ddesc.uncapturedErrorCallbackInfo.userdata1 = this;
 
     WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     dcb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -391,6 +393,7 @@ void RhiDevice::register_async_init(TaskGraph& tg, const platform::NativeSurface
         ddesc.deviceLostCallbackInfo.callback = &on_device_lost_cb;
         ddesc.deviceLostCallbackInfo.userdata1 = gpu_.get();
         ddesc.uncapturedErrorCallbackInfo.callback = &on_uncaptured_error_cb;
+        ddesc.uncapturedErrorCallbackInfo.userdata1 = this;
 
         WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
         dcb.mode = WGPUCallbackMode_AllowSpontaneous;

@@ -5,6 +5,7 @@
 #include "moonlite/platform/platform_host.hpp"
 #include "moonlite/script/resource_handle.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -327,6 +328,12 @@ public:
     bool is_buffer_alive(RhiBufferHandle h) const noexcept;
     bool is_texture_alive(RhiTextureHandle h) const noexcept;
     bool is_pipeline_ready(RhiPipelineHandle h) const noexcept;
+
+    // WebGPU validation errors reported since device creation. wgpu still hands back non-null
+    // (but invalid) pipeline objects for a shader that fails to compile, so callers that rebuild
+    // pipelines at runtime use this counter to detect a bad shader and roll back.
+    uint64_t uncaptured_error_count() const noexcept { return uncaptured_errors_.load(std::memory_order_relaxed); }
+    void note_uncaptured_error() noexcept { uncaptured_errors_.fetch_add(1, std::memory_order_relaxed); }
     uint32_t resource_generation(RhiBufferHandle h) const noexcept;
 
     const AdapterCapabilities& capabilities() const noexcept { return caps_; }
@@ -405,6 +412,7 @@ private:
     std::vector<uint32_t> free_textures_;
     std::vector<uint32_t> free_bgs_;
     GraphicsResetCallback on_reset_;
+    std::atomic<uint64_t> uncaptured_errors_{0};
     RhiStats stats_{};
     std::unique_ptr<WebGpuBackend> gpu_;
 };

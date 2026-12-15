@@ -56,7 +56,7 @@ void print_usage() {
         "  forge pack <input_dir> <out.gpak> [entry_module]\n"
         "  forge publish <project_dir> <out_dir> [entry_module]\n"
         "  forge inspect <file.gpak>\n"
-        "  forge watch <project_dir> [port]\n");
+        "  forge watch <project_dir> [port]   (.luau/.scene/.mat/.slang hot reload)\n");
 }
 
 } // namespace
@@ -242,10 +242,11 @@ int main(int argc, char** argv) {
         }
         std::printf("MoonLite Forge WebSocket Hot-Reload listening on ws://127.0.0.1:%u watching %s\n",
                     server.bound_port(), argv[2]);
+        std::printf("Assets: .luau (bytecode), .scene, .mat, .slang (slangc: %s)\n", server.slangc().c_str());
         while (server.is_running()) {
             const uint32_t pushed = server.poll_once_and_broadcast();
             if (pushed > 0) {
-                std::printf("Pushed %u hot-reloaded Luau module(s)\n", pushed);
+                std::printf("Pushed %u hot-reloaded asset(s)\n", pushed);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }

@@ -12,6 +12,9 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace moonlite::render {
@@ -128,6 +131,15 @@ public:
     const SceneFxState& scene_fx() const noexcept { return scene_fx_; }
     void set_hdr_overlay_callback(HdrOverlayCallback cb) noexcept { hdr_overlay_cb_ = std::move(cb); }
 
+    // ---- Shader hot reload (M1-c) ----
+    // Replaces the WGSL used by every pipeline that consumes the shader `stem` (e.g. "pbr_forward")
+    // and rebuilds those pipelines in place. Unknown stems and empty sources return false; a source
+    // that fails to compile rolls back to the previous one so the renderer cannot be wedged.
+    bool reload_shader(rhi::RhiDevice& device, std::string_view stem, std::string_view wgsl) noexcept;
+    bool has_shader_override(std::string_view stem) const noexcept;
+    size_t shader_override_count() const noexcept { return shader_overrides_.size(); }
+    void clear_shader_overrides() noexcept { shader_overrides_.clear(); }
+
     GpuParticleSystem& particles() noexcept { return particles_; }
     GpuSwarmSystem& swarm() noexcept { return swarm_; }
     GpuBulletSystem& bullets() noexcept { return bullets_; }
@@ -187,6 +199,11 @@ private:
         uint32_t instance_count{0};
         uint32_t index_count{0};
     };
+
+    // Creates (or re-creates) every render pipeline from the embedded WGSL, honouring shader overrides.
+    VoidResult create_pipelines(rhi::RhiDevice& device) noexcept;
+    bool pipelines_ready(rhi::RhiDevice& device) const noexcept;
+    std::string shader_source(std::string_view stem, const char* fallback) const;
 
     void ensure_render_targets(rhi::RhiDevice& device,
                                uint32_t out_w,
@@ -346,6 +363,8 @@ private:
     Mat4 last_view_proj_{Mat4::identity()};
     std::vector<Mat4> pending_bones_;
     bool bones_dirty_{false};
+    // Hot-reloaded WGSL overrides keyed by shader stem (see reload_shader)
+    std::unordered_map<std::string, std::string> shader_overrides_;
     RenderFrameStats last_stats_{};
 };
 
