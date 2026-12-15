@@ -895,6 +895,30 @@ std::string DaemonServer::handle_json(std::string_view json) {
             if (i > 0) res.push_back(',');
             append_json_string(res, stats.changed_guids[i]);
         }
+        res += "],\"assets\":[";
+        std::vector<std::pair<std::string, const moonlite::asset::AssetRecord*>> listed;
+        listed.reserve(db.records().size());
+        for (const auto& [guid, rec] : db.records()) {
+            listed.emplace_back(guid, &rec);
+        }
+        std::sort(listed.begin(), listed.end(), [&](const auto& a, const auto& b) {
+            return db.path_for_guid(a.first) < db.path_for_guid(b.first);
+        });
+        for (size_t i = 0; i < listed.size(); ++i) {
+            if (i > 0) res.push_back(',');
+            const auto& rec = *listed[i].second;
+            res += "{\"guid\":";
+            append_json_string(res, listed[i].first);
+            res += ",\"path\":";
+            append_json_string(res, db.path_for_guid(listed[i].first));
+            res += ",\"type\":";
+            append_json_string(res, rec.type);
+            res += ",\"blake3\":";
+            append_json_string(res, rec.blake3);
+            res += ",\"thumbnail\":";
+            append_json_string(res, rec.thumbnail);
+            res += "}";
+        }
         res += "]}";
         return ok_response(res);
     }

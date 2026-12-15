@@ -142,6 +142,16 @@ int main() {
         DAEMON_CHECK(stop_resp.find("\"result\":{}") != std::string::npos);
     }
 
+    // asset.scan lists asset records with GUID/thumbnail for the Renderer Asset Browser.
+    {
+        const std::string resp = server.handle_json(
+            R"({"jsonrpc":"2.0","id":11,"method":"asset.scan","params":{}})");
+        DAEMON_CHECK(resp.find("\"assets\":[") != std::string::npos);
+        DAEMON_CHECK(resp.find("watched.scene") != std::string::npos);
+        DAEMON_CHECK(resp.find("\"guid\":\"") != std::string::npos);
+        DAEMON_CHECK(resp.find("\"thumbnail\":\".moonlite/thumbs/") != std::string::npos);
+    }
+
     // Error paths
     {
         const std::string missing = server.handle_json(
