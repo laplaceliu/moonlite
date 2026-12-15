@@ -1,6 +1,7 @@
 #include "asset_importer.hpp"
 #include "hot_reload_ws.hpp"
 #include "scene_editor.hpp"
+#include "project_scaffold.hpp"
 #include "scene_text.hpp"
 #include "moonlite/core/hash.hpp"
 #include "moonlite/script/luau_vm.hpp"
@@ -58,7 +59,8 @@ void print_usage() {
         "  forge publish <project_dir> <out_dir> [entry_module]\n"
         "  forge inspect <file.gpak>\n"
         "  forge watch <project_dir> [port]   (.luau/.scene/.mat/.slang hot reload)\n"
-        "  forge scene-build <in.scene.txt> <out.scene>\n");
+        "  forge scene-build <in.scene.txt> <out.scene>\n"
+        "  forge new <project_dir> [--name Title] [--entry main]   (VS Code luau-lsp scaffold)\n");
 }
 
 } // namespace
@@ -210,6 +212,35 @@ int main(int argc, char** argv) {
         }
         std::printf("Packed %zu chunks into %s (%zu bytes)\n",
                     input.chunks.size(), argv[3], packed->size());
+        return 0;
+    }
+
+    if (cmd == "new" && argc >= 3) {
+        moonlite::forge::ProjectScaffoldOptions opts;
+        opts.dir = argv[2];
+        for (int i = 3; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+                opts.title = argv[++i];
+            } else if (std::strcmp(argv[i], "--entry") == 0 && i + 1 < argc) {
+                opts.entry = argv[++i];
+            } else {
+                print_usage();
+                return 1;
+            }
+        }
+        if (auto r = moonlite::forge::scaffold_project(opts); !r) {
+            std::fprintf(stderr, "forge new failed: %.*s\n",
+                         static_cast<int>(r.error().message.size()), r.error().message.data());
+            return 1;
+        }
+        std::printf("Created MoonLite project in %s\n", opts.dir.c_str());
+        std::printf("  scripts/%s.luau        entry module\n", opts.entry.c_str());
+        std::printf("  scenes/main.scene.txt  scene source (forge scene-build)\n");
+        std::printf("  scenes/main.scene       compiled scene, ready to run\n");
+        std::printf("  moonlite.d.luau        engine type definitions for luau-lsp\n");
+        std::printf("  sourcemap.json         require resolution for luau-lsp\n");
+        std::printf("  .vscode/               settings + recommended extensions\n");
+        std::printf("Open the folder in VS Code and install the recommended luau-lsp extension.\n");
         return 0;
     }
 

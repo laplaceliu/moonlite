@@ -22,6 +22,7 @@
 #if MOONLITE_HAS_FORGE_LIB
 #include "asset_importer.hpp"
 #include "hot_reload_ws.hpp"
+#include "project_scaffold.hpp"
 #include "scene_editor.hpp"
 #endif
 
@@ -1235,7 +1236,7 @@ void run_benchmarks() {
     volatile uint32_t sink = 0;
     const auto h0 = std::chrono::steady_clock::now();
     for (int i = 0; i < kHandleIters; ++i) {
-        sink += world.is_alive(ids[static_cast<size_t>(i) & 1023u]) ? 1u : 0u;
+        sink = sink + (world.is_alive(ids[static_cast<size_t>(i) & 1023u]) ? 1u : 0u);
     }
     const double h_ns = std::chrono::duration<double, std::nano>(
         std::chrono::steady_clock::now() - h0).count() / kHandleIters;
@@ -2242,6 +2243,106 @@ assert(s.victory == true, 'the run must end in victory')
     std::printf("  Luau gameplay      : zone progression + gate ScriptComponent verified\n");
 }
 
+#if MOONLITE_HAS_FORGE_LIB
+void test_m1_luau_lsp_scaffold() {
+    using namespace moonlite;
+    std::printf("[Test] M1 luau-lsp project scaffold (forge new -> runs out of the box)...\n");
+
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "moonlite_m1_scaffold";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    auto read_text = [](const fs::path& p) {
+        std::string out;
+        if (std::FILE* f = std::fopen(p.string().c_str(), "rb")) {
+            char buf[4096];
+            size_t n = 0;
+            while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+            std::fclose(f);
+        }
+        return out;
+    };
+
+    forge::ProjectScaffoldOptions opts;
+    opts.dir = dir.string();
+    opts.title = "Scaffold Demo";
+    const auto scaffolded = forge::scaffold_project(opts);
+    ML_CHECK(scaffolded.has_value());
+    if (!scaffolded) {
+        const auto msg = scaffolded.error().message;
+        std::fprintf(stderr, "  scaffold failed: %.*s\n", static_cast<int>(msg.size()), msg.data());
+        return;
+    }
+
+    // 1. Every file luau-lsp and the runtime need is present
+    const char* expected[] = {
+        "scripts/main.luau",  "scenes/main.scene.txt", "scenes/main.scene", "moonlite.d.luau",
+        "sourcemap.json",    ".vscode/settings.json", ".vscode/extensions.json", "moonlite.json",
+    };
+    for (const char* rel : expected) ML_CHECK(fs::exists(dir / rel));
+
+    // 2. luau-lsp wiring: sourcemap require resolution + engine type definitions
+    const std::string settings = read_text(dir / ".vscode" / "settings.json");
+    ML_CHECK(settings.find("luau-lsp.sourcemap.sourcemapFile") != std::string::npos);
+    ML_CHECK(settings.find("sourcemap.json") != std::string::npos);
+    ML_CHECK(settings.find("moonlite.d.luau") != std::string::npos);
+    ML_CHECK(settings.find("\"moonlite\"") != std::string::npos);
+    ML_CHECK(read_text(dir / ".vscode" / "extensions.json").find("JohnnyMorganz.luau-lsp") !=
+             std::string::npos);
+    const std::string sourcemap = read_text(dir / "sourcemap.json");
+    ML_CHECK(sourcemap.find("requirePathAliases") != std::string::npos);
+    ML_CHECK(sourcemap.find("scripts/main") != std::string::npos);
+
+    // 3. The type definitions are exactly what the engine generates
+    const std::string dts = read_text(dir / "moonlite.d.luau");
+    ML_CHECK(dts == script::LuauVm::generate_d_luau());
+    ML_CHECK(dts.find("export type InputState") != std::string::npos);
+    ML_CHECK(dts.find("declare moonlite") != std::string::npos);
+
+    // 4. The generated entry module compiles
+    const std::string entry_src = read_text(dir / "scripts" / "main.luau");
+    ML_CHECK(script::LuauVm::compile_source(entry_src, 2).has_value());
+
+    // 5. The scaffolded project boots and ticks with no build step (scheduler + bindings alive)
+    {
+        platform::HeadlessPlatformHost host;
+        EngineConfig cfg;
+        cfg.enable_webgpu = false;
+        MoonLiteEngine engine(host, cfg);
+        ML_CHECK(engine.initialize().has_value());
+        ML_CHECK(engine.boot_project_dir(dir.string(), "main").has_value());
+        ML_CHECK(engine.scenes().scene_entity_count("Main") == 2);
+        for (int f = 0; f < 180; ++f) engine.tick(1.0 / 60.0);
+        const auto probe = engine.luau().exec_source(
+            "assert(persistent.frames == 180, 'on_update ran every frame')\n"
+            "assert(persistent.fx_fired == true, 'moonlite.task + wait fired the FX burst')\n",
+            "scaffold_probe");
+        ML_CHECK(probe.has_value());
+        if (!probe) {
+            const auto msg = probe.error().message;
+            std::fprintf(stderr, "  scaffold probe failed: %.*s\n", static_cast<int>(msg.size()),
+                         msg.data());
+        }
+    }
+
+    // 6. Custom entry module, and refusal to clobber a non-empty directory
+    const fs::path dir2 = fs::temp_directory_path() / "moonlite_m1_scaffold_entry";
+    fs::remove_all(dir2, ec);
+    forge::ProjectScaffoldOptions opts2;
+    opts2.dir = dir2.string();
+    opts2.title = "Custom Entry";
+    opts2.entry = "game";
+    ML_CHECK(forge::scaffold_project(opts2).has_value());
+    ML_CHECK(fs::exists(dir2 / "scripts" / "game.luau"));
+    ML_CHECK(read_text(dir2 / "sourcemap.json").find("scripts/game") != std::string::npos);
+    ML_CHECK(!forge::scaffold_project(opts2).has_value()); // non-empty target is refused
+    ML_CHECK(!forge::scaffold_project(forge::ProjectScaffoldOptions{}).has_value()); // no dir
+
+    std::printf("  Scaffold          : %zu files, luau-lsp wiring + out-of-the-box run verified\n",
+                sizeof(expected) / sizeof(expected[0]));
+}
+#endif
 } // namespace
 
 int main() {
@@ -2257,6 +2358,7 @@ int main() {
 #if MOONLITE_HAS_FORGE_LIB
     test_forge_gltf_and_websocket_hot_reload();
     test_m1_asset_hot_reload();
+    test_m1_luau_lsp_scaffold();
 #endif
     test_extended_subsystems_and_security();
     test_p0_p1_production_features();

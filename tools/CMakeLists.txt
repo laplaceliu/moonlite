@@ -2,6 +2,7 @@ if(NOT EMSCRIPTEN)
     add_library(moonlite_forge_lib STATIC
         forge/asset_importer.cpp
         forge/hot_reload_ws.cpp
+        forge/project_scaffold.cpp
         forge/scene_editor.cpp
         forge/scene_text.cpp
     )
