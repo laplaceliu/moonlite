@@ -85,3 +85,21 @@ jobs:
           node build-wasm/samples/moonlite_vertical_slice.js
       - name: WASM Brotli size gate
         run: python3 tools/ci/wasm_size_gate.py --build-dir build-wasm
+
+  studio-wasm:
+    name: Studio WASM + size gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+          actions-cache-folder: emsdk-cache
+      - name: Install Brotli
+        run: pip install brotli
+      - name: Configure Studio WASM
+        run: emcmake cmake --preset studio-wasm
+      - name: Build Studio WASM
+        run: cmake --build --preset studio-wasm --parallel 3
+      - name: Studio WASM Brotli size gate
+        run: python3 tools/ci/wasm_size_gate.py --build-dir build-studio-wasm --threshold 65536

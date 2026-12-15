@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 MAX_CORE_BROTLI_BYTES = int(1.8 * 1024 * 1024)
+MAX_STUDIO_BROTLI_BYTES = int(1.5 * 1024 * 1024)
 DEFAULT_THRESHOLD = 30 * 1024
 
 
@@ -112,12 +113,18 @@ def main() -> int:
         failures.append(
             f"moonlite_vertical_slice Brotli {core['brotli']} > core budget {MAX_CORE_BROTLI_BYTES}"
         )
+    studio = sizes.get("moonlite_studio")
+    if studio and studio["brotli"] > MAX_STUDIO_BROTLI_BYTES:
+        failures.append(
+            f"moonlite_studio Brotli {studio['brotli']} > studio budget {MAX_STUDIO_BROTLI_BYTES}"
+        )
 
     if args.update_baseline:
         payload = {
             "artifacts": {k: v["brotli"] for k, v in sorted(sizes.items())},
             "threshold_bytes": args.threshold,
             "core_max_brotli_bytes": MAX_CORE_BROTLI_BYTES,
+            "studio_max_brotli_bytes": MAX_STUDIO_BROTLI_BYTES,
         }
         baseline_path.parent.mkdir(parents=True, exist_ok=True)
         baseline_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
