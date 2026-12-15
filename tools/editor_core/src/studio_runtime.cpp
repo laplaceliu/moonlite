@@ -63,14 +63,20 @@ StudioRuntime::StudioRuntime(StudioRuntimeConfig cfg) noexcept
             return handle_external_command(type, cmd);
         });
     }
-    assets_.set_mesh_loader([this](std::string_view path, std::string_view) {
-        return load_mesh_asset(path);
+    assets_.set_mesh_loader([this](std::string_view path, std::string_view guid) {
+        auto res = load_mesh_asset(path);
+        if (!res) track_pending_asset(path, guid, AssetType::Mesh);
+        return res;
     });
-    assets_.set_material_loader([this](std::string_view path, std::string_view) {
-        return load_material_asset(path);
+    assets_.set_material_loader([this](std::string_view path, std::string_view guid) {
+        auto res = load_material_asset(path);
+        if (!res) track_pending_asset(path, guid, AssetType::Material);
+        return res;
     });
-    assets_.set_texture_loader([this](std::string_view path, std::string_view) {
-        return load_texture_asset(path);
+    assets_.set_texture_loader([this](std::string_view path, std::string_view guid) {
+        auto res = load_texture_asset(path);
+        if (!res) track_pending_asset(path, guid, AssetType::Texture);
+        return res;
     });
     if (luau_ && editor_) {
         debug_ = std::make_unique<DebugSessionController>(*luau_, editor_->play_mode());
@@ -242,7 +248,10 @@ void StudioRuntime::start_play_scripts() noexcept {
 
 Result<uint32_t> StudioRuntime::load_mesh_asset(std::string_view path) noexcept {
     auto bytes = vfs_.read_file(path);
-    if (!bytes) return make_error(ErrorCode::NotFound, "mesh asset not found in VFS");
+    if (!bytes) {
+        if (bytes.error().code == ErrorCode::NotFound) vfs_.request_async_file(path);
+        return make_error(ErrorCode::NotFound, "mesh asset not found in VFS");
+    }
     auto mesh = render::MeshAsset::deserialize(*bytes);
     if (!mesh) return std::unexpected(mesh.error());
     const uint32_t id = renderer_.register_mesh(rhi_, *mesh);
@@ -251,7 +260,10 @@ Result<uint32_t> StudioRuntime::load_mesh_asset(std::string_view path) noexcept 
 }
 
 Result<uint32_t> StudioRuntime::load_material_asset(std::string_view path) noexcept {
-    if (!vfs_.exists(path)) return make_error(ErrorCode::NotFound, "material asset not found in VFS");
+    if (!vfs_.exists(path)) {
+        vfs_.request_async_file(path);
+        return make_error(ErrorCode::NotFound, "material asset not found in VFS");
+    }
     const uint32_t id = materials_.resolve_path(path);
     if (id == 0) return make_error(ErrorCode::InternalError, "failed to resolve material");
     return id;
@@ -259,7 +271,10 @@ Result<uint32_t> StudioRuntime::load_material_asset(std::string_view path) noexc
 
 Result<uint32_t> StudioRuntime::load_texture_asset(std::string_view path) noexcept {
     auto bytes = vfs_.read_file(path);
-    if (!bytes) return make_error(ErrorCode::NotFound, "texture asset not found in VFS");
+    if (!bytes) {
+        if (bytes.error().code == ErrorCode::NotFound) vfs_.request_async_file(path);
+        return make_error(ErrorCode::NotFound, "texture asset not found in VFS");
+    }
     auto ktx = render::Ktx2Texture::parse(*bytes);
     if (!ktx) return std::unexpected(ktx.error());
     const uint32_t id = renderer_.register_ktx2_texture(rhi_, *ktx);
@@ -276,6 +291,7 @@ void StudioRuntime::resolve_scene_assets(SceneDocument& doc) noexcept {
             }
             if (id == 0 && !ed.mesh_ref.path.empty()) {
                 if (auto res = load_mesh_asset(ed.mesh_ref.path)) id = *res;
+                else track_pending_asset(ed.mesh_ref.path, ed.mesh_ref.guid, AssetType::Mesh);
             }
             if (id == 0) id = ed.mesh_ref.runtime_id;
             if (id != 0) {
@@ -291,6 +307,7 @@ void StudioRuntime::resolve_scene_assets(SceneDocument& doc) noexcept {
             }
             if (id == 0 && !ed.material_ref.path.empty()) {
                 if (auto res = load_material_asset(ed.material_ref.path)) id = *res;
+                else track_pending_asset(ed.material_ref.path, ed.material_ref.guid, AssetType::Material);
             }
             if (id == 0) id = ed.material_ref.runtime_id;
             if (id != 0) {
@@ -314,6 +331,103 @@ void StudioRuntime::resolve_scene_assets(SceneDocument& doc) noexcept {
             ed.mesh.material_id = materials_.resolve(ed.material_name);
         }
     }
+}
+
+bool StudioRuntime::poll_vfs_request(std::string& out_path) noexcept {
+    return vfs_.pop_async_request(out_path);
+}
+
+void StudioRuntime::request_vfs_file(std::string_view path) noexcept {
+    vfs_.request_async_file(path);
+}
+
+void StudioRuntime::track_pending_asset(std::string_view path, std::string_view guid,
+                                        AssetType type) noexcept {
+    if (path.empty()) return;
+    vfs_.request_async_file(path);
+    for (const auto& pending : pending_assets_) {
+        if (pending.path == path && pending.guid == guid && pending.type == type) return;
+    }
+    pending_assets_.push_back(PendingAssetRequest{std::string(path), std::string(guid), type});
+}
+
+void StudioRuntime::apply_resolved_asset(const PendingAssetRequest& request,
+                                         uint32_t runtime_id) noexcept {
+    if (runtime_id == 0) return;
+    if (request.type != AssetType::Mesh && request.type != AssetType::Material) return;
+
+    std::vector<EntityId> matches;
+    world_.each<AssetRefComponent>([&](EntityId id, AssetRefComponent& refs) {
+        if (request.type == AssetType::Mesh) {
+            const bool guid_match = !request.guid.empty() &&
+                std::strncmp(refs.mesh_guid, request.guid.c_str(), sizeof(refs.mesh_guid) - 1) == 0;
+            const bool path_match = !request.path.empty() &&
+                std::strncmp(refs.mesh_path, request.path.c_str(), sizeof(refs.mesh_path) - 1) == 0;
+            if (guid_match || path_match) matches.push_back(id);
+        } else {
+            const bool guid_match = !request.guid.empty() &&
+                std::strncmp(refs.material_guid, request.guid.c_str(), sizeof(refs.material_guid) - 1) == 0;
+            const bool path_match = !request.path.empty() &&
+                std::strncmp(refs.material_path, request.path.c_str(), sizeof(refs.material_path) - 1) == 0;
+            if (guid_match || path_match) matches.push_back(id);
+        }
+    });
+
+    for (EntityId id : matches) {
+        auto* refs = world_.try_get_mut<AssetRefComponent>(id);
+        if (!refs) continue;
+        if (request.type == AssetType::Mesh) {
+            refs->mesh_runtime_id = runtime_id;
+            if (auto* mr = world_.try_get_mut<MeshRenderer>(id)) {
+                mr->mesh_id = runtime_id;
+                mr->flags |= 1u;
+            } else {
+                MeshRenderer added{};
+                added.mesh_id = runtime_id;
+                added.flags = 1u;
+                (void)world_.add_component<MeshRenderer>(id, added);
+            }
+        } else {
+            refs->material_runtime_id = runtime_id;
+            if (auto* mr = world_.try_get_mut<MeshRenderer>(id)) {
+                mr->material_id = runtime_id;
+            }
+        }
+    }
+    if (!matches.empty()) {
+        world_.flush_commands();
+    }
+}
+
+void StudioRuntime::process_pending_assets() noexcept {
+    if (pending_assets_.empty()) return;
+    std::vector<PendingAssetRequest> still_pending;
+    for (const auto& request : pending_assets_) {
+        if (!vfs_.exists(request.path)) {
+            vfs_.request_async_file(request.path);
+            still_pending.push_back(request);
+            continue;
+        }
+        Result<uint32_t> loaded = make_error(ErrorCode::InvalidArgument, "unsupported asset type");
+        switch (request.type) {
+            case AssetType::Mesh: loaded = load_mesh_asset(request.path); break;
+            case AssetType::Material: loaded = load_material_asset(request.path); break;
+            case AssetType::Texture: loaded = load_texture_asset(request.path); break;
+            default: break;
+        }
+        if (!loaded) {
+            if (loaded.error().code == ErrorCode::NotFound) {
+                vfs_.request_async_file(request.path);
+                still_pending.push_back(request);
+            }
+            continue;
+        }
+        if (!request.guid.empty()) {
+            assets_.set_runtime_id(request.guid, *loaded);
+        }
+        apply_resolved_asset(request, *loaded);
+    }
+    pending_assets_ = std::move(still_pending);
 }
 
 bool StudioRuntime::handle_external_command(CommandType type, const EditorCommand& cmd) noexcept {
@@ -362,6 +476,8 @@ int StudioRuntime::tick(double dt_seconds) noexcept {
     } else {
         rhi_.poll_async_pipelines();
     }
+
+    process_pending_assets();
 
     if (host_) {
         const auto input = host_->input_state();
@@ -435,6 +551,8 @@ void StudioRuntime::resize(uint32_t width, uint32_t height) noexcept {
 }
 
 void StudioRuntime::shutdown() noexcept {
+    pending_assets_.clear();
+    vfs_.clear_async_requests();
     if (!initialized_) {
         debug_.reset();
         luau_.reset();

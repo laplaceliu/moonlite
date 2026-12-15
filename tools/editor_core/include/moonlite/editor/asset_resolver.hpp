@@ -28,6 +28,7 @@ public:
     void bind(const std::string& guid, std::string_view vfs_path, AssetType type) noexcept;
     void unbind(std::string_view guid) noexcept;
     bool contains(std::string_view guid) const noexcept;
+    void set_runtime_id(std::string_view guid, uint32_t runtime_id) noexcept;
     const ResolvedAsset* find(std::string_view guid) const noexcept;
     std::string path_for(std::string_view guid) const;
     void clear() noexcept;

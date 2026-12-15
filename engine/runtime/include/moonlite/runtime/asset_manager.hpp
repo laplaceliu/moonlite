@@ -70,6 +70,10 @@ public:
     // Hot-reload hook: reloads any loaded asset matching path
     bool invalidate_path(std::string_view path) noexcept;
 
+    // Retries Loading entries whose files were requested through Vfs::request_async_file().
+    void tick() noexcept;
+    size_t loading_count() const noexcept;
+
     // Evicts assets with ref_count == 0 (oldest last_used_tick first).
     // Pass max_evict == 0 to evict all unused assets.
     size_t evict_unused(size_t max_evict = 0) noexcept;
@@ -85,6 +89,7 @@ private:
         std::string path;
         uint32_t refs{0};
         uint64_t last_used_tick{0};
+        bool async_decode_pending{false};
 
         std::unique_ptr<render::MeshAsset> mesh;
         std::unique_ptr<render::Ktx2Texture> texture;

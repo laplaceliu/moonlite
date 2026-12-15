@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace moonlite {
@@ -61,6 +62,12 @@ public:
     void remove_overlay_file(std::string_view virtual_path) noexcept;
 
     bool exists(std::string_view virtual_path) const noexcept;
+    // Async host fetch bridge: records a missing virtual path so the Worker can
+    // request it from the Renderer/OPFS without blocking the render loop.
+    void request_async_file(std::string_view virtual_path) noexcept;
+    bool pop_async_request(std::string& out_path) noexcept;
+    size_t pending_async_requests() const noexcept { return async_requests_.size(); }
+    void clear_async_requests() noexcept;
     Result<std::vector<std::byte>> read_file(std::string_view virtual_path) noexcept;
     Result<std::shared_ptr<const std::vector<std::byte>>> read_file_shared(std::string_view virtual_path) noexcept;
     Result<std::string> read_text(std::string_view virtual_path) noexcept;
@@ -82,6 +89,8 @@ private:
     std::vector<GpakPackage> packages_;
     std::vector<std::string> host_roots_;
     std::unordered_map<std::string, std::vector<std::byte>> overlay_;
+    std::vector<std::string> async_requests_;
+    std::unordered_set<std::string> async_request_set_;
     std::list<Hash256> lru_order_;
     std::unordered_map<Hash256, CacheNode, Hash256Hasher> hash_cache_;
     OpfsCacheBridge opfs_;

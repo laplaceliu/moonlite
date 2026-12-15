@@ -136,6 +136,26 @@ void Vfs::remove_overlay_file(std::string_view virtual_path) noexcept {
     stats_.overlay_files = overlay_.size();
 }
 
+void Vfs::request_async_file(std::string_view virtual_path) noexcept {
+    if (!is_safe_virtual_path(virtual_path)) return;
+    std::string path(virtual_path);
+    if (!async_request_set_.insert(path).second) return;
+    async_requests_.push_back(std::move(path));
+}
+
+bool Vfs::pop_async_request(std::string& out_path) noexcept {
+    if (async_requests_.empty()) return false;
+    out_path = std::move(async_requests_.front());
+    async_requests_.erase(async_requests_.begin());
+    async_request_set_.erase(out_path);
+    return true;
+}
+
+void Vfs::clear_async_requests() noexcept {
+    async_requests_.clear();
+    async_request_set_.clear();
+}
+
 bool Vfs::exists(std::string_view virtual_path) const noexcept {
     if (!is_safe_virtual_path(virtual_path)) return false;
     if (overlay_.find(std::string(virtual_path)) != overlay_.end()) return true;

@@ -81,8 +81,16 @@ AssetHandle AssetManager::load_impl(AssetType type, std::string_view path, bool 
 
     if (need_decode) {
         if (async) {
+            {
+                std::lock_guard lock(mutex_);
+                if (id < entries_.size() && entries_[id]) entries_[id]->async_decode_pending = true;
+            }
             (void)tasks_.add_task("AssetDecode", [this, id]() -> Result<TaskState> {
                 decode_entry(id);
+                {
+                    std::lock_guard lock(mutex_);
+                    if (id < entries_.size() && entries_[id]) entries_[id]->async_decode_pending = false;
+                }
                 return TaskState::Completed;
             });
         } else {
@@ -104,6 +112,11 @@ void AssetManager::decode_entry(uint32_t id) noexcept {
 
     auto raw = vfs_.read_file(path);
     if (!raw) {
+        if (raw.error().code == ErrorCode::NotFound) {
+            // Keep the entry in Loading and ask the host bridge to fetch it asynchronously.
+            vfs_.request_async_file(path);
+            return;
+        }
         std::lock_guard lock(mutex_);
         if (id < entries_.size() && entries_[id]) {
             entries_[id]->state = AssetState::Failed;
@@ -252,6 +265,35 @@ bool AssetManager::invalidate_path(std::string_view path) noexcept {
         decode_entry(id);
     }
     return !to_reload.empty();
+}
+
+void AssetManager::tick() noexcept {
+    std::vector<std::pair<uint32_t, std::string>> loading;
+    {
+        std::lock_guard lock(mutex_);
+        for (size_t i = 1; i < entries_.size(); ++i) {
+            if (entries_[i] && entries_[i]->state == AssetState::Loading &&
+                !entries_[i]->async_decode_pending) {
+                loading.emplace_back(static_cast<uint32_t>(i), entries_[i]->path);
+            }
+        }
+    }
+    for (const auto& [id, path] : loading) {
+        if (vfs_.exists(path)) {
+            decode_entry(id);
+        } else {
+            vfs_.request_async_file(path);
+        }
+    }
+}
+
+size_t AssetManager::loading_count() const noexcept {
+    std::lock_guard lock(mutex_);
+    size_t n = 0;
+    for (size_t i = 1; i < entries_.size(); ++i) {
+        if (entries_[i] && entries_[i]->state == AssetState::Loading) ++n;
+    }
+    return n;
 }
 
 size_t AssetManager::evict_unused(size_t max_evict) noexcept {

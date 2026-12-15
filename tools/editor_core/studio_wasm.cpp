@@ -335,6 +335,20 @@ EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_vfs_read(const char* path, uint8_t* out,
     return 0;
 }
 
+EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_vfs_next_request(uint8_t* out, uint32_t cap,
+                                                         uint32_t* out_len) noexcept {
+    if (!g_runtime) return -1;
+    std::string path;
+    if (!g_runtime->poll_vfs_request(path)) {
+        if (out_len) *out_len = 0;
+        return 0;
+    }
+    if (out_len) *out_len = static_cast<uint32_t>(path.size());
+    if (!out || cap < path.size()) return -2;
+    if (!path.empty()) std::memcpy(out, path.data(), path.size());
+    return 0;
+}
+
 EMSCRIPTEN_KEEPALIVE int ml_studio_wasm_play_control(uint32_t op) noexcept {
     if (!g_runtime) return -1;
     return g_runtime->play_control(op) ? 0 : -1;

@@ -23,6 +23,12 @@ bool AssetResolver::contains(std::string_view guid) const noexcept {
     return records_.find(std::string(guid)) != records_.end();
 }
 
+void AssetResolver::set_runtime_id(std::string_view guid, uint32_t runtime_id) noexcept {
+    if (auto it = records_.find(std::string(guid)); it != records_.end()) {
+        it->second.runtime_id = runtime_id;
+    }
+}
+
 const ResolvedAsset* AssetResolver::find(std::string_view guid) const noexcept {
     const auto it = records_.find(std::string(guid));
     return it == records_.end() ? nullptr : &it->second;

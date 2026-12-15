@@ -64,6 +64,11 @@ public:
     StudioSnapshot build_snapshot() noexcept;
     bool publish_snapshot(std::span<uint8_t> ring_buffer) noexcept;
 
+    // Async VFS host bridge (Worker -> Renderer/OPFS)
+    bool poll_vfs_request(std::string& out_path) noexcept;
+    void request_vfs_file(std::string_view path) noexcept;
+    void process_pending_assets() noexcept;
+
     // Editing / scene lifecycle
     bool open_scene(std::span<const std::byte> data) noexcept;
     Result<std::vector<std::byte>> save_scene(std::string_view name = "Scene") const noexcept;
@@ -104,9 +109,17 @@ private:
     void rebuild_physics_from_world() noexcept;
     void start_play_scripts() noexcept;
     bool handle_external_command(CommandType type, const EditorCommand& cmd) noexcept;
+    struct PendingAssetRequest {
+        std::string path;
+        std::string guid;
+        AssetType type{AssetType::Mesh};
+    };
+
     Result<uint32_t> load_mesh_asset(std::string_view path) noexcept;
     Result<uint32_t> load_material_asset(std::string_view path) noexcept;
     Result<uint32_t> load_texture_asset(std::string_view path) noexcept;
+    void track_pending_asset(std::string_view path, std::string_view guid, AssetType type) noexcept;
+    void apply_resolved_asset(const PendingAssetRequest& request, uint32_t runtime_id) noexcept;
     void resolve_scene_assets(SceneDocument& doc) noexcept;
 
     StudioRuntimeConfig cfg_;
@@ -133,6 +146,7 @@ private:
     float camera_yaw_{0.0f};
     float camera_pitch_{-0.32f};
     std::vector<render::PointLight> render_lights_;
+    std::vector<PendingAssetRequest> pending_assets_;
 
     uint32_t width_{1280};
     uint32_t height_{720};

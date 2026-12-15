@@ -777,6 +777,53 @@ void test_command_service_json_rpc() {
     EC_CHECK(!bus.in_transaction());
 }
 
+void test_asset_manager_async_vfs_request() {
+    using namespace moonlite;
+    Vfs vfs;
+    TaskGraph tasks;
+    AssetManager assets(vfs, tasks);
+    auto cube = render::MeshAsset::serialize(render::MeshAsset::make_unit_cube());
+    EC_CHECK(cube.has_value());
+    if (!cube) return;
+
+    auto handle = assets.load_mesh("assets/deferred.mesh", true);
+    EC_CHECK(handle.valid());
+    tasks.tick();
+    EC_CHECK(assets.state(handle) == AssetState::Loading);
+    EC_CHECK(assets.loading_count() == 1);
+
+    std::string request;
+    EC_CHECK(vfs.pop_async_request(request));
+    EC_CHECK(request == "assets/deferred.mesh");
+    EC_CHECK(!vfs.pop_async_request(request));
+
+    assets.tick();
+    EC_CHECK(assets.state(handle) == AssetState::Loading);
+    EC_CHECK(vfs.pop_async_request(request));
+    EC_CHECK(request == "assets/deferred.mesh");
+
+    vfs.put_overlay_file("assets/deferred.mesh", *cube);
+    assets.tick();
+    EC_CHECK(assets.state(handle) == AssetState::Ready);
+    EC_CHECK(assets.loading_count() == 0);
+    EC_CHECK(assets.get_mesh(handle) != nullptr);
+
+    vfs.remove_overlay_file("assets/deferred.mesh");
+    EC_CHECK(assets.invalidate_path("assets/deferred.mesh"));
+    EC_CHECK(assets.state(handle) == AssetState::Loading);
+    EC_CHECK(vfs.pop_async_request(request));
+    EC_CHECK(request == "assets/deferred.mesh");
+    vfs.put_overlay_file("assets/deferred.mesh", *cube);
+    assets.tick();
+    EC_CHECK(assets.state(handle) == AssetState::Ready);
+
+    vfs.request_async_file("scripts/late.luau");
+    vfs.request_async_file("scripts/late.luau");
+    EC_CHECK(vfs.pending_async_requests() == 1);
+    vfs.clear_async_requests();
+    EC_CHECK(vfs.pending_async_requests() == 0);
+}
+
 void test_worker_platform_host_input() {
     using namespace moonlite;
     platform::WorkerPlatformHost host(platform::ViewportConfig{640, 360, 1.0f, "worker"});
@@ -819,6 +866,7 @@ int main() {
     test_asset_resolver_and_scene_refs();
     test_debug_session_controller();
     test_command_service_json_rpc();
+    test_asset_manager_async_vfs_request();
     test_studio_runtime_headless();
     test_worker_platform_host_input();
 
