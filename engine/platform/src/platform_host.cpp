@@ -262,6 +262,7 @@ EM_JS(void, ml_web_hook_input, (), {
         st.keys[e.code] = true;
         if (!e.repeat) {
             if (e.code === 'Space') st.latch |= (1 << 2);
+            if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') st.latch |= (1 << 3);
             if (e.code === 'KeyF' || e.code === 'KeyQ') st.latch |= (1 << 3);
             if (e.code === 'KeyE') st.latch |= (1 << 4);
             if (e.code === 'Tab' || e.code === 'F1') st.latch |= (1 << 5);
@@ -414,7 +415,7 @@ EM_JS(int, ml_web_buttons, (), {
     let b = s.btns | (s.latch || 0);
     s.latch = 0;
     if (k['Space']) b |= (1 << 2);
-    if (k['KeyF'] || k['KeyQ']) b |= (1 << 3);
+    if (k['ShiftLeft'] || k['ShiftRight'] || k['KeyF'] || k['KeyQ']) b |= (1 << 3);
     if (k['KeyE']) b |= (1 << 4);
     if (k['Tab'] || k['F1']) b |= (1 << 5);
     if (k['KeyB']) b |= (1 << 6);

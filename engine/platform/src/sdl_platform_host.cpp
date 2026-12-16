@@ -232,7 +232,8 @@ bool SdlPlatformHost::poll_events() noexcept {
     if (mb & SDL_BUTTON_LMASK) btns |= InputSnapshot::kBtnFire;
     if (mb & SDL_BUTTON_RMASK) btns |= InputSnapshot::kBtnShockwave;
     if (key_down(SDL_SCANCODE_SPACE)) btns |= InputSnapshot::kBtnDash;
-    if (key_down(SDL_SCANCODE_F) || key_down(SDL_SCANCODE_Q)) btns |= InputSnapshot::kBtnFlare;
+    if (key_down(SDL_SCANCODE_LSHIFT) || key_down(SDL_SCANCODE_RSHIFT) ||
+        key_down(SDL_SCANCODE_F) || key_down(SDL_SCANCODE_Q)) btns |= InputSnapshot::kBtnFlare;
     if (key_down(SDL_SCANCODE_E)) btns |= InputSnapshot::kBtnWeaponSwitch;
     if (key_down(SDL_SCANCODE_TAB) || key_down(SDL_SCANCODE_F1)) btns |= InputSnapshot::kBtnToggleHud;
     if (key_down(SDL_SCANCODE_B)) btns |= InputSnapshot::kBtnBerserk;
