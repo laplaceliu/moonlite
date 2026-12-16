@@ -288,8 +288,11 @@ EM_JS(void, ml_web_hook_input, (), {
         }
     });
     window.addEventListener('mousedown', (e) => {
+        // DOM chrome (HUD buttons, title-screen language switch, overlays) must not leak into the
+        // game's primary/secondary mouse input; only clicks on the game canvas drive gameplay.
+        const c = document.querySelector('#canvas');
+        if (!c || (e.target !== c && !(c.contains && c.contains(e.target)))) return;
         if (st.capture) {
-            const c = document.querySelector('#canvas');
             if (c && document.pointerLockElement !== c && c.requestPointerLock) {
                 try { c.requestPointerLock(); } catch (err) {}
             }
@@ -309,6 +312,8 @@ EM_JS(void, ml_web_hook_input, (), {
     const halfW = () => (window.innerWidth || 640) * 0.5;
     window.addEventListener('pointerdown', (e) => {
         if (e.pointerType !== 'touch') return;
+        const canvasTarget = document.querySelector('#canvas');
+        if (!canvasTarget || (e.target !== canvasTarget && !(canvasTarget.contains && canvasTarget.contains(e.target)))) return;
         if (e.clientX < halfW() && stickId === null) {
             stickId = e.pointerId; stickOx = e.clientX; stickOy = e.clientY;
         } else if (lookId === null) {

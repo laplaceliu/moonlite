@@ -12,6 +12,7 @@ target_include_directories(moonlite_runtime PUBLIC
 
 target_link_libraries(moonlite_runtime PUBLIC
     moonlite_core
+    moonlite_localization
     moonlite_ecs
     moonlite_vfs
     moonlite_script_luau

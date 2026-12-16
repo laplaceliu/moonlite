@@ -172,6 +172,9 @@ public:
     const FontAtlas* ui_font_atlas() const noexcept {
         return ui_font_ttf_active_ ? &ui_font_atlas_ : nullptr;
     }
+    // Pixel width of `text` (widest line) using the active UI font. Rasterizes missing glyphs
+    // on demand; returns 0 when no TrueType font is loaded so callers can fall back to an estimate.
+    float measure_ui_text(std::string_view text, float scale = 1.0f) noexcept;
 
     uint32_t register_mesh(rhi::RhiDevice& device, const MeshAsset& mesh) noexcept;
     uint32_t register_ktx2_texture(rhi::RhiDevice& device, const Ktx2Texture& ktx) noexcept;

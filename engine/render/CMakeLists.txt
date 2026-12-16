@@ -70,3 +70,11 @@ target_link_libraries(moonlite_render PUBLIC
 )
 
 moonlite_configure_target(moonlite_render)
+
+if(EMSCRIPTEN)
+    # Multilingual UI fallback font (ASCII + full GB2312 Hanzi subset) baked into the virtual FS so
+    # browser builds can render Chinese and English UI text without OS font access.
+    target_link_options(moonlite_render PUBLIC
+        "SHELL:--embed-file ${CMAKE_CURRENT_SOURCE_DIR}/assets/ui_font.ttf@/moonlite/ui_font.ttf"
+    )
+endif()

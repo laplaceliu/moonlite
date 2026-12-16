@@ -4396,6 +4396,92 @@ void test_m4_forge_editor() {
 #endif
 }
 #endif
+
+void test_localization_subsystem() {
+    using namespace moonlite;
+    std::printf("[Test] Localization subsystem (locales/catalogs/fallback/Luau bindings)...\n");
+
+    // Pure registry behaviour
+    localization::Localization loc("en-US");
+    ML_CHECK(loc.locale() == "en-US");
+    ML_CHECK(localization::Localization::normalize_locale(" zh_cn ") == "zh-CN");
+    ML_CHECK(localization::Localization::normalize_locale("EN-us") == "en-US");
+    ML_CHECK(localization::Localization::normalize_locale("zh-hans-cn") == "zh-Hans-CN");
+    ML_CHECK(localization::Localization::normalize_locale("  ").empty());
+    ML_CHECK(localization::Localization::normalize_locale("zh/C" ).empty());
+    ML_CHECK(localization::Localization::base_language("zh-CN") == "zh");
+
+    loc.register_locale("en-US", "English");
+    loc.register_locale("zh-CN", "简体中文");
+    ML_CHECK(loc.locales().size() == 2);
+    loc.add_catalog_entry("en-US", "menu.start", "Start");
+    loc.add_catalog_entry("en-US", "menu.only_en", "English only");
+    loc.add_catalog_entry("zh-CN", "menu.start", "开始");
+    ML_CHECK(loc.catalog_size("zh-CN") == 1);
+    ML_CHECK(loc.translate("menu.start") == "Start");
+    ML_CHECK(loc.translate("menu.only_en") == "English only");
+    ML_CHECK(loc.translate("missing.key") == "missing.key");
+    ML_CHECK(loc.has_key("menu.start") && !loc.has_key("missing.key"));
+
+    // Locale switching with base-language resolution (zh / zh-Hans-CN -> zh-CN)
+    ML_CHECK(loc.set_locale("zh-Hans-CN"));
+    ML_CHECK(loc.locale() == "zh-CN");
+    ML_CHECK(loc.translate("menu.start") == "开始");
+    ML_CHECK(loc.translate("menu.only_en") == "English only"); // active locale falls back to en-US
+    ML_CHECK(loc.set_locale("zh"));
+    ML_CHECK(loc.locale() == "zh-CN");
+    ML_CHECK(!loc.set_locale(""));
+    ML_CHECK(loc.set_locale("fr-FR"));
+    ML_CHECK(loc.locale() == "fr-FR");
+    ML_CHECK(loc.translate("menu.start") == "Start"); // unknown locale -> fallback catalog
+    const uint64_t rev_before = loc.revision();
+    loc.set_locale("fr-FR");
+    ML_CHECK(loc.revision() == rev_before);
+
+    // Engine integration + Luau bindings
+    {
+        platform::HeadlessPlatformHost host;
+        EngineConfig cfg{};
+        cfg.enable_webgpu = false;
+        cfg.render_to_surface = false;
+        cfg.enable_native_audio = false;
+        cfg.enable_profiler = false;
+        cfg.script_config.default_cpu_deadline_ms = 20.0;
+        cfg.dev_flags = {{"locale", "zh-CN"}};
+        MoonLiteEngine engine(host, cfg);
+        ML_CHECK(engine.initialize().has_value());
+        ML_CHECK(engine.localization().locale() == "zh-CN");
+        auto& vm = engine.luau();
+        ML_CHECK(vm.exec_source(R"LUA(
+assert(moonlite.get_locale() == "zh-CN")
+moonlite.register_locale("zh-CN", "简体中文")
+moonlite.register_locale("en-US", "English")
+local n_zh = moonlite.load_catalog("zh-CN", { ["menu.start"] = "开始", ["hud.hp"] = "生命 {value}" })
+assert(n_zh == 2, tostring(n_zh))
+local n_en = moonlite.load_catalog("en-US", { ["menu.start"] = "Start", ["hud.hp"] = "HP {value}" })
+assert(n_en == 2, tostring(n_en))
+assert(moonlite.tr("menu.start") == "开始")
+assert(moonlite.tr("unknown.key") == "unknown.key")
+local list = moonlite.locales()
+assert(#list == 2, tostring(#list))
+assert(list[1].code == "zh-CN" and list[1].name == "简体中文", tostring(list[1].code))
+assert(moonlite.set_locale("en-US") == true)
+assert(moonlite.get_locale() == "en-US")
+assert(moonlite.tr("menu.start") == "Start")
+assert(moonlite.tr("hud.hp") == "HP {value}")
+assert(moonlite.set_locale("zh-cn") == true)
+assert(moonlite.get_locale() == "zh-CN")
+assert(moonlite.set_locale("zh_CN") == true)
+assert(moonlite.get_locale() == "zh-CN")
+assert(moonlite.set_locale("!") == false)
+assert(moonlite.measure_text("ABC", 1.0) > 0)
+assert(moonlite.measure_text("中文", 1.0) > 0)
+)LUA", "i18n_bindings").has_value());
+        ML_CHECK(engine.localization().translate("menu.start") == "开始");
+        ML_CHECK(vm.exec_source("assert(moonlite.tr('menu.start') == '开始')", "i18n_bindings_check").has_value());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -4417,6 +4503,7 @@ int main() {
     test_p0_p1_production_features();
     test_m1_scene_data_model();
     test_m1_script_bindings();
+    test_localization_subsystem();
     test_m1_core_breach_luau();
     test_m2_native_audio_output();
     test_m2_ogg_opus_decoder();

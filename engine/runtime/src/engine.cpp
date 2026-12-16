@@ -373,6 +373,41 @@ struct MoonLiteEngine::ScriptBridge final : script::IScriptEngineBridge, script:
         return true;
     }
 
+    bool bridge_set_locale(std::string_view locale) noexcept override {
+        return self->localization_.set_locale(locale);
+    }
+    bool bridge_get_locale(std::string& out) noexcept override {
+        out = self->localization_.locale();
+        return true;
+    }
+    void bridge_register_locale(std::string_view code, std::string_view name) noexcept override {
+        self->localization_.register_locale(code, name);
+    }
+    uint32_t bridge_locales(std::vector<std::string>& codes,
+                            std::vector<std::string>& names) noexcept override {
+        const auto list = self->localization_.locales();
+        codes.clear();
+        names.clear();
+        codes.reserve(list.size());
+        names.reserve(list.size());
+        for (const auto& entry : list) {
+            codes.push_back(entry.code);
+            names.push_back(entry.name);
+        }
+        return static_cast<uint32_t>(list.size());
+    }
+    uint32_t bridge_add_catalog_entry(std::string_view locale, std::string_view key,
+                                      std::string_view text) noexcept override {
+        self->localization_.add_catalog_entry(locale, key, text);
+        return 1;
+    }
+    bool bridge_translate(std::string_view key, std::string& out) noexcept override {
+        return self->localization_.lookup(key, out);
+    }
+    float bridge_measure_text(std::string_view text, float scale) noexcept override {
+        return self->renderer_.measure_ui_text(text, scale);
+    }
+
     uint32_t bridge_material(std::string_view name) noexcept override {
         return self->materials_->resolve(name);
     }
@@ -416,6 +451,7 @@ struct MoonLiteEngine::ScriptBridge final : script::IScriptEngineBridge, script:
 MoonLiteEngine::MoonLiteEngine(platform::PlatformHost& host, EngineConfig cfg) noexcept
     : host_(host),
       config_(cfg),
+      localization_(cfg.default_locale),
       jobs_(0, cfg.single_threaded),
       loop_(cfg.loop_config),
       assets_(vfs_, task_graph_),
@@ -423,7 +459,14 @@ MoonLiteEngine::MoonLiteEngine(platform::PlatformHost& host, EngineConfig cfg) n
       rhi_(cfg.adapter_caps),
       physics_(&jobs_),
       script_bridge_(std::make_unique<ScriptBridge>(this)),
-      luau_(std::make_unique<script::LuauVm>(world_, vfs_, cfg.script_config)) {}
+      luau_(std::make_unique<script::LuauVm>(world_, vfs_, cfg.script_config)) {
+    for (const auto& [name, value] : cfg.dev_flags) {
+        if (name == "locale" || name == "lang") {
+            (void)localization_.set_locale(value);
+            break;
+        }
+    }
+}
 
 MoonLiteEngine::~MoonLiteEngine() noexcept {
     // Explicitly close net endpoints, mod VMs and Luau VM before ScriptBridge/ECS/RHI/Audio/Memory subsystems are destroyed.
@@ -734,6 +777,10 @@ bool MoonLiteEngine::load_ui_font_from_vfs(std::string_view vfs_path, float pixe
     auto bytes = vfs_.read_file(vfs_path);
     if (!bytes) return false;
     return renderer_.load_ui_font_ttf(rhi_, *bytes, pixel_height);
+}
+
+float MoonLiteEngine::measure_ui_text(std::string_view text, float scale) noexcept {
+    return renderer_.measure_ui_text(text, scale);
 }
 
 bool MoonLiteEngine::build_navmesh_from_grid(uint32_t width, uint32_t depth, float cell_size,

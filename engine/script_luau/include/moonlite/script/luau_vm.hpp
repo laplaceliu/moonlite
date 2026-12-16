@@ -225,6 +225,37 @@ struct IScriptEngineBridge {
         (void)name; (void)out;
         return false;
     }
+    // ---- Localization / i18n bindings ----
+    virtual bool bridge_set_locale(std::string_view locale) noexcept {
+        (void)locale;
+        return false;
+    }
+    virtual bool bridge_get_locale(std::string& out) noexcept {
+        (void)out;
+        return false;
+    }
+    virtual void bridge_register_locale(std::string_view code, std::string_view name) noexcept {
+        (void)code; (void)name;
+    }
+    virtual uint32_t bridge_locales(std::vector<std::string>& codes,
+                                    std::vector<std::string>& names) noexcept {
+        (void)codes; (void)names;
+        return 0;
+    }
+    virtual uint32_t bridge_add_catalog_entry(std::string_view locale, std::string_view key,
+                                              std::string_view text) noexcept {
+        (void)locale; (void)key; (void)text;
+        return 0;
+    }
+    virtual bool bridge_translate(std::string_view key, std::string& out) noexcept {
+        (void)key; (void)out;
+        return false;
+    }
+    // Width in pixels of `text` at UI scale using the active UI font (0 = unavailable).
+    virtual float bridge_measure_text(std::string_view text, float scale) noexcept {
+        (void)text; (void)scale;
+        return 0.0f;
+    }
     virtual uint32_t bridge_material(std::string_view name) noexcept {
         (void)name;
         return 0;

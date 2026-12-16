@@ -853,6 +853,16 @@ void ForwardPlusRenderer::queue_ui_text(float x, float y, float scale, std::stri
     }
 }
 
+float ForwardPlusRenderer::measure_ui_text(std::string_view text, float scale) noexcept {
+    if (!ui_font_ttf_active_ || ui_font_atlas_.width() == 0) return 0.0f;
+    const size_t dynamic_before = ui_font_atlas_.dynamic_glyph_count();
+    (void)ui_font_atlas_.ensure_glyphs(text);
+    if (ui_font_atlas_.dynamic_glyph_count() != dynamic_before) {
+        ui_font_atlas_dirty_ = true;
+    }
+    return ui_font_atlas_.measure_text(text, scale).x;
+}
+
 bool ForwardPlusRenderer::load_ui_font_ttf(rhi::RhiDevice& device, std::span<const std::byte> ttf_bytes,
                                            float pixel_height, uint32_t atlas_w, uint32_t atlas_h) noexcept {
     auto loaded = FontAtlas::load_ttf(ttf_bytes, pixel_height, atlas_w, atlas_h);
@@ -884,8 +894,26 @@ bool ForwardPlusRenderer::load_ui_font_ttf(rhi::RhiDevice& device, std::span<con
 
 bool ForwardPlusRenderer::load_ui_font_system(rhi::RhiDevice& device, float pixel_height) noexcept {
 #if defined(__EMSCRIPTEN__)
-    // Browsers expose no OS font files; use the embedded 12 KB ASCII subset so WebGPU builds get
-    // crisp readable HUD text instead of the placeholder box atlas.
+    // Browsers expose no OS font files: load the multilingual fallback font (ASCII + GB2312
+    // Hanzi subset) that moonlite_render embeds into the virtual FS at /moonlite/ui_font.ttf.
+    if (std::FILE* f = std::fopen("/moonlite/ui_font.ttf", "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        const long sz = std::ftell(f);
+        std::rewind(f);
+        if (sz > 16) {
+            std::vector<std::byte> bytes(static_cast<size_t>(sz));
+            const size_t got = std::fread(bytes.data(), 1, bytes.size(), f);
+            std::fclose(f);
+            // Noto's tall em box at 14 px reads small on a 720p HUD; rasterize slightly larger.
+            const float ui_px = (pixel_height < 16.0f) ? pixel_height * 1.16f : pixel_height;
+            if (got == bytes.size() && load_ui_font_ttf(device, bytes, ui_px, 1024, 1024)) {
+                return true;
+            }
+        } else {
+            std::fclose(f);
+        }
+    }
+    // Fallback: tiny ASCII-only embedded subset so text stays readable even without the VFS font.
     const std::span<const std::byte> embedded(
         reinterpret_cast<const std::byte*>(embedded_ui_font::kTtf), embedded_ui_font::kTtfSize);
     return load_ui_font_ttf(device, embedded, pixel_height, 512, 512);
@@ -923,7 +951,7 @@ bool ForwardPlusRenderer::load_ui_font_system(rhi::RhiDevice& device, float pixe
         const size_t got = std::fread(bytes.data(), 1, bytes.size(), f);
         std::fclose(f);
         if (got != bytes.size()) continue;
-        if (load_ui_font_ttf(device, bytes, pixel_height)) return true;
+        if (load_ui_font_ttf(device, bytes, pixel_height, 1024, 1024)) return true;
     }
     return false;
 #endif

@@ -12,6 +12,7 @@
 #include "moonlite/core/task_graph.hpp"
 #include "moonlite/ecs/transform_system.hpp"
 #include "moonlite/ecs/world.hpp"
+#include "moonlite/localization/localization.hpp"
 #include "moonlite/navmesh/navmesh.hpp"
 #include "moonlite/net/net.hpp"
 #include "moonlite/physics/physics_world.hpp"
@@ -74,6 +75,9 @@ struct EngineConfig {
     std::vector<std::pair<std::string, std::string>> dev_flags{};
     // Optional project-bundled TTF/OTF path (VFS-relative) used for CJK-capable UI text.
     std::string ui_font_vfs_path{};
+    // Active locale at startup (BCP-47 style, e.g. "en-US" / "zh-CN").
+    // A dev flag named "locale" or "lang" overrides this in the engine constructor.
+    std::string default_locale{"en-US"};
 };
 
 // MoonLite Engine Runtime Facade.
@@ -118,6 +122,8 @@ public:
     physics::PhysicsWorld& physics() noexcept { return physics_; }
     audio::AudioEngine& audio() noexcept { return audio_; }
     script::LuauVm& luau() noexcept { return *luau_; }
+    localization::Localization& localization() noexcept { return localization_; }
+    const localization::Localization& localization() const noexcept { return localization_; }
     core::FrameProfiler& profiler() noexcept { return profiler_; }
     const core::FrameProfiler& profiler() const noexcept { return profiler_; }
     void set_profiler_enabled(bool enabled) noexcept {
@@ -144,6 +150,8 @@ public:
     bool load_ui_font_ttf(std::span<const std::byte> ttf_bytes, float pixel_height = 16.0f) noexcept;
     bool load_ui_font_system(float pixel_height = 16.0f) noexcept;
     bool load_ui_font_from_vfs(std::string_view vfs_path, float pixel_height = 16.0f) noexcept;
+    // Pixel width of `text` (widest line) using the active UI font; 0 when no font is loaded.
+    float measure_ui_text(std::string_view text, float scale = 1.0f) noexcept;
 
     // ---- M4 NavMesh runtime integration ----
     bool build_navmesh_from_grid(uint32_t width, uint32_t depth, float cell_size,
@@ -200,6 +208,7 @@ private:
 
     platform::PlatformHost& host_;
     EngineConfig config_;
+    localization::Localization localization_;
 
     // Subsystem destruction order: reverse of declaration!
     // LuauVm is declared LAST (or held via unique_ptr destroyed first in ~MoonLiteEngine).

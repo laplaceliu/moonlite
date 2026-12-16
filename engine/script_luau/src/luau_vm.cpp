@@ -1361,6 +1361,146 @@ BindResult impl_dev_flag(lua_State* L) noexcept {
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// Localization / i18n bindings: set_locale, get_locale, register_locale,
+// locales, load_catalog, tr, measure_text.
+// ---------------------------------------------------------------------------
+
+BindResult impl_set_locale(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* locale = lua_tolstring(L, 1, &len);
+    if (!locale || len == 0) return std::unexpected("set_locale expects a locale string");
+    bool ok = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        ok = bridge->bridge_set_locale(std::string_view(locale, len));
+    }
+    lua_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+BindResult impl_get_locale(lua_State* L) noexcept {
+    char buf[64];
+    size_t n = 0;
+    {
+        std::string out;
+        if (auto* bridge = get_vm(L)->engine_bridge(); bridge && bridge->bridge_get_locale(out)) {
+            n = std::min(out.size(), sizeof(buf) - 1);
+            std::memcpy(buf, out.data(), n);
+        } else {
+            const char* fallback = "en-US";
+            n = std::strlen(fallback);
+            std::memcpy(buf, fallback, n);
+        }
+    } // std::string destroyed before any Lua API call that may longjmp
+    lua_pushlstring(L, buf, n);
+    return 1;
+}
+
+BindResult impl_register_locale(lua_State* L) noexcept {
+    size_t clen = 0;
+    size_t nlen = 0;
+    const char* code = lua_tolstring(L, 1, &clen);
+    if (!code || clen == 0) return std::unexpected("register_locale expects a locale code string");
+    const char* name = lua_tolstring(L, 2, &nlen);
+    if (!name) return std::unexpected("register_locale expects a display-name string");
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        bridge->bridge_register_locale(std::string_view(code, clen), std::string_view(name, nlen));
+    }
+    return 0;
+}
+
+BindResult impl_locales(lua_State* L) noexcept {
+    std::vector<std::string> codes;
+    std::vector<std::string> names;
+    uint32_t count = 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        count = bridge->bridge_locales(codes, names);
+    }
+    const size_t n = std::min<size_t>(count, std::min(codes.size(), names.size()));
+    lua_createtable(L, static_cast<int>(n), 0);
+    for (size_t i = 0; i < n; ++i) {
+        lua_createtable(L, 0, 2);
+        lua_pushlstring(L, codes[i].data(), codes[i].size());
+        lua_setfield(L, -2, "code");
+        lua_pushlstring(L, names[i].data(), names[i].size());
+        lua_setfield(L, -2, "name");
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    return 1;
+}
+
+BindResult impl_load_catalog(lua_State* L) noexcept {
+    size_t llen = 0;
+    const char* locale = lua_tolstring(L, 1, &llen);
+    if (!locale || llen == 0) {
+        return std::unexpected("load_catalog expects (locale: string, catalog: {[string]: string})");
+    }
+    if (!lua_istable(L, 2)) return std::unexpected("load_catalog expects a table as arg #2");
+    char loc_buf[64];
+    const size_t loc_n = std::min(llen, sizeof(loc_buf) - 1);
+    std::memcpy(loc_buf, locale, loc_n);
+    auto* bridge = get_vm(L)->engine_bridge();
+    uint32_t count = 0;
+    lua_pushnil(L);
+    while (lua_next(L, 2) != 0) {
+        // key at -2, value at -1
+        if (lua_type(L, -2) == LUA_TSTRING && lua_type(L, -1) == LUA_TSTRING) {
+            size_t klen = 0;
+            size_t vlen = 0;
+            const char* k = lua_tolstring(L, -2, &klen);
+            const char* v = lua_tolstring(L, -1, &vlen);
+            if (bridge && k && v && klen > 0) {
+                count += bridge->bridge_add_catalog_entry(
+                    std::string_view(loc_buf, loc_n), std::string_view(k, klen),
+                    std::string_view(v, vlen));
+            }
+        }
+        lua_pop(L, 1);
+    }
+    lua_pushnumber(L, static_cast<double>(count));
+    return 1;
+}
+
+BindResult impl_translate(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* key = lua_tolstring(L, 1, &len);
+    if (!key || len == 0) return std::unexpected("tr expects a key string");
+    // Scratch buffer kept alive across lua_pushlstring (which may longjmp on OOM).
+    static thread_local std::string scratch;
+    scratch.clear();
+    bool found = false;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        found = bridge->bridge_translate(std::string_view(key, len), scratch);
+    }
+    if (!found) {
+        lua_pushlstring(L, key, len);
+        return 1;
+    }
+    lua_pushlstring(L, scratch.data(), scratch.size());
+    return 1;
+}
+
+BindResult impl_measure_text(lua_State* L) noexcept {
+    size_t len = 0;
+    const char* text = lua_tolstring(L, 1, &len);
+    if (!text) return std::unexpected("measure_text expects a string");
+    double scale = 1.0;
+    if (!lua_isnoneornil(L, 2)) {
+        if (!lua_isnumber(L, 2)) return std::unexpected("measure_text expects a numeric scale");
+        scale = lua_tonumber(L, 2);
+    }
+    float width = 0.0f;
+    if (auto* bridge = get_vm(L)->engine_bridge()) {
+        width = bridge->bridge_measure_text(std::string_view(text, len), static_cast<float>(scale));
+    }
+    if (!(width > 0.0f)) {
+        // Conservative fallback matching the legacy built-in atlas estimate (7.2 px per byte).
+        width = static_cast<float>(len) * 7.2f * static_cast<float>(scale);
+    }
+    lua_pushnumber(L, static_cast<double>(width));
+    return 1;
+}
+
 BindResult impl_navmesh_build(lua_State* L) noexcept {
     float width_f = 0.0f, depth_f = 0.0f, cell = 0.0f;
     if (!read_f32(L, 1, width_f) || !read_f32(L, 2, depth_f) || !read_f32(L, 3, cell)) {
@@ -1689,6 +1829,13 @@ constexpr ApiRegEntry kMoonliteApiRegistry[] = {
     {"viewport", luau_trampoline<impl_viewport>, "viewport: () -> (width: number, height: number)"},
     {"set_mouse_capture", luau_trampoline<impl_set_mouse_capture>, "set_mouse_capture: (enabled: boolean) -> ()"},
     {"dev_flag", luau_trampoline<impl_dev_flag>, "dev_flag: (name: string) -> string?"},
+    {"set_locale", luau_trampoline<impl_set_locale>, "set_locale: (locale: string) -> boolean"},
+    {"get_locale", luau_trampoline<impl_get_locale>, "get_locale: () -> string"},
+    {"register_locale", luau_trampoline<impl_register_locale>, "register_locale: (code: string, name: string) -> ()"},
+    {"locales", luau_trampoline<impl_locales>, "locales: () -> { { code: string, name: string } }"},
+    {"load_catalog", luau_trampoline<impl_load_catalog>, "load_catalog: (locale: string, catalog: {[string]: string}) -> number"},
+    {"tr", luau_trampoline<impl_translate>, "tr: (key: string) -> string"},
+    {"measure_text", luau_trampoline<impl_measure_text>, "measure_text: (text: string, scale: number?) -> number"},
     {"navmesh_build", luau_trampoline<impl_navmesh_build>, "navmesh_build: (width: number, depth: number, cellSize: number, blocked: string, originX: number?, originZ: number?) -> boolean"},
     {"navmesh_clear", luau_trampoline<impl_navmesh_clear>, "navmesh_clear: () -> ()"},
     {"navmesh_has", luau_trampoline<impl_navmesh_has>, "navmesh_has: () -> boolean"},
