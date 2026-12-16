@@ -2,7 +2,6 @@
 
 option(MOONLITE_BUILD_TESTS "Build MoonLite unit and integration tests" ON)
 option(MOONLITE_BUILD_TOOLS "Build MoonLite CLI tools (forge)" ON)
-option(MOONLITE_BUILD_SAMPLES "Build MoonLite sample vertical slice" ON)
 option(MOONLITE_ENABLE_ASAN "Enable AddressSanitizer and LeakSanitizer" OFF)
 option(MOONLITE_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
 option(MOONLITE_ENABLE_LTO "Enable Link Time Optimization" OFF)

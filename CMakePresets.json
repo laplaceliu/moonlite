@@ -15,7 +15,6 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "MOONLITE_BUILD_TOOLS": "ON",
-        "MOONLITE_BUILD_SAMPLES": "OFF",
         "MOONLITE_BUILD_TESTS": "OFF",
         "MOONLITE_SINGLE_THREADED": "ON",
         "MOONLITE_ENABLE_LUAU_COMPILER": "ON",

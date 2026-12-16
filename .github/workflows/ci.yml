@@ -26,7 +26,6 @@ jobs:
           -DMOONLITE_ENABLE_WEBGPU=OFF
           -DMOONLITE_ENABLE_SDL3=ON
           -DMOONLITE_BUILD_TOOLS=ON
-          -DMOONLITE_BUILD_SAMPLES=ON
           -DMOONLITE_BUILD_TESTS=ON
       - name: Build
         run: cmake --build build --config Release --parallel 3
@@ -47,7 +46,6 @@ jobs:
           -DMOONLITE_ENABLE_WEBGPU=OFF
           -DMOONLITE_ENABLE_SDL3=OFF
           -DMOONLITE_BUILD_TOOLS=ON
-          -DMOONLITE_BUILD_SAMPLES=OFF
           -DMOONLITE_BUILD_TESTS=ON
       - name: Build
         run: cmake --build build-sanitize --target moonlite_tests moonlite_forge --parallel 3
@@ -78,11 +76,10 @@ jobs:
           -DMOONLITE_BUILD_TOOLS=OFF
           -DMOONLITE_ENABLE_WEBGPU=OFF
       - name: Build WASM
-        run: cmake --build build-wasm --target moonlite_vertical_slice moonlite_luau_size_probe moonlite_net --parallel 3
+        run: cmake --build build-wasm --target moonlite_luau_size_probe moonlite_net --parallel 3
       - name: Run WASM smoke
         run: |
           node build-wasm/tests/moonlite_luau_size_probe.js
-          node build-wasm/samples/moonlite_vertical_slice.js
       - name: WASM Brotli size gate
         run: python3 tools/ci/wasm_size_gate.py --build-dir build-wasm
 

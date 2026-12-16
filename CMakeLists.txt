@@ -11,6 +11,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+set(MOONLITE_ENGINE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerOptions)
 include(Dependencies)
@@ -19,10 +20,6 @@ add_subdirectory(engine)
 
 if(MOONLITE_BUILD_TOOLS)
     add_subdirectory(tools)
-endif()
-
-if(MOONLITE_BUILD_SAMPLES)
-    add_subdirectory(samples)
 endif()
 
 if(MOONLITE_BUILD_TESTS)

@@ -6,13 +6,13 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_custom_command(
     OUTPUT "${MOONLITE_GENERATED_SHADER_HEADER}"
     COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_SOURCE_DIR}/cmake/slang_to_header.py"
+        "${MOONLITE_ENGINE_SOURCE_DIR}/cmake/slang_to_header.py"
         --slangc "${MOONLITE_SLANGC}"
         --shader-dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
         --out-dir "${MOONLITE_GENERATED_SHADER_DIR}/wgsl"
         --out-header "${MOONLITE_GENERATED_SHADER_HEADER}"
     DEPENDS
-        "${CMAKE_SOURCE_DIR}/cmake/slang_to_header.py"
+        "${MOONLITE_ENGINE_SOURCE_DIR}/cmake/slang_to_header.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gpu_cull.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cluster_light.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/depth_prepass.slang"

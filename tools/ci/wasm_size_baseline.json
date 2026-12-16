@@ -1,11 +1,7 @@
 {
   "artifacts": {
-    "moonlite_app_runner": 367403,
-    "moonlite_core_breach": 378156,
     "moonlite_luau_size_probe": 126095,
-    "moonlite_studio": 512587,
-    "moonlite_vertical_slice": 367062,
-    "moonlite_windborne_isle": 387594
+    "moonlite_studio": 512587
   },
   "threshold_bytes": 30720,
   "core_max_brotli_bytes": 1887436,

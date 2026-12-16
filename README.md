@@ -9,17 +9,14 @@
 - `engine/vfs` — Virtual File System with `.gpak` streaming (`ChunkCompression::Zstd` via Zstd 1.5.7, `GpakStreamSession` Essential-first + byte-range streaming), `BootManifest`, BLAKE3-256 verification, hot-reload overlay, full `Hash256` LRU cache, and `OpfsCacheBridge`.
 - `engine/script_luau` — Sandboxed Luau VM (`-fno-exceptions -fno-rtti`, `LUA_USE_LONGJMP=1`), registry-driven C++/`.d.luau` bindings (`IScriptEngineBridge` covering ECS/Transform buffers, `raycast_batch`, `overlap_sphere`, `add_rigidbody`/`apply_impulse`/`set_velocity`/`poll_collisions`, `create_mesh`/`create_audio_emitter` handles, camera/listener, input, UI, animation), `MLSG` keyed BLAKE3 bytecode signatures, manifest-driven Capability Objects (`cloud_save`, `leaderboard`, `iap`, `multiplayer`), `string.rep`/`table.sort` DoS guards, and isolated `ModVmPool` (`119 KB` Brotli standalone probe).
 - `engine/rhi_webgpu` — Standardized `webgpu.h` RHI (`wgpu-native` on Desktop, `emdawnwebgpu` on WebAssembly, `maxBindGroups = 4`, compressed texture feature detection, adaptive resolution scaling, CPU descriptor retention with opt-out `retain_cpu_copy`, time-sliced `RhiUploadQueue`, `device.lost` recovery) and `RenderGraph` with dead-pass culling & transient resource aliasing.
-- `engine/render` — Full 7-pass Slang-to-WGSL pipeline (`depth_prepass.slang`, `hiz_downsample.slang`, race-free multi-workgroup `gpu_cull.slang`, `cluster_light.slang`, 4-cascade CSM shadow atlas, `pbr_forward.slang` with KTX2/IBL/BRDF LUT, per-instance GPU skinning & back-to-front transparent pass, `skybox.slang` equirectangular IBL skybox, `post_fx.slang` GTAO+Bloom+SSR+ACES, `ui_overlay.slang` MSDF text, `object_id_pick.slang` GPU picking), `OutdoorWorldRenderer` (CDLOD continuous-LOD terrain `gpu_terrain.slang`, GPU-driven foliage frustum/LOD culling + Indirect Draw `gpu_foliage_cull/render.slang`, Gerstner/caustics/foam/wake water `gpu_water.slang`, physical Rayleigh/Mie sky + 3D volumetric clouds raymarching + God Rays `gpu_atmosphere_clouds.slang`, GPU Verlet cloth `gpu_cloth_sim/render.slang`), `FontAtlas` (`stb_truetype`), `.mesh` quantized asset format, and mipmapped Zstd `.ktx2`. **Automatic software-rasterizer fallback tier** (SwiftShader/llvmpipe/WARP): lite PBR/PostFX/terrain/water shaders, reduced scene + swapchain resolution, CPU frustum culling, batched transparents, single-command-buffer frame submission, CPU particle integration and an embedded 12 KB ASCII fallback UI font for wasm — keeps all showcase samples at 60 FPS on CPU WebGPU while hardware GPUs keep the full pipeline.
+- `engine/render` — Full 7-pass Slang-to-WGSL pipeline (`depth_prepass.slang`, `hiz_downsample.slang`, race-free multi-workgroup `gpu_cull.slang`, `cluster_light.slang`, 4-cascade CSM shadow atlas, `pbr_forward.slang` with KTX2/IBL/BRDF LUT, per-instance GPU skinning & back-to-front transparent pass, `skybox.slang` equirectangular IBL skybox, `post_fx.slang` GTAO+Bloom+SSR+ACES, `ui_overlay.slang` MSDF text, `object_id_pick.slang` GPU picking), `OutdoorWorldRenderer` (CDLOD continuous-LOD terrain `gpu_terrain.slang`, GPU-driven foliage frustum/LOD culling + Indirect Draw `gpu_foliage_cull/render.slang`, Gerstner/caustics/foam/wake water `gpu_water.slang`, physical Rayleigh/Mie sky + 3D volumetric clouds raymarching + God Rays `gpu_atmosphere_clouds.slang`, GPU Verlet cloth `gpu_cloth_sim/render.slang`), `FontAtlas` (`stb_truetype`), `.mesh` quantized asset format, and mipmapped Zstd `.ktx2`. **Automatic software-rasterizer fallback tier** (SwiftShader/llvmpipe/WARP): lite PBR/PostFX/terrain/water shaders, reduced scene + swapchain resolution, CPU frustum culling, batched transparents, single-command-buffer frame submission, CPU particle integration and an embedded 12 KB ASCII fallback UI font for wasm — keeps the showcase games at 60 FPS on CPU WebGPU while hardware GPUs keep the full pipeline.
 - `engine/ui` — Interactive anchor-based `UiContext` (Panel, Label, Button, Checkbox, Slider, ProgressBar with real mouse hit-testing) flushing into the 2D UI overlay pass.
 - `engine/physics` — 3D `PhysicsWorld`, `CharacterVirtual`, `MeshShape`/`ConvexHullShape`, sensor triggers, force/impulse APIs, thread-safe `ContactListener` collision events (`Enter`/`Stay`/`Exit`), and batch raycast/overlap/sweep APIs backed by real `JoltPhysics v5.3.0`.
 - `engine/anim` — `.anim` compressed quaternion curves, skeletal pose evaluator, and `AnimatorStateMachine` (named states, crossfade blending, root motion delta extraction, keyframe event callbacks).
 - `engine/audio` — Lock-free SPSC ring buffer mixer, real WebAudio `AudioWorklet` PCM streaming (`EM_JS`), `AudioBus` routing (`Master`/`Sfx`/`Bgm`/`Voice` volume & mute), PCM16 WAV codec (`AudioClipAsset`), `play_one_shot`, 4:1 IMA-ADPCM `AudioStreamDecoder`, 3D cone attenuation, and reverb bus.
 - `engine/platform` & `engine/runtime` — `PlatformHost` bridge (`HeadlessPlatformHost`, `WebPlatformHost` `postMessage`, `SdlPlatformHost` via SDL3), `InputActionMap` (runtime rebinding, analog deadzones, gamepad unification), `AssetManager` (VFS + `TaskGraph` async decode, ref-counting, LRU eviction, hot-reload invalidation), `SceneManager`/`Prefab` (binary `.scene` serialization, additive/switch loading), and `MoonLiteEngine` runtime facade with fixed phase sync points (`PreUpdate`, `PostUpdate`, `PostPhysics`, `PreRender`).
 - `tools/forge` — CLI tool (`dluau`, `compile`, `pack`, `publish` with FastCDC + SRI manifest, `import-gltf` via `cgltf` + `meshoptimizer` + `stb_image`, `forge daemon` JSON-RPC for shader/script/asset/watch/publish, plus `SceneDocument`, `PlayModeSession` rollback, `UndoHistory`, and `.meta` AssetDatabase with BLAKE3/GUID/thumbnails). Legacy `forge watch` / `forge editor` CLI commands are removed in favor of `forge daemon` and MoonLite Studio.
-- `samples/vertical_slice` — E1 3D vertical slice demo supporting `--sdl`, `--frames N`, and `--hot-reload <port>`.
-- `samples/core_breach` — **《核心过载 / Core Breach》** 4-zone Top-Down Twin-Stick WebGPU Showcase (GPU Compute Particles up to 65k, GPU Boids/Flow-Field Swarm up to 2,048, GPU Bullet-Hell + coarse collision, Clustered Dynamic Point Lights, SSR wet-floor reflections, Chromatic Aberration & Shockwave distortion, 6-mode Render Pass Visualizer `1`-`6`, Berserk stress toggle `B`, collapsible Engine Inspector HUD `Tab`/`F1`, plus HTML5 WebGPU `index.html`).
-- `samples/windborne_isle` — **《逐风之屿 / Windborne Isle》** 4-zone 3D Open-World Gliding & Exploration WebGPU Showcase (CDLOD continuous terrain, 65k GPU-culled grass tufts with player/wake bending, Gerstner/caustics/foam/wake lagoon water, Rayleigh/Mie sky + 3D volumetric clouds raymarching + God Rays, GPU Verlet cape cloth simulation, interactive World Environment Inspector with Time-of-Day `T`, Wind Strength `G`, and Freeze Culling Camera `F`, plus HTML5 WebGPU `index.html`).
-- `samples/lunar_loom` — **《月织：镜渊回响 / LUNAR LOOM: Echoes of the Mirror Abyss》** browser WebGPU action-puzzle portfolio game: weave light loops on a 185-tile mirror lattice, close loops to purify the field, chain combos, dodge/sunder shadow stalkers with Dash & Pulse, and face the Eclipse Sovereign across 3 chapters (Crescent / Gibbous / Eclipse). Pure instanced-cube art direction, custom fullscreen WGSL eclipse sky pass as HDR background, PBR + CSM + IBL + SSR + Bloom + GTAO + FXAA, GPU compute particles, embedded CJK/ASCII font subset, and fully procedural Web Audio adaptive soundtrack + 18 SFX (zero external assets, ~1 MB Release WASM, 60 FPS). Ready-to-run bundle in `dist/lunar_loom/`; see `samples/lunar_loom/README.md`.
+- **Game samples** — The showcase games and standalone projects (vertical slice, Core Breach, Windborne Isle, Lunar Loom, the generic app runner, and pure-Luau projects) live in the companion repository [moonlite-engine/game-samples](https://github.com/moonlite-engine/game-samples).
 
 ## Building & Testing
 
@@ -28,13 +25,10 @@
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/samples/moonlite_vertical_slice --frames 5
-./build/samples/moonlite_core_breach --autoplay --frames 360
-./build/samples/moonlite_windborne_isle --autoplay --frames 360
-xvfb-run -a ./build/samples/moonlite_windborne_isle --sdl --autoplay --frames 10
-# Or open the prebuilt browser bundle:
-(cd dist/lunar_loom && python3 -m http.server 8787)   # http://127.0.0.1:8787/ (WebGPU browser)
 ```
+
+The sample-dependent tests run automatically when a sibling `../game-samples` checkout is present
+(or set `MOONLITE_GAME_SAMPLES_DIR=/path/to/game-samples`), and are skipped otherwise.
 
 ### SDK / toolchain paths
 
@@ -56,18 +50,14 @@ For example: `cmake -S . -B build -DMOONLITE_WGPU_SDK_DIR=/path/to/wgpu-native`.
 ```bash
 # Activate your emsdk checkout: point EMSDK at it, or adjust the path below.
 source "${EMSDK:-$HOME/.local/emsdk}/emsdk_env.sh"
-# Single-threaded LTO + wasm-opt + Core Breach + Windborne Isle + Lunar Loom + Luau standalone size probe
+# Single-threaded LTO + wasm-opt + Luau standalone size probe
 emcmake cmake -S . -B build-wasm -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DMOONLITE_ENABLE_LUAU_COMPILER=OFF \
   -DMOONLITE_SINGLE_THREADED=ON \
   -DMOONLITE_ENABLE_LTO=ON \
   -DMOONLITE_BUILD_TOOLS=OFF
-cmake --build build-wasm --target moonlite_vertical_slice moonlite_core_breach moonlite_windborne_isle moonlite_lunar_loom moonlite_luau_size_probe -j
-node build-wasm/samples/moonlite_vertical_slice.js
-node build-wasm/samples/moonlite_core_breach.js
-node build-wasm/samples/moonlite_windborne_isle.js
-node build-wasm/samples/moonlite_lunar_loom.js
+cmake --build build-wasm --target moonlite_luau_size_probe -j
 node build-wasm/tests/moonlite_luau_size_probe.js
 
 # Multi-threaded WASM (-pthread -sPTHREAD_POOL_SIZE=4)
@@ -77,8 +67,8 @@ emcmake cmake -S . -B build-wasm-mt -G Ninja \
   -DMOONLITE_SINGLE_THREADED=OFF \
   -DMOONLITE_ENABLE_LTO=ON \
   -DMOONLITE_BUILD_TOOLS=OFF
-cmake --build build-wasm-mt --target moonlite_vertical_slice -j
-node build-wasm-mt/samples/moonlite_vertical_slice.js
+cmake --build build-wasm-mt --target moonlite_luau_size_probe -j
+node build-wasm-mt/tests/moonlite_luau_size_probe.js
 ```
 
 ### MoonLite Studio WASM (`studio-wasm` preset)

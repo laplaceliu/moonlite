@@ -2284,7 +2284,34 @@ std::filesystem::path find_repo_root() {
         std::filesystem::current_path().parent_path(),
     };
     for (const auto& c : candidates) {
-        if (std::filesystem::exists(c / "samples" / "core_breach_luau" / "scripts" / "main.luau")) return c;
+        if (std::filesystem::exists(c / "tests" / "fixtures" / "tiny_opus.ogg")) return c;
+    }
+    return {};
+}
+
+// Locates the separate game-samples checkout (accepts a legacy in-tree samples/
+// directory as well). Returns the directory that directly contains core_breach_luau/,
+// relay_arena_luau/ and store_host/, or an empty path when the checkout is absent.
+std::filesystem::path find_samples_root() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates;
+    if (const char* env = std::getenv("MOONLITE_GAME_SAMPLES_DIR"); env && *env) {
+        candidates.emplace_back(env);
+    }
+    const fs::path engine_root = find_repo_root();
+    const fs::path cwd = fs::current_path();
+    if (!engine_root.empty()) {
+        candidates.push_back(engine_root / "samples");
+        candidates.push_back(engine_root.parent_path() / "game-samples");
+        candidates.push_back(engine_root.parent_path());
+    }
+    candidates.push_back(cwd);
+    candidates.push_back(cwd.parent_path());
+    candidates.push_back(cwd / "samples");
+    candidates.push_back(cwd.parent_path() / "samples");
+    for (const auto& c : candidates) {
+        if (fs::exists(c / "core_breach_luau" / "scripts" / "main.luau")) return c;
+        if (fs::exists(c / "samples" / "core_breach_luau" / "scripts" / "main.luau")) return c / "samples";
     }
     return {};
 }
@@ -2293,10 +2320,12 @@ void test_m1_core_breach_luau() {
     using namespace moonlite;
     std::printf("[Test] M1 Core Breach Luau (pure-Luau 4-zone gameplay, zero game C++)...\n");
 
-    const std::filesystem::path root = find_repo_root();
-    ML_CHECK(!root.empty());
-    if (root.empty()) return;
-    const std::filesystem::path project = root / "samples" / "core_breach_luau";
+    const std::filesystem::path samples_root = find_samples_root();
+    if (samples_root.empty()) {
+        std::printf("  Skipped: game-samples checkout not found\n");
+        return;
+    }
+    const std::filesystem::path project = samples_root / "core_breach_luau";
 
     // 1. The game project must be data + Luau only: no C/C++ sources at all
     size_t cpp_files = 0;
@@ -3906,13 +3935,14 @@ void test_m5_host_protocol_netcode_and_mods() {
     // 5. Store launch sample #2: pure-Luau multiplayer-capable Relay Arena boots and simulates.
     {
         namespace fs = std::filesystem;
-        const fs::path root = find_repo_root();
-        ML_CHECK(!root.empty());
-        if (!root.empty()) {
-            const fs::path sample = root / "samples" / "relay_arena_luau";
+        const fs::path samples_root = find_samples_root();
+        if (samples_root.empty()) {
+            std::printf("  Skipped store samples: game-samples checkout not found\n");
+        } else {
+            const fs::path sample = samples_root / "relay_arena_luau";
             ML_CHECK(fs::exists(sample / "scripts" / "main.luau"));
-            ML_CHECK(fs::exists(root / "samples" / "store_host" / "index.html"));
-            ML_CHECK(fs::exists(root / "samples" / "store_host" / "host.js"));
+            ML_CHECK(fs::exists(samples_root / "store_host" / "index.html"));
+            ML_CHECK(fs::exists(samples_root / "store_host" / "host.js"));
             platform::HeadlessPlatformHost host;
             EngineConfig cfg;
             cfg.enable_webgpu = false;
@@ -4037,7 +4067,7 @@ void test_m5_host_protocol_netcode_and_mods() {
     std::printf("  Host Protocol v1  : hello/cloud/leaderboard/IAP/multiplayer envelopes + base64 + responses\n");
     std::printf("  Netcode           : 16 peers, 17th rejected, prediction/reconciliation + snapshot interpolation\n");
     std::printf("  UGC mods          : MLSG signature gate + memory fuse + CPU watchdog fuse + no capabilities\n");
-    std::printf("  Store samples     : Core Breach + Relay Arena pure-Luau multiplayer boot verified\n");
+    std::printf("  Store samples     : Core Breach + Relay Arena pure-Luau multiplayer boot verified (when game-samples checkout is present)\n");
 }
 
 #if MOONLITE_HAS_FORGE_LIB
