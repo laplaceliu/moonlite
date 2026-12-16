@@ -255,7 +255,7 @@ void WebPlatformHost::poll_host_messages() noexcept {
 #if defined(__EMSCRIPTEN__)
 EM_JS(void, ml_web_hook_input, (), {
     if (typeof window === 'undefined' || window.__mlInput) return;
-    const st = { mx: 0.5, my: 0.5, keys: {}, btns: 0, latch: 0, viz: -1,
+    const st = { mx: 0.5, my: 0.5, keys: {}, btns: 0, latch: 0, viz: -1, capture: false,
                  tmoveX: 0, tmoveY: 0, lookX: 0, lookY: 0 };
     window.__mlInput = st;
     window.addEventListener('keydown', (e) => {
@@ -273,6 +273,12 @@ EM_JS(void, ml_web_hook_input, (), {
     window.addEventListener('keyup', (e) => { st.keys[e.code] = false; });
     window.addEventListener('blur', () => { st.keys = {}; st.btns = 0; st.latch = 0; });
     window.addEventListener('mousemove', (e) => {
+        if (st.capture) {
+            const dx = e.movementX || 0;
+            const dy = e.movementY || 0;
+            st.lookX += Math.max(-400, Math.min(400, dx)) * 0.0025;
+            st.lookY += Math.max(-400, Math.min(400, dy)) * 0.0025;
+        }
         const c = document.querySelector('#canvas');
         if (c) {
             const r = c.getBoundingClientRect();
@@ -281,6 +287,12 @@ EM_JS(void, ml_web_hook_input, (), {
         }
     });
     window.addEventListener('mousedown', (e) => {
+        if (st.capture) {
+            const c = document.querySelector('#canvas');
+            if (c && document.pointerLockElement !== c && c.requestPointerLock) {
+                try { c.requestPointerLock(); } catch (err) {}
+            }
+        }
         if (e.button === 0) { st.btns |= 1; st.latch |= 1; }
         if (e.button === 2) { st.btns |= 2; st.latch |= 2; }
     });
@@ -321,6 +333,23 @@ EM_JS(void, ml_web_hook_input, (), {
     window.addEventListener('contextmenu', (e) => e.preventDefault());
 });
 
+EM_JS(void, ml_web_set_mouse_capture, (int on), {
+    if (typeof window === 'undefined' || !window.__mlInput) return;
+    const st = window.__mlInput;
+    st.capture = !!on;
+    const c = document.querySelector('#canvas');
+    if (c && c.style) c.style.cursor = st.capture ? 'none' : 'auto';
+    if (st.capture) {
+        if (c && document.pointerLockElement !== c && c.requestPointerLock) {
+            try {
+                const p = c.requestPointerLock();
+                if (p && p.catch) p.catch(function() {});
+            } catch (err) {}
+        }
+    } else if (document.pointerLockElement && document.exitPointerLock) {
+        try { document.exitPointerLock(); } catch (err) {}
+    }
+});
 EM_JS(int, ml_web_has_input, (), {
     return (typeof window !== 'undefined' && window.__mlInput) ? 1 : 0;
 });
@@ -405,6 +434,10 @@ bool WebPlatformHost::poll_events() noexcept {
         web_input_hooked_ = true;
         ml_web_hook_input();
     }
+    if (has_pending_mouse_capture_) {
+        has_pending_mouse_capture_ = false;
+        ml_web_set_mouse_capture(pending_mouse_capture_ ? 1 : 0);
+    }
     if (ml_web_has_input()) {
         input_.move_x = static_cast<float>(ml_web_move_x());
         input_.move_y = static_cast<float>(ml_web_move_y());
@@ -442,6 +475,19 @@ bool WebPlatformHost::poll_events() noexcept {
     }
 #endif
     return !quit_requested_;
+}
+
+void WebPlatformHost::set_mouse_capture(bool enabled) noexcept {
+#if defined(__EMSCRIPTEN__)
+    if (web_input_hooked_) {
+        ml_web_set_mouse_capture(enabled ? 1 : 0);
+    } else {
+        pending_mouse_capture_ = enabled;
+        has_pending_mouse_capture_ = true;
+    }
+#else
+    (void)enabled;
+#endif
 }
 
 void WebPlatformHost::on_graphics_reset(uint32_t new_generation) noexcept {

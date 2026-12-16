@@ -204,6 +204,13 @@ bool SdlPlatformHost::poll_events() noexcept {
         }
     }
 
+    if (mouse_captured_ && window_) {
+        float rdx = 0.0f, rdy = 0.0f;
+        (void)SDL_GetRelativeMouseState(&rdx, &rdy);
+        input_.look_dx += rdx * 0.0025f;
+        input_.look_dy += rdy * 0.0025f;
+    }
+
     int num_keys = 0;
     const bool* keys = SDL_GetKeyboardState(&num_keys);
     auto key_down = [&](SDL_Scancode sc) -> bool {
@@ -235,6 +242,13 @@ bool SdlPlatformHost::poll_events() noexcept {
     input_.pressed_mask = input_.buttons_mask & ~prev_buttons_;
     prev_buttons_ = input_.buttons_mask;
     return !quit_requested_;
+}
+
+void SdlPlatformHost::set_mouse_capture(bool enabled) noexcept {
+    mouse_captured_ = enabled;
+    if (window_) {
+        SDL_SetWindowRelativeMouseMode(static_cast<SDL_Window*>(window_), enabled);
+    }
 }
 
 VoidResult SdlPlatformHost::write_cloud_save(std::string_view key, std::span<const std::byte> data) noexcept {

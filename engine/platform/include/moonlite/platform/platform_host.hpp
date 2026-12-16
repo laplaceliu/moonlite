@@ -88,6 +88,9 @@ public:
     }
     virtual InputSnapshot input_state() const noexcept { return {}; }
     virtual RawGamepadState gamepad_state() const noexcept { return {}; }
+    // Enables relative mouse look: hosts capture the cursor and feed mouse motion into
+    // InputSnapshot::look_dx / look_dy (pointer lock on web, relative mode on SDL).
+    virtual void set_mouse_capture(bool enabled) noexcept { (void)enabled; }
     // True when the host can drive a native desktop audio playback device.
     virtual bool supports_native_audio() const noexcept { return false; }
 };
@@ -159,6 +162,7 @@ public:
     RawGamepadState gamepad_state() const noexcept override { return gamepad_; }
     void set_input_state(const InputSnapshot& in) noexcept { input_ = in; }
     void set_gamepad_state(const RawGamepadState& pad) noexcept { gamepad_ = pad; }
+    void set_mouse_capture(bool enabled) noexcept override;
 
     // ---- Host Protocol v1 (standardized postMessage storefront SDK) ----
     void configure_protocol(std::string_view app_id, std::string_view session_id) noexcept;
@@ -189,6 +193,8 @@ private:
     ViewportConfig cfg_;
     bool quit_requested_{false};
     bool web_input_hooked_{false};
+    bool pending_mouse_capture_{false};
+    bool has_pending_mouse_capture_{false};
     uint32_t prev_buttons_{0};
     InputSnapshot input_{};
     RawGamepadState gamepad_{};
@@ -228,6 +234,7 @@ public:
     Result<std::vector<std::byte>> read_cloud_save(std::string_view key) noexcept override;
     InputSnapshot input_state() const noexcept override { return input_; }
     RawGamepadState gamepad_state() const noexcept override { return gamepad_; }
+    void set_mouse_capture(bool enabled) noexcept override;
     bool supports_native_audio() const noexcept override { return true; }
 
     uint32_t last_reset_generation() const noexcept { return last_reset_gen_; }
@@ -245,6 +252,7 @@ private:
     bool quit_requested_{false};
     uint32_t last_reset_gen_{0};
     uint32_t prev_buttons_{0};
+    bool mouse_captured_{false};
     InputSnapshot input_{};
     RawGamepadState gamepad_{};
     std::vector<std::pair<std::string, std::vector<std::byte>>> cloud_saves_;

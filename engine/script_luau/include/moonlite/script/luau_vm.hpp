@@ -220,6 +220,7 @@ struct IScriptEngineBridge {
     virtual void bridge_viewport(uint32_t& width, uint32_t& height) noexcept {
         (void)width; (void)height;
     }
+    virtual void bridge_set_mouse_capture(bool enabled) noexcept { (void)enabled; }
     virtual bool bridge_dev_flag(std::string_view name, std::string& out) noexcept {
         (void)name; (void)out;
         return false;

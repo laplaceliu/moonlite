@@ -1328,6 +1328,13 @@ BindResult impl_viewport(lua_State* L) noexcept {
     return 2;
 }
 
+BindResult impl_set_mouse_capture(lua_State* L) noexcept {
+    if (!lua_isboolean(L, 1)) return std::unexpected("set_mouse_capture expects a boolean");
+    const bool enabled = lua_toboolean(L, 1) != 0;
+    if (auto* bridge = get_vm(L)->engine_bridge()) bridge->bridge_set_mouse_capture(enabled);
+    return 0;
+}
+
 BindResult impl_dev_flag(lua_State* L) noexcept {
     size_t len = 0;
     const char* name = lua_tolstring(L, 1, &len);
@@ -1680,6 +1687,7 @@ constexpr ApiRegEntry kMoonliteApiRegistry[] = {
     {"input", luau_trampoline<impl_input>, "input: () -> (state: InputState, available: boolean)"},
     {"action", luau_trampoline<impl_action>, "action: (name: string) -> (axis: number, down: boolean, pressed: boolean)"},
     {"viewport", luau_trampoline<impl_viewport>, "viewport: () -> (width: number, height: number)"},
+    {"set_mouse_capture", luau_trampoline<impl_set_mouse_capture>, "set_mouse_capture: (enabled: boolean) -> ()"},
     {"dev_flag", luau_trampoline<impl_dev_flag>, "dev_flag: (name: string) -> string?"},
     {"navmesh_build", luau_trampoline<impl_navmesh_build>, "navmesh_build: (width: number, depth: number, cellSize: number, blocked: string, originX: number?, originZ: number?) -> boolean"},
     {"navmesh_clear", luau_trampoline<impl_navmesh_clear>, "navmesh_clear: () -> ()"},

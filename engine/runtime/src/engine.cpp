@@ -363,6 +363,9 @@ struct MoonLiteEngine::ScriptBridge final : script::IScriptEngineBridge, script:
         width = vp.width;
         height = vp.height;
     }
+    void bridge_set_mouse_capture(bool enabled) noexcept override {
+        self->host_.set_mouse_capture(enabled);
+    }
     bool bridge_dev_flag(std::string_view name, std::string& out) noexcept override {
         const auto it = self->dev_flags_.find(std::string(name));
         if (it == self->dev_flags_.end()) return false;
@@ -624,6 +627,7 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
             // Synchronization point: PreRender
             if (phase_cb_) phase_cb_(SystemPhase::PreRender, alpha);
             world_.flush_commands();
+            camera_.aspect = static_cast<float>(width) / static_cast<float>(height);
 
             // Script-driven environment takes over once any script setter has been used
             if (script_fx_active_) {
