@@ -116,6 +116,7 @@ private:
                            const Vec3& cam_pos, const float frustum_planes[6][4]) noexcept;
 
     bool initialized_{false};
+    bool software_mode_{false};
     uint32_t foliage_count_{0};
     uint32_t foliage_index_count_{0};
     uint32_t terrain_index_count_{0};
@@ -177,7 +178,9 @@ private:
 
     // Pipelines
     rhi::RhiPipelineHandle terrain_pipe_{};
+    rhi::RhiPipelineHandle terrain_lite_pipe_{};
     rhi::RhiPipelineHandle water_pipe_{};
+    rhi::RhiPipelineHandle water_lite_pipe_{};
     rhi::RhiPipelineHandle foliage_cull_pipe_{};
     rhi::RhiPipelineHandle foliage_render_pipe_{};
     rhi::RhiPipelineHandle atmo_pipe_{};

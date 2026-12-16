@@ -848,8 +848,8 @@ void CoreBreachGame::update_and_render(float dt_seconds, const platform::InputSn
 
     const auto& rhi_stats = engine_.rhi().stats();
     const auto& ren_stats = engine_.renderer().last_stats();
-    render_hud(ren_stats.scaled_width > 0 ? ren_stats.scaled_width : 1280u,
-               ren_stats.scaled_height > 0 ? ren_stats.scaled_height : 720u);
+    render_hud(ren_stats.output_width > 0 ? ren_stats.output_width : 1280u,
+               ren_stats.output_height > 0 ? ren_stats.output_height : 720u);
 
     (void)engine_.tick(static_cast<double>(dt));
 

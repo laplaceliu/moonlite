@@ -135,6 +135,7 @@ Result<FontAtlas> FontAtlas::load_ttf(std::span<const std::byte> ttf_bytes,
     stbtt_GetFontVMetrics(&info, &ascent, &descent, &line_gap);
     const float scale = stbtt_ScaleForPixelHeight(&info, atlas.pixel_height_);
     atlas.line_height_ = std::max(atlas.pixel_height_, static_cast<float>(ascent - descent + line_gap) * scale);
+    atlas.ascent_ = static_cast<float>(ascent) * scale;
 
     for (uint32_t i = 0; i < kAsciiCount; ++i) {
         const uint32_t cp = kFirstAscii + i;
@@ -162,6 +163,7 @@ FontAtlas FontAtlas::make_builtin_bitmap(float pixel_height) noexcept {
     atlas.height_ = kRows * kCell;
     atlas.pixel_height_ = px_h;
     atlas.line_height_ = px_h * 1.2f;
+    atlas.ascent_ = px_h * 0.85f;
     atlas.is_truetype_ = false;
     atlas.rgba8_.assign(static_cast<size_t>(atlas.width_) * atlas.height_ * 4u, 255u);
 

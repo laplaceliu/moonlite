@@ -125,6 +125,8 @@ struct RenderFrameStats {
     uint32_t csm_cascades{3};
     uint32_t scaled_width{0};
     uint32_t scaled_height{0};
+    uint32_t output_width{0};
+    uint32_t output_height{0};
     bool gtao_enabled{true};
     bool bloom_enabled{true};
     bool fxaa_enabled{false};
@@ -384,9 +386,12 @@ private:
     rhi::RhiPipelineHandle shadow_depth_pipe_{};
     rhi::RhiPipelineHandle hiz_pipe_{};
     rhi::RhiPipelineHandle pbr_forward_pipe_{};
+    rhi::RhiPipelineHandle pbr_forward_lite_pipe_{};
     rhi::RhiPipelineHandle pbr_transparent_pipe_{};
+    rhi::RhiPipelineHandle pbr_transparent_lite_pipe_{};
     rhi::RhiPipelineHandle skybox_pipe_{};
     rhi::RhiPipelineHandle post_fx_pipe_{};
+    rhi::RhiPipelineHandle post_fx_lite_pipe_{};
     rhi::RhiPipelineHandle ui_overlay_pipe_{};
     rhi::RhiPipelineHandle pick_pipe_{};
     rhi::RhiPipelineHandle editor_gizmo_pipe_{};
@@ -425,10 +430,16 @@ private:
         float color[4];
     };
 
+    struct OpaqueSortItem {
+        float depth_sq{0.0f};
+        uint32_t index{0};
+    };
     std::vector<GpuInstanceInput> scratch_instances_;
     std::vector<uint32_t> scratch_entity_ids_;
     std::vector<uint32_t> scratch_mesh_ids_;
     std::vector<uint32_t> scratch_mat_ids_;
+    std::vector<OpaqueSortItem> scratch_opaque_sort_;
+    std::vector<uint32_t> scratch_visible_order_;
     std::vector<GpuPointLight> scratch_lights_;
     std::vector<UiQuadCmd> queued_ui_quads_;
     std::vector<UiVertex> scratch_ui_verts_;

@@ -135,6 +135,31 @@ fn fs_main(input : VsOut) -> @location(0) vec4<f32> {
     let pulse = clamp(uSky.params.z, 0.0, 1.0);
 
     let y = dir.y;
+    // Ultra-light backdrop for CPU software rasterizers: gradient + eclipse only, no pow/exp/trig loops.
+    if (uSky.params.w > 0.5) {
+        let up = clamp(y, 0.0, 1.0);
+        let down = clamp(-y, 0.0, 1.0);
+        let g = select(0.020 - 0.014 * down, 0.006 + 0.014 * (1.0 - up), y >= 0.0);
+        var cheap : vec3<f32> = vec3<f32>(g * 0.42, g * 0.62, g * 1.25 + 0.004);
+        let moon_dir = vec3<f32>(-0.0548, 0.0628, -0.9965);
+        let c = clamp(dot(dir, moon_dir), -1.0, 1.0);
+        let d = sqrt(max(0.0, (1.0 - c) * 2.0));
+        let rd = 0.088;
+        let disc = 1.0 - smoothstep(rd - 0.007, rd + 0.003, d);
+        let rim = smoothstep(rd - 0.030, rd - 0.004, d) * disc;
+        let ring = clamp(1.0 - abs(d - rd) * 26.0, 0.0, 1.0);
+        let ring2 = ring * ring;
+        let halo = clamp(1.0 - d * 2.1, 0.0, 1.0);
+        let halo2 = halo * halo;
+        let outside = 1.0 - disc;
+        cheap = cheap + vec3<f32>(0.95, 0.52, 0.25) * halo2 * (0.20 + 0.10 * flash) * outside;
+        cheap = cheap + vec3<f32>(1.55, 0.68, 0.26) * ring2 * (1.05 + 0.55 * flash) * outside;
+        let disc_col = vec3<f32>(0.004, 0.004, 0.013) + vec3<f32>(0.60, 0.19, 0.075) * rim * rim * 0.8;
+        cheap = mix(cheap, disc_col, disc);
+        let horizon = clamp(1.0 - abs(y) * 3.2, 0.0, 1.0);
+        cheap = cheap + vec3<f32>(0.50, 0.27, 0.13) * horizon * (0.14 + 0.42 * flash + 0.12 * pulse);
+        return vec4<f32>(max(cheap, vec3<f32>(0.0)), 1.0);
+    }
     let zenith = vec3<f32>(0.0015, 0.003, 0.012);
     let mid_sky = vec3<f32>(0.004, 0.008, 0.030);
     let horizon = vec3<f32>(0.013, 0.018, 0.052);
@@ -295,6 +320,7 @@ bool LunarSkyPass::render(rhi::RhiDevice& device,
     su.params[0] = static_cast<float>(width);
     su.params[1] = static_cast<float>(height);
     su.params[2] = energy_pulse;
+    su.params[3] = device.capabilities().is_software_adapter() ? 1.0f : 0.0f;
     (void)device.write_buffer(ubo_, 0, std::as_bytes(std::span{&su, 1}));
 
     rhi::RenderPassSubmitDesc pd{};

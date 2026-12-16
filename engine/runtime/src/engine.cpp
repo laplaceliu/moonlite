@@ -459,7 +459,7 @@ VoidResult MoonLiteEngine::initialize() noexcept {
         return r;
     }
     if (config_.render_to_surface || rhi_.has_webgpu_device()) {
-        (void)renderer_.load_ui_font_system(rhi_, 16.0f);
+        (void)renderer_.load_ui_font_system(rhi_, 14.0f);
     }
     (void)renderer_.register_pipeline_prewarm(task_graph_, rhi_);
 
@@ -647,7 +647,9 @@ FrameTiming MoonLiteEngine::tick(double dt_seconds) noexcept {
                 core::ScopedProfile profile(&profiler_, "Render");
                 update_animators(static_cast<float>(scaled_dt));
                 transforms_.update(world_);
+                rhi_.begin_command_batch();
                 renderer_.build_and_render(rhi_, render_graph_, world_, transforms_, camera_, render_lights_, width, height);
+                rhi_.end_command_batch();
                 if (config_.render_to_surface) {
                     (void)rhi_.present_surface();
                 }

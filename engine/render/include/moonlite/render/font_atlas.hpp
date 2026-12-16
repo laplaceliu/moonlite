@@ -53,6 +53,7 @@ public:
     uint32_t height() const noexcept { return height_; }
     float pixel_height() const noexcept { return pixel_height_; }
     float line_height() const noexcept { return line_height_; }
+    float ascent() const noexcept { return ascent_; }
     bool is_truetype() const noexcept { return is_truetype_; }
     const std::vector<uint8_t>& rgba8() const noexcept { return rgba8_; }
     size_t glyph_count() const noexcept { return kAsciiCount + dynamic_glyphs_.size(); }
@@ -65,6 +66,7 @@ private:
     uint32_t height_{0};
     float pixel_height_{16.0f};
     float line_height_{18.0f};
+    float ascent_{14.0f};
     bool is_truetype_{false};
     std::vector<uint8_t> rgba8_;
     std::vector<std::byte> ttf_data_;

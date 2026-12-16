@@ -42,10 +42,11 @@ float median3(float r, float g, float b) {
 
 [shader("fragment")]
 float4 fs_main(UiVarying input) : SV_Target0 {
-    float4 tex = msdfAtlas.SampleLevel(uiSampler, input.uv, 0.0);
+    // Solid color panels/rects skip the font atlas fetch entirely (significant on software rasterizers).
     if (input.isMsdf < 0.5) {
         return input.color;
     }
+    float4 tex = msdfAtlas.SampleLevel(uiSampler, input.uv, 0.0);
     if (input.isMsdf < 1.5) {
         float sd = median3(tex.r, tex.g, tex.b);
         float screenPxDist = max(uUi.pxRange, 2.0) * (sd - 0.5);

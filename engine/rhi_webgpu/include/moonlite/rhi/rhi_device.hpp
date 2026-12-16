@@ -36,8 +36,14 @@ struct AdapterCapabilities {
     bool supports_astc{false};
     bool supports_etc2{true};
     bool supports_indirect_first_instance{true};
+    // True when the adapter is a CPU software rasterizer (SwiftShader, lavapipe/llvmpipe,
+    // WARP, ...). Renderers use this to select a drastically lighter pipeline: software
+    // rasterization is fill-rate bound and cannot sustain the full-quality post/shadow stack.
+    bool software_adapter{false};
     QualityTier recommended_tier{QualityTier::High};
     std::string adapter_name{"NullAdapter"};
+
+    bool is_software_adapter() const noexcept { return software_adapter; }
 
     CompressedFormat preferred_compressed_format() const noexcept {
         if (supports_bc7) return CompressedFormat::BC7;
@@ -47,6 +53,7 @@ struct AdapterCapabilities {
     }
 
     float resolution_scale() const noexcept {
+        if (software_adapter) return 0.20f;
         switch (recommended_tier) {
         case QualityTier::High: return 1.0f;
         case QualityTier::Medium: return 0.85f;
@@ -318,6 +325,11 @@ public:
                                    uint32_t gx, uint32_t gy, uint32_t gz) noexcept;
     VoidResult submit_render_pass(const RenderPassSubmitDesc& desc) noexcept;
     VoidResult copy_texture(RhiTextureHandle dst, RhiTextureHandle src) noexcept;
+    // Batching: while active, render/compute passes and texture copies are recorded into a
+    // single command encoder and submitted once on end_command_batch() (one queue submit per frame).
+    void begin_command_batch() noexcept;
+    void end_command_batch() noexcept;
+    bool command_batch_active() const noexcept;
     VoidResult present_surface() noexcept;
 
     // GPU readback (for compute verification & headless pixel/picking assertions)

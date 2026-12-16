@@ -66,6 +66,7 @@ static_assert(sizeof(BulletSimUbo) == 64);
 // ======================== GpuParticleSystem ========================
 
 VoidResult GpuParticleSystem::initialize(rhi::RhiDevice& device) noexcept {
+    capacity_ = device.capabilities().is_software_adapter() ? 64u : kMaxParticles;
     sim_ubo_ = device.create_buffer({
         "ParticleSimUBO", sizeof(ParticleSimUbo),
         static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
@@ -129,7 +130,9 @@ VoidResult GpuParticleSystem::initialize(rhi::RhiDevice& device) noexcept {
 void GpuParticleSystem::emit_burst(const Vec3& origin, uint32_t count, const Vec3& color,
                                    float speed_min, float speed_max, float size, float life) noexcept {
     if (!initialized_ || count == 0) return;
-    const uint32_t clamped = std::min<uint32_t>(count, 8192u);
+    const uint32_t clamped = (capacity_ < kMaxParticles)
+                                 ? std::min<uint32_t>(count, std::min<uint32_t>(capacity_, std::max<uint32_t>(12u, count / 8u)))
+                                 : std::min<uint32_t>(count, 8192u);
     for (uint32_t i = 0; i < clamped; ++i) {
         const float theta = rand01(rng_state_) * 6.2831853f;
         const float elev = (rand01(rng_state_) * 0.85f + 0.12f) * 1.5707963f;
@@ -156,7 +159,7 @@ void GpuParticleSystem::emit_burst(const Vec3& origin, uint32_t count, const Vec
         p.color_size[3] = size * (0.7f + rand01(rng_state_) * 0.6f);
         staging_burst_.push_back(p);
     }
-    active_estimate_ = std::min<uint32_t>(kMaxParticles, active_estimate_ + clamped);
+    active_estimate_ = std::min<uint32_t>(capacity_, active_estimate_ + clamped);
 }
 
 void GpuParticleSystem::clear(rhi::RhiDevice& device) noexcept {
@@ -180,18 +183,36 @@ void GpuParticleSystem::step_and_render(rhi::RhiDevice& device,
     if (!initialized_) return;
     sim_time_ += dt;
 
+    // The device can become available after initialize() on async WebGPU hosts; apply the
+    // software-rasterizer capacity budget lazily at the first real step.
+    if (capacity_ == kMaxParticles && device.capabilities().is_software_adapter()) {
+        capacity_ = 64u;
+        if (write_cursor_ >= capacity_) write_cursor_ = 0;
+        high_water_ = std::min(high_water_, capacity_);
+    }
+    const bool software_particles = capacity_ < kMaxParticles;
+    if (software_particles && cpu_particles_.size() != capacity_) {
+        cpu_particles_.assign(capacity_, GpuParticle{});
+    }
+
     // Upload newly emitted particle bursts into ring slots of particle_buf_
     if (!staging_burst_.empty()) {
         size_t offset = 0;
         while (offset < staging_burst_.size()) {
-            const uint32_t space = kMaxParticles - write_cursor_;
+            const uint32_t space = capacity_ - write_cursor_;
             const size_t chunk = std::min<size_t>(staging_burst_.size() - offset, space);
-            (void)device.write_buffer(
-                particle_buf_,
-                static_cast<uint64_t>(write_cursor_) * sizeof(GpuParticle),
-                std::as_bytes(std::span<const GpuParticle>(staging_burst_.data() + offset, chunk)));
-            write_cursor_ = (write_cursor_ + static_cast<uint32_t>(chunk)) % kMaxParticles;
-            high_water_ = std::min<uint32_t>(kMaxParticles, std::max<uint32_t>(high_water_, write_cursor_ == 0 ? kMaxParticles : write_cursor_));
+            if (software_particles) {
+                for (size_t k = 0; k < chunk; ++k) {
+                    cpu_particles_[write_cursor_ + static_cast<uint32_t>(k)] = staging_burst_[offset + k];
+                }
+            } else {
+                (void)device.write_buffer(
+                    particle_buf_,
+                    static_cast<uint64_t>(write_cursor_) * sizeof(GpuParticle),
+                    std::as_bytes(std::span<const GpuParticle>(staging_burst_.data() + offset, chunk)));
+            }
+            write_cursor_ = (write_cursor_ + static_cast<uint32_t>(chunk)) % capacity_;
+            high_water_ = std::min<uint32_t>(capacity_, std::max<uint32_t>(high_water_, write_cursor_ == 0 ? capacity_ : write_cursor_));
             offset += chunk;
         }
         staging_burst_.clear();
@@ -199,22 +220,65 @@ void GpuParticleSystem::step_and_render(rhi::RhiDevice& device,
 
     if (high_water_ == 0) return;
 
-    ParticleSimUbo su;
-    su.dt = std::clamp(dt, 0.0f, 0.05f);
-    su.gravity = -18.0f;
-    su.bounce = 0.55f;
-    su.max_count = high_water_;
-    su.shockwave_center_radius[0] = shockwave_.center.x;
-    su.shockwave_center_radius[1] = shockwave_.center.y;
-    su.shockwave_center_radius[2] = shockwave_.center.z;
-    su.shockwave_center_radius[3] = shockwave_.radius;
-    su.shockwave_params[0] = shockwave_.strength;
-    su.shockwave_params[1] = 0.55f;
-    su.shockwave_params[2] = sim_time_;
-    (void)device.write_buffer(sim_ubo_, 0, std::as_bytes(std::span{&su, 1}));
+    if (software_particles) {
+        // CPU integration + a single tiny upload avoids a compute dispatch on software rasterizers.
+        const float sdt = std::clamp(dt, 0.0f, 0.05f);
+        const float sw_r = shockwave_.radius;
+        const float sw_s = shockwave_.strength;
+        for (uint32_t i = 0; i < high_water_; ++i) {
+            GpuParticle& p = cpu_particles_[i];
+            if (p.pos_life[3] <= 0.0f) continue;
+            p.vel_maxlife[1] += -18.0f * sdt;
+            if (sw_r > 0.01f && sw_s > 0.01f) {
+                const float dx = p.pos_life[0] - shockwave_.center.x;
+                const float dy = p.pos_life[1] - shockwave_.center.y;
+                const float dz = p.pos_life[2] - shockwave_.center.z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist < sw_r) {
+                    const float falloff = 1.0f - dist / sw_r;
+                    const float inv = dist > 0.001f ? 1.0f / dist : 0.0f;
+                    p.vel_maxlife[0] += (dx * inv * sw_s + (dist > 0.001f ? 0.0f : 0.0f)) * falloff * sdt * 12.0f;
+                    p.vel_maxlife[1] += (dy * inv * sw_s + sw_s * 0.45f) * falloff * sdt * 12.0f;
+                    p.vel_maxlife[2] += dz * inv * sw_s * falloff * sdt * 12.0f;
+                }
+            }
+            const float drag = std::clamp(1.0f - 0.55f * sdt, 0.0f, 1.0f);
+            p.vel_maxlife[0] *= drag;
+            p.vel_maxlife[1] *= drag;
+            p.vel_maxlife[2] *= drag;
+            p.pos_life[0] += p.vel_maxlife[0] * sdt;
+            p.pos_life[1] += p.vel_maxlife[1] * sdt;
+            p.pos_life[2] += p.vel_maxlife[2] * sdt;
+            if (p.pos_life[1] < 0.05f) {
+                p.pos_life[1] = 0.05f;
+                if (p.vel_maxlife[1] < 0.0f) {
+                    p.vel_maxlife[1] = -p.vel_maxlife[1] * 0.55f;
+                    p.vel_maxlife[0] *= 0.78f;
+                    p.vel_maxlife[2] *= 0.78f;
+                }
+            }
+            p.pos_life[3] -= sdt;
+        }
+        (void)device.write_buffer(particle_buf_, 0,
+                                  std::as_bytes(std::span<const GpuParticle>(cpu_particles_.data(), high_water_)));
+    } else {
+        ParticleSimUbo su;
+        su.dt = std::clamp(dt, 0.0f, 0.05f);
+        su.gravity = -18.0f;
+        su.bounce = 0.55f;
+        su.max_count = high_water_;
+        su.shockwave_center_radius[0] = shockwave_.center.x;
+        su.shockwave_center_radius[1] = shockwave_.center.y;
+        su.shockwave_center_radius[2] = shockwave_.center.z;
+        su.shockwave_center_radius[3] = shockwave_.radius;
+        su.shockwave_params[0] = shockwave_.strength;
+        su.shockwave_params[1] = 0.55f;
+        su.shockwave_params[2] = sim_time_;
+        (void)device.write_buffer(sim_ubo_, 0, std::as_bytes(std::span{&su, 1}));
 
-    const rhi::RhiBindGroupHandle sim_bgs[1] = {sim_bg_};
-    (void)device.submit_compute_pass(sim_pipe_, sim_bgs, (high_water_ + 63u) / 64u, 1, 1);
+        const rhi::RhiBindGroupHandle sim_bgs[1] = {sim_bg_};
+        (void)device.submit_compute_pass(sim_pipe_, sim_bgs, (high_water_ + 63u) / 64u, 1, 1);
+    }
 
     BillboardRenderUbo ru;
     ru.view_proj = view_proj;
@@ -317,7 +381,8 @@ VoidResult GpuSwarmSystem::initialize(rhi::RhiDevice& device,
     }
     sim_pipe_ = *r_sim;
     render_pipe_ = *r_ren;
-    cpu_agents_.reserve(kMaxAgents);
+    capacity_ = device.capabilities().is_software_adapter() ? 96u : kMaxAgents;
+    cpu_agents_.reserve(capacity_);
     initialized_ = true;
     return {};
 }
@@ -325,7 +390,7 @@ VoidResult GpuSwarmSystem::initialize(rhi::RhiDevice& device,
 void GpuSwarmSystem::spawn_wave(rhi::RhiDevice& /*device*/, uint32_t count, const Vec3& center,
                                 float spread_x, float spread_z, float hp, const Vec3& core_color) noexcept {
     if (!initialized_) return;
-    const uint32_t room = kMaxAgents - static_cast<uint32_t>(cpu_agents_.size());
+    const uint32_t room = capacity_ - static_cast<uint32_t>(cpu_agents_.size());
     const uint32_t n = std::min(count, room);
     for (uint32_t i = 0; i < n; ++i) {
         GpuSwarmAgent a;
@@ -466,7 +531,22 @@ void GpuSwarmSystem::step_and_render(rhi::RhiDevice& device,
                                      float move_speed,
                                      uint32_t debug_view,
                                      float dt) noexcept {
-    if (!initialized_ || agent_count_ == 0) return;
+    if (!initialized_ || agent_count_ == 0) {
+        if (initialized_ && capacity_ == kMaxAgents && device.capabilities().is_software_adapter()) {
+            capacity_ = 96u;
+        }
+        return;
+    }
+
+    if (capacity_ == kMaxAgents && device.capabilities().is_software_adapter()) {
+        capacity_ = 96u;
+        if (cpu_agents_.size() > capacity_) {
+            cpu_agents_.resize(capacity_);
+            agent_count_ = capacity_;
+            alive_count_ = 0;
+            for (const auto& a : cpu_agents_) if (a.pos_hp[3] > 0.0f) ++alive_count_;
+        }
+    }
 
     sync_cpu_shadow(dt, player_pos, min_x, max_x, min_z, max_z, move_speed);
     if (dirty_upload_) {
@@ -527,6 +607,7 @@ void GpuSwarmSystem::step_and_render(rhi::RhiDevice& device,
 // ======================== GpuBulletSystem ========================
 
 VoidResult GpuBulletSystem::initialize(rhi::RhiDevice& device) noexcept {
+    capacity_ = device.capabilities().is_software_adapter() ? 128u : kMaxBullets;
     sim_ubo_ = device.create_buffer({
         "BulletSimUBO", sizeof(BulletSimUbo),
         static_cast<uint32_t>(rhi::BufferUsage::Uniform) | static_cast<uint32_t>(rhi::BufferUsage::CopyDst), {}, true});
@@ -589,7 +670,7 @@ VoidResult GpuBulletSystem::initialize(rhi::RhiDevice& device) noexcept {
     }
     sim_pipe_ = *r_sim;
     render_pipe_ = *r_ren;
-    cpu_bullets_.assign(kMaxBullets, GpuBullet{});
+    cpu_bullets_.assign(capacity_, GpuBullet{});
     initialized_ = true;
     return {};
 }
@@ -601,15 +682,16 @@ void GpuBulletSystem::emit_bullet(const Vec3& pos, const Vec3& vel, const Vec3& 
     b.pos_life[0] = pos.x; b.pos_life[1] = pos.y; b.pos_life[2] = pos.z; b.pos_life[3] = life;
     b.vel_radius[0] = vel.x; b.vel_radius[1] = vel.y; b.vel_radius[2] = vel.z; b.vel_radius[3] = radius;
     b.color_kind[0] = color.x; b.color_kind[1] = color.y; b.color_kind[2] = color.z; b.color_kind[3] = kind;
-    write_cursor_ = (write_cursor_ + 1u) % kMaxBullets;
-    high_water_ = std::min<uint32_t>(kMaxBullets, std::max<uint32_t>(high_water_, write_cursor_ == 0 ? kMaxBullets : write_cursor_));
+    write_cursor_ = (write_cursor_ + 1u) % capacity_;
+    high_water_ = std::min<uint32_t>(capacity_, std::max<uint32_t>(high_water_, write_cursor_ == 0 ? capacity_ : write_cursor_));
 }
 
 void GpuBulletSystem::emit_spiral_ring(const Vec3& center, uint32_t count, float base_angle, float speed,
                                        const Vec3& color, bool spiral_curve, float radius) noexcept {
     if (!initialized_ || count == 0) return;
-    const float step = 6.2831853f / static_cast<float>(count);
-    for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t n = std::min(count, capacity_);
+    const float step = 6.2831853f / static_cast<float>(n);
+    for (uint32_t i = 0; i < n; ++i) {
         const float a = base_angle + step * static_cast<float>(i);
         emit_bullet(
             {center.x + std::cos(a) * 1.4f, 0.7f, center.z + std::sin(a) * 1.4f},
@@ -645,11 +727,19 @@ uint32_t GpuBulletSystem::step_and_render(rhi::RhiDevice& device,
                                           float arena_half_d,
                                           float dt,
                                           bool readback_gpu_hits) noexcept {
-    if (!initialized_ || high_water_ == 0) return 0;
+    if (!initialized_) return 0;
+    if (capacity_ == kMaxBullets && device.capabilities().is_software_adapter()) {
+        capacity_ = 128u;
+        if (cpu_bullets_.size() > capacity_) cpu_bullets_.resize(capacity_);
+        if (capacity_ > 0) write_cursor_ %= capacity_;
+        high_water_ = std::min(high_water_, capacity_);
+    }
+    if (high_water_ == 0) return 0;
 
     // Upload current bullet ring & zero hitStats before GPU compute dispatch
+    const uint32_t upload_count = std::min<uint32_t>(high_water_, static_cast<uint32_t>(cpu_bullets_.size()));
     (void)device.write_buffer(bullet_buf_, 0,
-                              std::as_bytes(std::span<const GpuBullet>(cpu_bullets_.data(), high_water_)));
+                              std::as_bytes(std::span<const GpuBullet>(cpu_bullets_.data(), upload_count)));
     const uint32_t zero_stats[4]{0, 0, 0, 0};
     (void)device.write_buffer(hit_stats_buf_, 0, std::as_bytes(std::span{zero_stats}));
 

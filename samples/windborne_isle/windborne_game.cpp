@@ -461,8 +461,8 @@ void WindborneGame::render_world_inspector(MoonLiteEngine& engine, const platfor
 
     const auto rstats = engine.renderer().last_stats();
     const auto ostats = outdoor_.stats();
-    const float vp_w = static_cast<float>(rstats.scaled_width > 0 ? rstats.scaled_width : 1280u);
-    const float vp_h = static_cast<float>(rstats.scaled_height > 0 ? rstats.scaled_height : 720u);
+    const float vp_w = static_cast<float>(rstats.output_width > 0 ? rstats.output_width : 1280u);
+    const float vp_h = static_cast<float>(rstats.output_height > 0 ? rstats.output_height : 720u);
 
     // Top-left minimal expedition HUD
     engine.renderer().queue_ui_rect(14.0f, 14.0f, 360.0f, 64.0f, 0.04f, 0.07f, 0.12f, 0.72f);

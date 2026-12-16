@@ -41,7 +41,7 @@ public:
                          float dt) noexcept;
 
     uint32_t active_estimate() const noexcept { return active_estimate_; }
-    uint32_t capacity() const noexcept { return kMaxParticles; }
+    uint32_t capacity() const noexcept { return capacity_; }
     void clear(rhi::RhiDevice& device) noexcept;
 
 private:
@@ -56,6 +56,8 @@ private:
     rhi::RhiPipelineHandle render_pipe_{};
 
     std::vector<GpuParticle> staging_burst_;
+    std::vector<GpuParticle> cpu_particles_;
+    uint32_t capacity_{kMaxParticles};
     uint32_t write_cursor_{0};
     uint32_t high_water_{0};
     uint32_t active_estimate_{0};
@@ -128,6 +130,7 @@ private:
     rhi::RhiPipelineHandle render_pipe_{};
 
     std::vector<GpuSwarmAgent> cpu_agents_; // Lightweight mirror for exact hit-test/particles
+    uint32_t capacity_{kMaxAgents};
     uint32_t agent_count_{0};
     uint32_t alive_count_{0};
     uint32_t frame_seed_{1};
@@ -190,6 +193,7 @@ private:
     rhi::RhiPipelineHandle render_pipe_{};
 
     std::vector<GpuBullet> cpu_bullets_;
+    uint32_t capacity_{kMaxBullets};
     uint32_t write_cursor_{0};
     uint32_t high_water_{0};
     uint32_t active_count_{0};

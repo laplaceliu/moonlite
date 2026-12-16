@@ -322,15 +322,18 @@ float4 fs_main(VertexOutput input) : SV_Target0 {
         }
     }
 
-    // Prefiltered IBL + BRDF LUT
-    float ndotv = max(dot(N, V), 0.001);
-    float3 R = reflect(-V, N);
-    float3 diffEnv = iblEnvMap.Sample(envSampler, dir_to_equirect_uv(N)).rgb;
-    float3 specEnv = iblEnvMap.Sample(envSampler, dir_to_equirect_uv(R)).rgb * (1.0 - roughness * 0.65);
-    float2 brdf = brdfLut.Sample(envSampler, float2(ndotv, roughness)).rg;
-    float3 kS_ibl = fresnel_schlick(ndotv, f0);
-    float3 kD_ibl = (1.0 - kS_ibl) * (1.0 - metallic);
-    float3 ibl = (kD_ibl * evalAlbedo * diffEnv + specEnv * (f0 * brdf.x + brdf.y)) * uFrame.lightColor.w * ao;
+    // Prefiltered IBL + BRDF LUT (skipped on software rasterizers where iblStrength == 0)
+    float3 ibl = float3(0.0, 0.0, 0.0);
+    if (uFrame.lightColor.w > 0.001) {
+        float ndotv = max(dot(N, V), 0.001);
+        float3 R = reflect(-V, N);
+        float3 diffEnv = iblEnvMap.Sample(envSampler, dir_to_equirect_uv(N)).rgb;
+        float3 specEnv = iblEnvMap.Sample(envSampler, dir_to_equirect_uv(R)).rgb * (1.0 - roughness * 0.65);
+        float2 brdf = brdfLut.Sample(envSampler, float2(ndotv, roughness)).rg;
+        float3 kS_ibl = fresnel_schlick(ndotv, f0);
+        float3 kD_ibl = (1.0 - kS_ibl) * (1.0 - metallic);
+        ibl = (kD_ibl * evalAlbedo * diffEnv + specEnv * (f0 * brdf.x + brdf.y)) * uFrame.lightColor.w * ao;
+    }
 
     // Preserve boneMatrices reference so WGSL layout matches BindGroupLayout
     float skinRef = boneMatrices[0][0][0] * 0.0;

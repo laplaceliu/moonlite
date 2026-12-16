@@ -219,7 +219,9 @@ OutdoorSunState OutdoorEnvironment::compute_sun_state(float time_of_day) noexcep
 }
 
 VoidResult OutdoorWorldRenderer::initialize(rhi::RhiDevice& device, uint32_t foliage_tuft_count) noexcept {
-    foliage_count_ = std::clamp(foliage_tuft_count, 1024u, 262144u);
+    software_mode_ = device.capabilities().is_software_adapter();
+    foliage_count_ = software_mode_ ? std::min<uint32_t>(foliage_tuft_count, 1024u)
+                                    : std::clamp(foliage_tuft_count, 1024u, 262144u);
     heightmap_.assign(static_cast<size_t>(kHeightmapDim) * kHeightmapDim, -8.0f);
     visible_patches_.reserve(kMaxTerrainPatches);
 
@@ -484,8 +486,16 @@ VoidResult OutdoorWorldRenderer::initialize(rhi::RhiDevice& device, uint32_t fol
         "OutdoorTerrainPipe", shaders::kGpuTerrainWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
         {terrain_bgl_}, {grid2_vlayout}, rhi::TextureFormat::RGBA16Float, true,
         rhi::TextureFormat::Depth32Float, true, false, false, false, false});
+    auto r_ter_lite = device.create_pipeline_async(rhi::PipelineDesc{
+        "OutdoorTerrainLitePipe", shaders::kGpuTerrainLiteWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
+        {terrain_bgl_}, {grid2_vlayout}, rhi::TextureFormat::RGBA16Float, true,
+        rhi::TextureFormat::Depth32Float, true, false, false, false, false});
     auto r_wat = device.create_pipeline_async(rhi::PipelineDesc{
         "OutdoorWaterPipe", shaders::kGpuWaterWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
+        {water_bgl_}, {grid2_vlayout}, rhi::TextureFormat::RGBA16Float, true,
+        rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+    auto r_wat_lite = device.create_pipeline_async(rhi::PipelineDesc{
+        "OutdoorWaterLitePipe", shaders::kGpuWaterLiteWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
         {water_bgl_}, {grid2_vlayout}, rhi::TextureFormat::RGBA16Float, true,
         rhi::TextureFormat::Depth32Float, false, false, false, true, false});
     auto r_fcull = device.create_pipeline_async(rhi::PipelineDesc{
@@ -507,11 +517,13 @@ VoidResult OutdoorWorldRenderer::initialize(rhi::RhiDevice& device, uint32_t fol
         {cloth_render_bgl_}, {}, rhi::TextureFormat::RGBA16Float, true,
         rhi::TextureFormat::Depth32Float, true, false, false, false, false});
 
-    if (!r_ter || !r_wat || !r_fcull || !r_frend || !r_atmo || !r_csim || !r_crend) {
+    if (!r_ter || !r_ter_lite || !r_wat || !r_wat_lite || !r_fcull || !r_frend || !r_atmo || !r_csim || !r_crend) {
         return make_error(ErrorCode::InternalError, "failed to create OutdoorWorldRenderer WebGPU pipelines");
     }
     terrain_pipe_ = *r_ter;
+    terrain_lite_pipe_ = *r_ter_lite;
     water_pipe_ = *r_wat;
+    water_lite_pipe_ = *r_wat_lite;
     foliage_cull_pipe_ = *r_fcull;
     foliage_render_pipe_ = *r_frend;
     atmo_pipe_ = *r_atmo;
@@ -687,7 +699,8 @@ void OutdoorWorldRenderer::select_cdlod_node(float x, float z, float size, uint3
 
     const float dist = (Vec3{cx, cy, cz} - cam_pos).length();
     const float split_dist = size * 1.85f;
-    if (lod > 0 && dist < split_dist && visible_patches_.size() + 4 <= kMaxTerrainPatches) {
+    // Software rasterizers cannot afford the full CDLOD subdivision; stop two levels early.
+    if (lod > 0 && !(software_mode_ && lod <= 2u) && dist < split_dist && visible_patches_.size() + 4 <= kMaxTerrainPatches) {
         const float half = size * 0.5f;
         select_cdlod_node(x,        z,        half, lod - 1, cam_pos, frustum_planes);
         select_cdlod_node(x + half, z,        half, lod - 1, cam_pos, frustum_planes);
@@ -727,6 +740,16 @@ void OutdoorWorldRenderer::update_and_dispatch(rhi::RhiDevice& device,
                                                const Vec3& shoulder_l,
                                                const Vec3& shoulder_r) noexcept {
     if (!initialized_) return;
+
+    // Async WebGPU hosts initialize this subsystem before the adapter is known. Switch to the
+    // software budget lazily once the real device reports a CPU rasterizer.
+    if (!software_mode_ && device.capabilities().is_software_adapter()) {
+        software_mode_ = true;
+        if (foliage_count_ > 1024u) {
+            foliage_count_ = 1024u;
+            stats_.foliage_total_tufts = foliage_count_;
+        }
+    }
 
     // Age glider water wakes
     for (auto& wk : wake_ring_) {
@@ -782,7 +805,7 @@ void OutdoorWorldRenderer::update_and_dispatch(rhi::RhiDevice& device,
     fcu.counts[2] = 38u;
     (void)device.write_buffer(foliage_cull_ubo_, 0, std::as_bytes(std::span{&fcu, 1}));
 
-    if (foliage_count_ > 0) {
+    if (foliage_count_ > 0 && !software_mode_) {
         const uint32_t groups = std::max(1u, (foliage_count_ + 63u) / 64u);
         (void)device.submit_compute_pass(foliage_cull_pipe_, std::array{foliage_cull_bg_}, groups, 1, 1);
     }
@@ -830,6 +853,7 @@ void OutdoorWorldRenderer::render_hdr(rhi::RhiDevice& device,
                                       const CameraState& render_cam,
                                       float time_sec) noexcept {
     if (!initialized_) return;
+    const bool software = software_mode_ || device.capabilities().is_software_adapter();
 
     const Mat4 view = Mat4::look_at(render_cam.position, render_cam.target, {0.0f, 1.0f, 0.0f});
     const Mat4 proj = Mat4::perspective_zo(render_cam.fov_y_rad, render_cam.aspect, render_cam.z_near, render_cam.z_far);
@@ -865,7 +889,7 @@ void OutdoorWorldRenderer::render_hdr(rhi::RhiDevice& device,
         (void)device.write_buffer(terrain_ubo_, 0, std::as_bytes(std::span{&tu, 1}));
 
         rhi::RenderPassSubmitDesc rpd{};
-        rpd.pipeline = terrain_pipe_;
+        rpd.pipeline = (software && terrain_lite_pipe_) ? terrain_lite_pipe_ : terrain_pipe_;
         rpd.bind_groups = {terrain_bg_};
         rpd.vertex_buffer = terrain_vb_;
         rpd.index_buffer = terrain_ib_;
@@ -879,8 +903,8 @@ void OutdoorWorldRenderer::render_hdr(rhi::RhiDevice& device,
         ++draws;
     }
 
-    // 2. GPU-Driven Indirect Grass Foliage Pass
-    if (foliage_count_ > 0) {
+    // 2. GPU-Driven Indirect Grass Foliage Pass (skipped on software rasterizers)
+    if (foliage_count_ > 0 && !software) {
         FoliageRenderUniformsGpu fru{};
         fru.view_proj = vp;
         fru.camera_pos_time[0] = render_cam.position.x;
@@ -986,7 +1010,7 @@ void OutdoorWorldRenderer::render_hdr(rhi::RhiDevice& device,
         (void)device.write_buffer(water_ubo_, 0, std::as_bytes(std::span{&wu, 1}));
 
         rhi::RenderPassSubmitDesc rpd{};
-        rpd.pipeline = water_pipe_;
+        rpd.pipeline = (software && water_lite_pipe_) ? water_lite_pipe_ : water_pipe_;
         rpd.bind_groups = {water_bg_};
         rpd.vertex_buffer = water_vb_;
         rpd.index_buffer = water_ib_;
@@ -1001,9 +1025,14 @@ void OutdoorWorldRenderer::render_hdr(rhi::RhiDevice& device,
     }
 
     // 5. Physical Sky (Rayleigh/Mie) + 3D Volumetric Clouds Raymarching + God Rays
-    {
+    // Skipped on software rasterizers: multi-step volumetric raymarching is far too expensive.
+    if (!software) {
         const auto c0 = std::chrono::steady_clock::now();
-        if (!atmo_bg_ || cached_depth_tex_.id != depth_tex.id) {
+        // Wait for a real device before creating the depth-bound bind group: on async WebGPU hosts
+        // the HDR/depth targets may still be resized (handle reuse) once the adapter tier is known.
+        if (device.has_webgpu_device() && device.is_texture_alive(depth_tex) &&
+            (!atmo_bg_ || cached_depth_tex_.id != depth_tex.id)) {
+            if (atmo_bg_) device.destroy_bind_group(atmo_bg_);
             cached_depth_tex_ = depth_tex;
             atmo_bg_ = device.create_bind_group({
                 "AtmoCloudBG", atmo_bgl_,

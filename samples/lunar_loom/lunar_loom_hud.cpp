@@ -17,9 +17,9 @@ using namespace detail;
 
 namespace {
 
-// The UI font is rasterized at 28 px; its hhea ascent is 21.4 px. queue_ui_text places glyphs
-// relative to the typographic baseline, so this helper anchors text by its visual top edge.
-constexpr float kUiAscent = 21.4f;
+// queue_ui_text anchors TTF lines by the visual top edge (it adds the font ascent internally),
+// so top-anchored HUD rows can pass y_top directly.
+constexpr float kUiAscent = 0.0f;
 
 inline void draw_text_top(render::ForwardPlusRenderer& ren, float x, float y_top, float scale,
                           std::string_view text, float r, float g, float b, float a) noexcept {
@@ -373,7 +373,9 @@ void LunarLoomGame::update_and_render(float real_dt_seconds, const platform::Inp
     // Drifting celestial dust around the observatory (purely atmospheric).
     ambient_emit_t_ -= real_dt;
     if (ambient_emit_t_ <= 0.0f) {
-        ambient_emit_t_ = (phase_ == Phase::Victory) ? 0.07f : 0.15f;
+        ambient_emit_t_ = (phase_ == Phase::Victory)
+                              ? 0.07f
+                              : (engine_.rhi().capabilities().is_software_adapter() ? 0.40f : 0.15f);
         const float ang = rand01() * 6.2831853f;
         const float rad = 7.0f + rand01() * 11.0f;
         const bool cyan = rand01() < 0.55f;

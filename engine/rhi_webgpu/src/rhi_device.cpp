@@ -3,8 +3,10 @@
 #include "moonlite/core/log.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
+#include <string>
 
 #if MOONLITE_HAS_WEBGPU
 #include <webgpu/webgpu.h>
@@ -97,6 +99,9 @@ struct RhiDevice::WebGpuBackend {
     WGPUTextureFormat surface_format{WGPUTextureFormat_BGRA8Unorm};
     TextureFormat app_surface_format{TextureFormat::BGRA8Unorm};
     WGPUTexture current_surface_texture{nullptr};
+    WGPUCommandEncoder batch_encoder{nullptr};
+    WGPUTextureView batch_surface_view{nullptr};
+    bool batch_active{false};
     bool surface_configured{false};
     bool adapter_done{false};
     bool device_done{false};
@@ -131,6 +136,15 @@ struct RhiDevice::WebGpuBackend {
         std::fill(texture_views.begin(), texture_views.end(), nullptr);
         std::fill(textures.begin(), textures.end(), nullptr);
         std::fill(buffers.begin(), buffers.end(), nullptr);
+        if (batch_surface_view) {
+            wgpuTextureViewRelease(batch_surface_view);
+            batch_surface_view = nullptr;
+        }
+        if (batch_encoder) {
+            wgpuCommandEncoderRelease(batch_encoder);
+            batch_encoder = nullptr;
+        }
+        batch_active = false;
         if (current_surface_texture) {
             wgpuTextureRelease(current_surface_texture);
             current_surface_texture = nullptr;
@@ -252,6 +266,18 @@ void on_uncaptured_error_cb(WGPUDevice const* /*device*/, WGPUErrorType /*type*/
     }
 }
 
+std::string lowercase_str(std::string_view sv) noexcept {
+    std::string out;
+    out.reserve(sv.size());
+    for (char c : sv) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return out;
+}
+
+std::string info_field_string(const WGPUStringView& v) noexcept {
+    if (!v.data || v.length == 0) return {};
+    return std::string(v.data, v.length);
+}
+
 void query_adapter_caps(WGPUAdapter adapter, AdapterCapabilities& caps) noexcept {
     WGPULimits limits = WGPU_LIMITS_INIT;
     if (wgpuAdapterGetLimits(adapter, &limits) == WGPUStatus_Success) {
@@ -261,10 +287,32 @@ void query_adapter_caps(WGPUAdapter adapter, AdapterCapabilities& caps) noexcept
     }
     WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
     if (wgpuAdapterGetInfo(adapter, &info) == WGPUStatus_Success) {
-        if (info.device.data && info.device.length > 0) {
-            caps.adapter_name.assign(info.device.data, info.device.length);
+        const std::string vendor = info_field_string(info.vendor);
+        const std::string architecture = info_field_string(info.architecture);
+        const std::string device = info_field_string(info.device);
+        const std::string description = info_field_string(info.description);
+        if (!device.empty()) {
+            caps.adapter_name = device;
+        } else if (!description.empty()) {
+            caps.adapter_name = description;
+        } else if (!architecture.empty()) {
+            caps.adapter_name = architecture;
+        } else if (!vendor.empty()) {
+            caps.adapter_name = vendor;
         }
-        if (info.adapterType == WGPUAdapterType_DiscreteGPU) {
+        const std::string hay = lowercase_str(vendor + " " + architecture + " " + device + " " + description);
+        const bool software_name = hay.find("swiftshader") != std::string::npos ||
+                                   hay.find("llvmpipe") != std::string::npos ||
+                                   hay.find("lavapipe") != std::string::npos ||
+                                   hay.find("softpipe") != std::string::npos ||
+                                   hay.find("software") != std::string::npos ||
+                                   hay.find("basic render") != std::string::npos ||
+                                   hay.find("warp") != std::string::npos;
+        caps.software_adapter = (info.adapterType == WGPUAdapterType_CPU) || software_name;
+        if (caps.software_adapter) {
+            if (caps.adapter_name == "NullAdapter" || caps.adapter_name.empty()) caps.adapter_name = "Software";
+            caps.recommended_tier = QualityTier::Low;
+        } else if (info.adapterType == WGPUAdapterType_DiscreteGPU) {
             caps.recommended_tier = QualityTier::High;
         } else if (info.adapterType == WGPUAdapterType_IntegratedGPU) {
             caps.recommended_tier = QualityTier::Medium;
@@ -466,8 +514,16 @@ VoidResult RhiDevice::configure_surface(uint32_t width, uint32_t height) noexcep
     cfg.device = gpu_->device;
     cfg.format = gpu_->surface_format;
     cfg.usage = WGPUTextureUsage_RenderAttachment;
-    cfg.width = width;
-    cfg.height = height;
+    uint32_t surface_w = width;
+    uint32_t surface_h = height;
+    if (caps_.is_software_adapter()) {
+        // The final tonemap + UI pass runs at the swapchain resolution; shrink it on CPU
+        // rasterizers and let the browser upscale the canvas.
+        surface_w = std::max(1u, (width + 1u) / 2u);
+        surface_h = std::max(1u, (height + 1u) / 2u);
+    }
+    cfg.width = surface_w;
+    cfg.height = surface_h;
     cfg.presentMode = WGPUPresentMode_Fifo;
     wgpuSurfaceConfigure(gpu_->surface, &cfg);
     gpu_->surface_configured = true;
@@ -1230,7 +1286,9 @@ VoidResult RhiDevice::submit_compute_pass(RhiPipelineHandle compute_pipe,
 #if MOONLITE_HAS_WEBGPU
     if (gpu_->device && gpu_->queue &&
         compute_pipe.id < gpu_->compute_pipes.size() && gpu_->compute_pipes[compute_pipe.id]) {
-        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+        const bool own_encoder = !(gpu_->batch_active && gpu_->batch_encoder);
+        WGPUCommandEncoder enc = own_encoder ? wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr)
+                                             : gpu_->batch_encoder;
         WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, nullptr);
         wgpuComputePassEncoderSetPipeline(cp, gpu_->compute_pipes[compute_pipe.id]);
         for (uint32_t gi = 0; gi < bind_groups.size(); ++gi) {
@@ -1242,10 +1300,12 @@ VoidResult RhiDevice::submit_compute_pass(RhiPipelineHandle compute_pipe,
         wgpuComputePassEncoderDispatchWorkgroups(cp, gx, gy, gz);
         wgpuComputePassEncoderEnd(cp);
         wgpuComputePassEncoderRelease(cp);
-        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-        wgpuCommandEncoderRelease(enc);
-        wgpuQueueSubmit(gpu_->queue, 1, &cmd);
-        wgpuCommandBufferRelease(cmd);
+        if (own_encoder) {
+            WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+            wgpuCommandEncoderRelease(enc);
+            wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+            wgpuCommandBufferRelease(cmd);
+        }
     }
 #endif
     stats_.compute_pass_ms += std::chrono::duration<double, std::milli>(
@@ -1264,7 +1324,9 @@ VoidResult RhiDevice::copy_texture(RhiTextureHandle dst, RhiTextureHandle src) n
     WGPUTexture dst_tex = gpu_->textures[dst.id];
     WGPUTexture src_tex = gpu_->textures[src.id];
     if (!dst_tex || !src_tex) return {};
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+    const bool own_encoder = !(gpu_->batch_active && gpu_->batch_encoder);
+    WGPUCommandEncoder enc = own_encoder ? wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr)
+                                         : gpu_->batch_encoder;
     WGPUTexelCopyTextureInfo src_info = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     src_info.texture = src_tex;
     WGPUTexelCopyTextureInfo dst_info = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -1272,10 +1334,12 @@ VoidResult RhiDevice::copy_texture(RhiTextureHandle dst, RhiTextureHandle src) n
     const auto& sd = textures_[src.id].desc;
     WGPUExtent3D extent{std::max(1u, sd.width), std::max(1u, sd.height), 1};
     wgpuCommandEncoderCopyTextureToTexture(enc, &src_info, &dst_info, &extent);
-    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-    wgpuCommandEncoderRelease(enc);
-    wgpuQueueSubmit(gpu_->queue, 1, &cmd);
-    wgpuCommandBufferRelease(cmd);
+    if (own_encoder) {
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuCommandEncoderRelease(enc);
+        wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+        wgpuCommandBufferRelease(cmd);
+    }
 #endif
     return {};
 }
@@ -1300,7 +1364,25 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
                 color_view = gpu_->texture_views[desc.color_target.id];
             }
         } else if (gpu_->surface && gpu_->surface_configured) {
-            if (gpu_->current_surface_texture) {
+            if (gpu_->batch_active && gpu_->batch_encoder) {
+                // Share one surface texture view across every pass recorded in this batch.
+                if (!gpu_->batch_surface_view) {
+                    if (!gpu_->current_surface_texture) {
+                        WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+                        wgpuSurfaceGetCurrentTexture(gpu_->surface, &st);
+                        if (st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+                            st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+                            gpu_->current_surface_texture = st.texture;
+                        } else if (st.texture) {
+                            wgpuTextureRelease(st.texture);
+                        }
+                    }
+                    if (gpu_->current_surface_texture) {
+                        gpu_->batch_surface_view = wgpuTextureCreateView(gpu_->current_surface_texture, nullptr);
+                    }
+                }
+                color_view = gpu_->batch_surface_view;
+            } else if (gpu_->current_surface_texture) {
                 color_view = wgpuTextureCreateView(gpu_->current_surface_texture, nullptr);
                 owns_color_view = true;
             } else {
@@ -1348,7 +1430,9 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
         rpd.depthStencilAttachment = &depth_att;
     }
 
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+    const bool own_encoder = !(gpu_->batch_active && gpu_->batch_encoder);
+    WGPUCommandEncoder enc = own_encoder ? wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr)
+                                         : gpu_->batch_encoder;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     wgpuRenderPassEncoderSetPipeline(rp, gpu_->render_pipes[desc.pipeline.id]);
 
@@ -1386,16 +1470,55 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
 
-    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-    wgpuCommandEncoderRelease(enc);
-    wgpuQueueSubmit(gpu_->queue, 1, &cmd);
-    wgpuCommandBufferRelease(cmd);
+    if (own_encoder) {
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+        wgpuCommandEncoderRelease(enc);
+        wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+        wgpuCommandBufferRelease(cmd);
+    }
 
     if (owns_color_view) wgpuTextureViewRelease(color_view);
 #endif
     stats_.render_pass_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
     return {};
+}
+
+void RhiDevice::begin_command_batch() noexcept {
+#if MOONLITE_HAS_WEBGPU
+    if (!gpu_ || !gpu_->device || !gpu_->queue || gpu_->batch_active) return;
+    if (!gpu_->batch_encoder) gpu_->batch_encoder = wgpuDeviceCreateCommandEncoder(gpu_->device, nullptr);
+    gpu_->batch_active = (gpu_->batch_encoder != nullptr);
+#endif
+}
+
+void RhiDevice::end_command_batch() noexcept {
+#if MOONLITE_HAS_WEBGPU
+    if (!gpu_) return;
+    if (gpu_->batch_active && gpu_->batch_encoder && gpu_->queue) {
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(gpu_->batch_encoder, nullptr);
+        gpu_->batch_encoder = nullptr;
+        gpu_->batch_active = false;
+        if (cmd) {
+            wgpuQueueSubmit(gpu_->queue, 1, &cmd);
+            wgpuCommandBufferRelease(cmd);
+        }
+    } else {
+        gpu_->batch_active = false;
+    }
+    if (gpu_->batch_surface_view) {
+        wgpuTextureViewRelease(gpu_->batch_surface_view);
+        gpu_->batch_surface_view = nullptr;
+    }
+#endif
+}
+
+bool RhiDevice::command_batch_active() const noexcept {
+#if MOONLITE_HAS_WEBGPU
+    return gpu_ && gpu_->batch_active;
+#else
+    return false;
+#endif
 }
 
 VoidResult RhiDevice::present_surface() noexcept {
