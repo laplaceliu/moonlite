@@ -65,6 +65,7 @@ struct EngineConfig {
     MainLoopConfig loop_config{};
     script::LuauSandboxConfig script_config{};
     rhi::AdapterCapabilities adapter_caps{};
+    rhi::BackendPreference backend_preference{rhi::BackendPreference::Auto};
     bool single_threaded{false};
     bool enable_webgpu{true};
     bool render_to_surface{false};

@@ -1,5 +1,6 @@
 #include "moonlite/render/forward_plus.hpp"
 #include "moonlite/render/generated_shaders.hpp"
+#include "moonlite/render/generated_webgl2_shaders.hpp"
 #include "embedded_ui_font.hpp"
 
 #include <algorithm>
@@ -601,6 +602,49 @@ VoidResult ForwardPlusRenderer::initialize(rhi::RhiDevice& device, bool render_t
         },
     });
 
+    // WebGL2 fallback data textures (replacing SSBOs on GLES 3.00)
+    gl2_instance_tex_ = device.create_texture(rhi::TextureDesc{
+        "Gl2InstancesTex", 128, 256, 1, 1, rhi::TextureFormat::RGBA32Float, false, false, false, true});
+    gl2_visible_tex_ = device.create_texture(rhi::TextureDesc{
+        "Gl2VisibleTex", 128, 32, 1, 1, rhi::TextureFormat::R32Float, false, false, false, true});
+    gl2_entity_id_tex_ = device.create_texture(rhi::TextureDesc{
+        "Gl2EntityIdTex", 128, 32, 1, 1, rhi::TextureFormat::R32Float, false, false, false, true});
+    gl2_bone_tex_ = device.create_texture(rhi::TextureDesc{
+        "Gl2BonesTex", 4, 256, 1, 1, rhi::TextureFormat::RGBA32Float, false, false, false, true});
+
+    gl2_fwd_g2_bgl_ = device.create_bind_group_layout({
+        "Gl2ForwardG2BGL",
+        {
+            {0, kVisV, rhi::BindingKind::Texture2DUnfilterableFloat, 0},
+            {1, kVisV, rhi::BindingKind::Texture2DUnfilterableFloat, 0},
+            {4, kVisV, rhi::BindingKind::Texture2DUnfilterableFloat, 0},
+        },
+    });
+    gl2_fwd_g2_bg_ = device.create_bind_group({
+        "Gl2ForwardG2BG", gl2_fwd_g2_bgl_,
+        {
+            {0, {}, 0, 0, gl2_instance_tex_, {}},
+            {1, {}, 0, 0, gl2_visible_tex_, {}},
+            {4, {}, 0, 0, gl2_bone_tex_, {}},
+        },
+    });
+    gl2_pick_g1_bgl_ = device.create_bind_group_layout({
+        "Gl2PickG1BGL",
+        {
+            {0, kVisV, rhi::BindingKind::Texture2DUnfilterableFloat, 0},
+            {1, kVisV, rhi::BindingKind::Texture2DUnfilterableFloat, 0},
+            {2, kVisV, rhi::BindingKind::Texture2DUnfilterableFloat, 0},
+        },
+    });
+    gl2_pick_g1_bg_ = device.create_bind_group({
+        "Gl2PickG1BG", gl2_pick_g1_bgl_,
+        {
+            {0, {}, 0, 0, gl2_instance_tex_, {}},
+            {1, {}, 0, 0, gl2_visible_tex_, {}},
+            {2, {}, 0, 0, gl2_entity_id_tex_, {}},
+        },
+    });
+
     // Pipelines are created through create_pipelines() so shader hot reload can rebuild them.
     if (auto r = create_pipelines(device); !r) return r;
 
@@ -986,18 +1030,22 @@ void ForwardPlusRenderer::ensure_render_targets(rhi::RhiDevice& device,
     hiz_height_ = std::max(1u, scene_h / 2u);
     hiz_valid_ = false;
 
+    const auto& caps = device.capabilities();
+    const auto hdr_fmt = caps.supports_color_buffer_float ? rhi::TextureFormat::RGBA16Float : rhi::TextureFormat::RGBA8Unorm;
+    const auto pick_fmt = caps.supports_r32uint_render_target ? rhi::TextureFormat::R32Uint : rhi::TextureFormat::RGBA8Unorm;
+
     if (!render_to_surface_) {
         offscreen_color_ = device.create_texture(rhi::TextureDesc{
             "OffscreenColor", out_w, out_h, 1, 1, rhi::TextureFormat::RGBA8Unorm, true, false, true, false});
     }
     hdr_color_ = device.create_texture(rhi::TextureDesc{
-        "SceneHdrColor", scene_w, scene_h, 1, 1, rhi::TextureFormat::RGBA16Float, true, false, true, false});
+        "SceneHdrColor", scene_w, scene_h, 1, 1, hdr_fmt, true, false, true, false});
     taa_history_tex_ = device.create_texture(rhi::TextureDesc{
-        "TaaHistoryColor", scene_w, scene_h, 1, 1, rhi::TextureFormat::RGBA16Float, false, false, false, true});
+        "TaaHistoryColor", scene_w, scene_h, 1, 1, hdr_fmt, false, false, false, true});
     depth_tex_ = device.create_texture(rhi::TextureDesc{
         "MainDepth", scene_w, scene_h, 1, 1, rhi::TextureFormat::Depth32Float, true, false, false, false});
     pick_tex_ = device.create_texture(rhi::TextureDesc{
-        "ObjectIdPickTex", scene_w, scene_h, 1, 1, rhi::TextureFormat::R32Uint, true, false, true, false});
+        "ObjectIdPickTex", scene_w, scene_h, 1, 1, pick_fmt, true, false, true, false});
     if (editor_gizmo_bgl_ && editor_gizmo_ubo_) {
         editor_gizmo_bg_ = device.create_bind_group({
             "EditorGizmoBG", editor_gizmo_bgl_,
@@ -1042,6 +1090,16 @@ TaskId ForwardPlusRenderer::register_pipeline_prewarm(TaskGraph& tg, rhi::RhiDev
 }
 
 bool ForwardPlusRenderer::pipelines_ready(rhi::RhiDevice& device) const noexcept {
+    if (device.capabilities().is_webgl2()) {
+        const rhi::RhiPipelineHandle gl2_handles[] = {
+            pbr_forward_lite_pipe_, pbr_transparent_lite_pipe_, skybox_pipe_,
+            post_fx_lite_pipe_, ui_overlay_pipe_, pick_pipe_, editor_gizmo_pipe_,
+        };
+        for (const auto h : gl2_handles) {
+            if (!device.is_pipeline_ready(h)) return false;
+        }
+        return true;
+    }
     const rhi::RhiPipelineHandle handles[] = {
         cull_pipe_, cluster_light_pipe_, hiz_pipe_, depth_prepass_pipe_, shadow_depth_pipe_,
         pbr_forward_pipe_, pbr_transparent_pipe_, skybox_pipe_, post_fx_pipe_, ui_overlay_pipe_, pick_pipe_,
@@ -1076,8 +1134,8 @@ VoidResult ForwardPlusRenderer::create_pipelines(rhi::RhiDevice& device) noexcep
         },
     };
     const auto out_fmt = render_to_surface_
-                             ? (device.has_webgpu_device() ? device.surface_format()
-                                                           : rhi::TextureFormat::BGRA8Unorm)
+                             ? (device.has_graphics_device() ? device.surface_format()
+                                                             : rhi::TextureFormat::BGRA8Unorm)
                              : rhi::TextureFormat::RGBA8Unorm;
     surface_color_format_ = out_fmt;
 
@@ -1109,31 +1167,38 @@ VoidResult ForwardPlusRenderer::create_pipelines(rhi::RhiDevice& device) noexcep
     auto r_fwd_lite = device.create_pipeline_async(rhi::PipelineDesc{
         "PbrForwardLitePipe", shaders::kPbrForwardLiteWgsl, "vs_main", "fs_main", "", false, 0x07, 0,
         {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, rhi::TextureFormat::RGBA16Float, true,
-        rhi::TextureFormat::Depth32Float, true, true, false, false, false, false});
+        rhi::TextureFormat::Depth32Float, true, true, false, false, false, false,
+        webgl2_shaders::kPbrForwardLiteGlslVs, webgl2_shaders::kPbrForwardLiteGlslFs});
     auto r_trans_lite = device.create_pipeline_async(rhi::PipelineDesc{
         "PbrTransparentLitePipe", shaders::kPbrForwardLiteWgsl, "vs_main", "fs_main", "", false, 0x07, 0,
         {fwd_g0_bgl_, fwd_g1_bgl_, fwd_g2_bgl_}, {vlayout}, rhi::TextureFormat::RGBA16Float, true,
-        rhi::TextureFormat::Depth32Float, false, false, false, true, false, false});
+        rhi::TextureFormat::Depth32Float, false, false, false, true, false, false,
+        webgl2_shaders::kPbrForwardLiteGlslVs, webgl2_shaders::kPbrForwardLiteGlslFs});
     auto r_skybox = device.create_pipeline_async(rhi::PipelineDesc{
         "IblSkyboxPipe", shader_source("skybox", shaders::kSkyboxWgsl), "vs_main", "fs_main", "", false, 0x01, 0,
         {fwd_g0_bgl_}, {}, rhi::TextureFormat::RGBA16Float, true,
-        rhi::TextureFormat::Depth32Float, false, false, false, false, false});
+        rhi::TextureFormat::Depth32Float, false, false, false, false, false, false,
+        webgl2_shaders::kSkyboxGlslVs, webgl2_shaders::kSkyboxGlslFs});
     auto r_post = device.create_pipeline_async(rhi::PipelineDesc{
         "PostFxTonemapPipe", shader_source("post_fx", shaders::kPostFxWgsl), "vs_main", "fs_main", "", false, 0x01, 0,
         {post_fx_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false});
     auto r_post_lite = device.create_pipeline_async(rhi::PipelineDesc{
         "PostFxTonemapLitePipe", kPostFxLiteWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
-        {post_fx_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false});
+        {post_fx_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false, false,
+        webgl2_shaders::kPostFxLiteGlslVs, webgl2_shaders::kPostFxLiteGlslFs});
     auto r_ui = device.create_pipeline_async(rhi::PipelineDesc{
         "UiMsdfOverlayPipe", shader_source("ui_overlay", shaders::kUiOverlayWgsl), "vs_main", "fs_main", "", false, 0x01, 0,
-        {ui_bgl_}, {ui_vlayout}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+        {ui_bgl_}, {ui_vlayout}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false, false,
+        webgl2_shaders::kUiOverlayGlslVs, webgl2_shaders::kUiOverlayGlslFs});
     auto r_pick = device.create_pipeline_async(rhi::PipelineDesc{
         "ObjectIdPickPipe", shader_source("object_id_pick", shaders::kObjectIdPickWgsl), "vs_main", "fs_main", "", false, 0x03, 0,
         {depth_g0_bgl_, pick_g1_bgl_}, {vlayout}, rhi::TextureFormat::R32Uint, true,
-        rhi::TextureFormat::Depth32Float, true, true, false, false, false});
+        rhi::TextureFormat::Depth32Float, true, true, false, false, false, false,
+        webgl2_shaders::kObjectIdPickGlslVs, webgl2_shaders::kObjectIdPickGlslFs});
     auto r_gizmo = device.create_pipeline_async(rhi::PipelineDesc{
         "EditorGizmoOverlayPipe", shader_source("editor_gizmo", shaders::kEditorGizmoWgsl), "vs_main", "fs_main", "", false, 0x01, 0,
-        {editor_gizmo_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+        {editor_gizmo_bgl_}, {}, out_fmt, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false, false,
+        webgl2_shaders::kEditorGizmoGlslVs, webgl2_shaders::kEditorGizmoGlslFs});
 
     if (!r_cull || !r_cluster || !r_hiz || !r_depth || !r_shadow || !r_fwd || !r_trans || !r_fwd_lite || !r_trans_lite || !r_skybox || !r_post || !r_post_lite || !r_ui || !r_pick || !r_gizmo) {
         return make_error(ErrorCode::InternalError, "failed to create Slang-WGSL Forward+ pipelines");
@@ -1218,13 +1283,16 @@ void ForwardPlusRenderer::rebuild_surface_pipelines(rhi::RhiDevice& device, rhi:
         {post_fx_bgl_}, {}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false});
     auto r_post_lite = device.create_pipeline_async(rhi::PipelineDesc{
         "PostFxTonemapLitePipe", kPostFxLiteWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
-        {post_fx_bgl_}, {}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false});
+        {post_fx_bgl_}, {}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, false, false, false,
+        webgl2_shaders::kPostFxLiteGlslVs, webgl2_shaders::kPostFxLiteGlslFs});
     auto r_ui = device.create_pipeline_async(rhi::PipelineDesc{
         "UiMsdfOverlayPipe", shaders::kUiOverlayWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
-        {ui_bgl_}, {ui_vlayout}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+        {ui_bgl_}, {ui_vlayout}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false, false,
+        webgl2_shaders::kUiOverlayGlslVs, webgl2_shaders::kUiOverlayGlslFs});
     auto r_gizmo = device.create_pipeline_async(rhi::PipelineDesc{
         "EditorGizmoOverlayPipe", shaders::kEditorGizmoWgsl, "vs_main", "fs_main", "", false, 0x01, 0,
-        {editor_gizmo_bgl_}, {}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false});
+        {editor_gizmo_bgl_}, {}, format, false, rhi::TextureFormat::Depth32Float, false, false, false, true, false, false,
+        webgl2_shaders::kEditorGizmoGlslVs, webgl2_shaders::kEditorGizmoGlslFs});
     if (r_post && r_ui && r_gizmo) {
         post_fx_pipe_ = *r_post;
         post_fx_lite_pipe_ = *r_post_lite;
@@ -1246,12 +1314,14 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     const auto& caps = device.capabilities();
     const auto tier = caps.recommended_tier;
     const bool software = caps.is_software_adapter();
-    const uint32_t cascades = software ? 0u : ((tier == rhi::QualityTier::High) ? 4u : (tier == rhi::QualityTier::Medium ? 3u : 2u));
+    const bool use_lite_path = software || !caps.supports_compute || !caps.supports_storage_buffers || !caps.supports_indirect_draw;
+    const bool use_webgl2_data = !caps.supports_storage_buffers;
+    const uint32_t cascades = use_lite_path ? 0u : ((tier == rhi::QualityTier::High) ? 4u : (tier == rhi::QualityTier::Medium ? 3u : 2u));
     last_stats_.csm_cascades = cascades;
-    last_stats_.gtao_enabled = !software && (tier != rhi::QualityTier::Low);
-    last_stats_.bloom_enabled = !software && (tier != rhi::QualityTier::Low);
-    last_stats_.fxaa_enabled = !software && scene_fx_.fxaa_enabled;
-    last_stats_.taa_enabled = !software && scene_fx_.taa_enabled;
+    last_stats_.gtao_enabled = !use_lite_path && (tier != rhi::QualityTier::Low);
+    last_stats_.bloom_enabled = !use_lite_path && (tier != rhi::QualityTier::Low);
+    last_stats_.fxaa_enabled = !use_lite_path && scene_fx_.fxaa_enabled;
+    last_stats_.taa_enabled = !use_lite_path && scene_fx_.taa_enabled;
 
     const uint32_t out_w = std::max(1u, width);
     const uint32_t out_h = std::max(1u, height);
@@ -1264,7 +1334,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     last_stats_.output_height = out_h;
 
     ensure_render_targets(device, out_w, out_h, scene_w, scene_h);
-    if (render_to_surface_ && device.has_webgpu_device() &&
+    if (render_to_surface_ && device.has_graphics_device() &&
         device.surface_format() != surface_color_format_) {
         rebuild_surface_pipelines(device, device.surface_format());
     }
@@ -1278,7 +1348,15 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         bones_dirty_ = true;
     }
     if (bones_dirty_ && !pending_bones_.empty()) {
-        (void)device.write_buffer(bone_matrices_buf_, 0, std::as_bytes(std::span{pending_bones_}));
+        if (use_webgl2_data) {
+            const uint32_t bone_rows = static_cast<uint32_t>(std::min<size_t>(pending_bones_.size(), 256u));
+            (void)device.write_texture_rgba32f(
+                gl2_bone_tex_, 4u, bone_rows,
+                std::span<const float>(reinterpret_cast<const float*>(pending_bones_.data()),
+                                       static_cast<size_t>(bone_rows) * 16u));
+        } else {
+            (void)device.write_buffer(bone_matrices_buf_, 0, std::as_bytes(std::span{pending_bones_}));
+        }
         bones_dirty_ = false;
     }
     (void)flush_uploads(device, 2.0); // Progressive texture/mesh uploads bounded to 2 ms/frame
@@ -1404,10 +1482,32 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     const uint32_t primary_idx_count = primary_mesh.lods[0].index_count;
 
     if (inst_count > 0) {
-        (void)device.write_buffer(gpu_instance_buf_, 0,
-                                  std::as_bytes(std::span{scratch_instances_.data(), inst_count}));
-        (void)device.write_buffer(instance_entity_id_buf_, 0,
-                                  std::as_bytes(std::span{scratch_entity_ids_.data(), inst_count}));
+        if (use_webgl2_data) {
+            const uint32_t inst_rows = std::min(256u, (inst_count + 15u) / 16u);
+            const size_t pad_inst = static_cast<size_t>(inst_rows) * 16u;
+            if (scratch_instances_.size() < pad_inst) {
+                scratch_instances_.resize(pad_inst);
+            }
+            (void)device.write_texture_rgba32f(
+                gl2_instance_tex_, 128u, inst_rows,
+                std::span<const float>(reinterpret_cast<const float*>(scratch_instances_.data()),
+                                       pad_inst * 32u));
+            scratch_instances_.resize(inst_count);
+
+            const uint32_t id_rows = std::min(32u, (inst_count + 127u) / 128u);
+            scratch_gl2_entity_floats_.resize(static_cast<size_t>(id_rows) * 128u, 0.0f);
+            for (uint32_t i = 0; i < inst_count && i < id_rows * 128u; ++i) {
+                float fbits = 0.0f;
+                std::memcpy(&fbits, &scratch_entity_ids_[i], sizeof(float));
+                scratch_gl2_entity_floats_[i] = fbits;
+            }
+            (void)device.write_texture_r32f(gl2_entity_id_tex_, 128u, id_rows, scratch_gl2_entity_floats_);
+        } else {
+            (void)device.write_buffer(gpu_instance_buf_, 0,
+                                      std::as_bytes(std::span{scratch_instances_.data(), inst_count}));
+            (void)device.write_buffer(instance_entity_id_buf_, 0,
+                                      std::as_bytes(std::span{scratch_entity_ids_.data(), inst_count}));
+        }
     }
 
     // Group non-primary opaque mesh buckets for multi-mesh rendering
@@ -1425,8 +1525,8 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
 
     // Bypassing GPU culling: build a front-to-back opaque order (better early-Z on software
     // rasterizers) followed by the back-to-front transparent list so both can be drawn with
-    // plain non-indirect draws. Software rasterizers also skip the cull/Hi-Z compute passes.
-    const bool use_gpu_cull = gpu_culling_enabled_ && !software;
+    // plain non-indirect draws. Software rasterizers & WebGL2 also skip the cull/Hi-Z compute passes.
+    const bool use_gpu_cull = gpu_culling_enabled_ && !use_lite_path;
     uint32_t direct_opaque_count = inst_count;
     if (!use_gpu_cull) {
         std::sort(scratch_opaque_sort_.begin(), scratch_opaque_sort_.end(),
@@ -1436,10 +1536,21 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         for (const auto& item : scratch_opaque_sort_) scratch_visible_order_.push_back(item.index);
         for (const auto& tb : scratch_transparent_buckets_) scratch_visible_order_.push_back(tb.instance_idx);
         if (!scratch_visible_order_.empty()) {
-            (void)device.write_buffer(visible_indices_buf_, 0,
-                                      std::as_bytes(std::span{scratch_visible_order_.data(), scratch_visible_order_.size()}));
+            if (use_webgl2_data) {
+                const uint32_t vis_count = static_cast<uint32_t>(scratch_visible_order_.size());
+                const uint32_t vis_rows = std::min(32u, (vis_count + 127u) / 128u);
+                scratch_gl2_visible_floats_.resize(static_cast<size_t>(vis_rows) * 128u, 0.0f);
+                for (uint32_t i = 0; i < vis_count && i < vis_rows * 128u; ++i) {
+                    scratch_gl2_visible_floats_[i] = static_cast<float>(scratch_visible_order_[i]);
+                }
+                (void)device.write_texture_r32f(gl2_visible_tex_, 128u, vis_rows, scratch_gl2_visible_floats_);
+            } else {
+                (void)device.write_buffer(visible_indices_buf_, 0,
+                                          std::as_bytes(std::span{scratch_visible_order_.data(), scratch_visible_order_.size()}));
+            }
         }
     }
+    last_visible_opaque_count_ = direct_opaque_count;
 
     const bool use_hiz = use_gpu_cull && hiz_valid_ && (hiz_width_ * hiz_height_ <= 640u * 360u);
     last_stats_.hiz_enabled = use_hiz;
@@ -1660,8 +1771,8 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     });
 
     graph.add_pass("DepthPrePass", {rg_cull}, {rg_depth}, [&] {
-        // Software fallback clears/writes depth in the lite PBR pass instead (one geometry pass).
-        if (software) return;
+        // Software / WebGL2 fallback clears/writes depth in the lite PBR pass instead (one geometry pass).
+        if (use_lite_path) return;
         rhi::RenderPassSubmitDesc rpd;
         rpd.pipeline = depth_prepass_pipe_;
         rpd.bind_groups = {depth_g0_bg_, depth_g1_bg_};
@@ -1687,7 +1798,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
     });
 
     graph.add_pass("ClusterLightCulling", {rg_depth}, {rg_cluster}, [&] {
-        if (!software) {
+        if (!use_lite_path) {
             (void)device.submit_compute_pass(cluster_light_pipe_, std::array{cluster_bg_}, 4, 3, 6);
         }
     });
@@ -1738,6 +1849,8 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         });
     }
 
+    const rhi::RhiBindGroupHandle active_g2_bg = use_webgl2_data ? gl2_fwd_g2_bg_ : fwd_g2_bg_;
+
     graph.add_pass("PbrIblForwardPlus", {rg_depth, rg_cull, rg_cluster, rg_shadow, rg_spot_shadow}, {rg_hdr}, [&] {
         // Optional procedural sky / background fills (and clears) the HDR target before any geometry.
         bool bg_prefilled = false;
@@ -1745,9 +1858,9 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
             bg_prefilled = hdr_background_cb_(device, hdr_color_, scene_w, scene_h);
         }
         rhi::RenderPassSubmitDesc rpd;
-        const bool use_lite = software && pbr_forward_lite_pipe_;
+        const bool use_lite = use_lite_path && pbr_forward_lite_pipe_;
         rpd.pipeline = use_lite ? pbr_forward_lite_pipe_ : pbr_forward_pipe_;
-        rpd.bind_groups = {fwd_g0_bg_, active_mat_bg, fwd_g2_bg_};
+        rpd.bind_groups = {fwd_g0_bg_, active_mat_bg, active_g2_bg};
         rpd.vertex_buffer = primary_mesh.vb;
         rpd.index_buffer = primary_mesh.ib;
         if (inst_count > 0) {
@@ -1758,7 +1871,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         rpd.depth_target = depth_tex_;
         rpd.clear_color = !bg_prefilled;
         std::memcpy(rpd.clear_rgba, scene_fx_.clear_rgba, sizeof(rpd.clear_rgba));
-        rpd.clear_depth = software; // lite pass has no depth prepass and writes depth itself
+        rpd.clear_depth = use_lite_path; // lite pass has no depth prepass and writes depth itself
         (void)device.submit_render_pass(rpd);
 
         // Draw additional registered .mesh opaque buckets
@@ -1774,7 +1887,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
                 fill_material_params(materials_[b.material_id], bmp);
                 (void)device.write_buffer(mat_ubo_, 0, std::as_bytes(std::span{&bmp, 1}));
             }
-            brpd.bind_groups = {fwd_g0_bg_, mbg, fwd_g2_bg_};
+            brpd.bind_groups = {fwd_g0_bg_, mbg, active_g2_bg};
             brpd.vertex_buffer = meshes_[b.mesh_id].vb;
             brpd.index_buffer = meshes_[b.mesh_id].ib;
             brpd.index_count = b.index_count;
@@ -1803,7 +1916,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
 
         // Back-to-front sorted alpha-blended transparent PBR meshes (depth-read, no depth-write)
         const uint32_t transp_count = static_cast<uint32_t>(scratch_transparent_buckets_.size());
-        bool batch_transparent = software && pbr_transparent_lite_pipe_ && transp_count > 0 &&
+        bool batch_transparent = use_lite_path && pbr_transparent_lite_pipe_ && transp_count > 0 &&
                                  (direct_opaque_count + transp_count <= kMaxInstances);
         if (batch_transparent) {
             const auto& first = scratch_transparent_buckets_.front();
@@ -1822,7 +1935,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
                 (first.material_id < material_bgs_.size() && material_bgs_[first.material_id])
                     ? material_bgs_[first.material_id]
                     : active_mat_bg;
-            trpd.bind_groups = {fwd_g0_bg_, mbg, fwd_g2_bg_};
+            trpd.bind_groups = {fwd_g0_bg_, mbg, active_g2_bg};
             trpd.vertex_buffer = meshes_[first.mesh_id].vb;
             trpd.index_buffer = meshes_[first.mesh_id].ib;
             trpd.index_count = first.index_count;
@@ -1836,12 +1949,12 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
         } else {
         for (const auto& tb : scratch_transparent_buckets_) {
             rhi::RenderPassSubmitDesc trpd;
-            trpd.pipeline = (software && pbr_transparent_lite_pipe_) ? pbr_transparent_lite_pipe_ : pbr_transparent_pipe_;
+            trpd.pipeline = (use_lite_path && pbr_transparent_lite_pipe_) ? pbr_transparent_lite_pipe_ : pbr_transparent_pipe_;
             const rhi::RhiBindGroupHandle mbg =
                 (tb.material_id < material_bgs_.size() && material_bgs_[tb.material_id])
                     ? material_bgs_[tb.material_id]
                     : active_mat_bg;
-            trpd.bind_groups = {fwd_g0_bg_, mbg, fwd_g2_bg_};
+            trpd.bind_groups = {fwd_g0_bg_, mbg, active_g2_bg};
             trpd.vertex_buffer = meshes_[tb.mesh_id].vb;
             trpd.index_buffer = meshes_[tb.mesh_id].ib;
             trpd.index_count = tb.index_count;
@@ -1863,7 +1976,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
 
     graph.add_pass("PostFxTonemap", {rg_hdr, rg_depth, rg_hiz}, {rg_bb}, [&] {
         rhi::RenderPassSubmitDesc ppd;
-        ppd.pipeline = (software && post_fx_lite_pipe_) ? post_fx_lite_pipe_ : post_fx_pipe_;
+        ppd.pipeline = (use_lite_path && post_fx_lite_pipe_) ? post_fx_lite_pipe_ : post_fx_pipe_;
         ppd.bind_groups = {post_fx_bg_};
         ppd.index_count = 3;
         ppd.instance_count = 1;
@@ -1931,7 +2044,7 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
 
     const auto compiled = graph.compile(device);
     graph.execute(compiled);
-    if (!software && last_stats_.taa_enabled && taa_history_tex_ && hdr_color_) {
+    if (!use_lite_path && last_stats_.taa_enabled && taa_history_tex_ && hdr_color_) {
         if (device.copy_texture(taa_history_tex_, hdr_color_).has_value()) {
             taa_history_valid_ = true;
         }
@@ -1939,21 +2052,29 @@ void ForwardPlusRenderer::build_and_render(rhi::RhiDevice& device,
 
     last_stats_.executed_passes = static_cast<uint32_t>(compiled.execution_order.size());
     last_stats_.culled_passes = compiled.culled_passes;
-    last_stats_.gpu_executed = device.has_webgpu_device();
+    last_stats_.gpu_executed = device.has_graphics_device();
 }
 
 void ForwardPlusRenderer::submit_pick_pass(rhi::RhiDevice& device) noexcept {
-    if (!device.has_webgpu_device() || !device.is_texture_alive(pick_tex_) ||
+    if (!device.has_graphics_device() || !device.is_texture_alive(pick_tex_) ||
         scene_width_ == 0 || scene_height_ == 0 || last_primary_mesh_id_ >= meshes_.size()) {
         return;
     }
+    const auto& caps = device.capabilities();
     const auto& primary_mesh = meshes_[last_primary_mesh_id_];
     rhi::RenderPassSubmitDesc rpd;
     rpd.pipeline = pick_pipe_;
-    rpd.bind_groups = {depth_g0_bg_, pick_g1_bg_};
+    rpd.bind_groups = {depth_g0_bg_, caps.supports_storage_buffers ? pick_g1_bg_ : gl2_pick_g1_bg_};
     rpd.vertex_buffer = primary_mesh.vb;
     rpd.index_buffer = primary_mesh.ib;
-    if (last_inst_count_ > 0) rpd.indirect_buffer = indirect_buf_;
+    if (last_inst_count_ > 0) {
+        if (caps.supports_indirect_draw && caps.supports_compute) {
+            rpd.indirect_buffer = indirect_buf_;
+        } else {
+            rpd.index_count = primary_mesh.lods[0].index_count;
+            rpd.instance_count = last_visible_opaque_count_;
+        }
+    }
     rpd.color_target = pick_tex_;
     rpd.depth_target = depth_tex_;
     rpd.clear_color = true;
@@ -1966,7 +2087,7 @@ void ForwardPlusRenderer::submit_pick_pass(rhi::RhiDevice& device) noexcept {
 }
 
 EntityId ForwardPlusRenderer::pick_entity_at(rhi::RhiDevice& device, uint32_t px, uint32_t py) noexcept {
-    if (!device.has_webgpu_device() || !device.is_texture_alive(pick_tex_) ||
+    if (!device.has_graphics_device() || !device.is_texture_alive(pick_tex_) ||
         scene_width_ == 0 || scene_height_ == 0) {
         return EntityId::null();
     }
@@ -1983,7 +2104,7 @@ EntityId ForwardPlusRenderer::pick_entity_at(rhi::RhiDevice& device, uint32_t px
 std::vector<EntityId> ForwardPlusRenderer::pick_entities_rect(rhi::RhiDevice& device, uint32_t x, uint32_t y,
                                                               uint32_t width, uint32_t height) noexcept {
     std::vector<EntityId> out;
-    if (!device.has_webgpu_device() || !device.is_texture_alive(pick_tex_) ||
+    if (!device.has_graphics_device() || !device.is_texture_alive(pick_tex_) ||
         scene_width_ == 0 || scene_height_ == 0 || width == 0 || height == 0 ||
         x >= scene_width_ || y >= scene_height_) {
         return out;

@@ -1,4 +1,5 @@
 #include "moonlite/rhi/rhi_device.hpp"
+#include "webgl2_backend.hpp"
 #include "moonlite/core/hash.hpp"
 #include "moonlite/core/log.hpp"
 
@@ -37,6 +38,7 @@ WGPUTextureFormat to_wgpu_format(TextureFormat fmt) noexcept {
     case TextureFormat::Depth32Float: return WGPUTextureFormat_Depth32Float;
     case TextureFormat::R32Uint: return WGPUTextureFormat_R32Uint;
     case TextureFormat::R32Float: return WGPUTextureFormat_R32Float;
+    case TextureFormat::RGBA32Float: return WGPUTextureFormat_RGBA32Float;
     case TextureFormat::BC7RGBAUnorm: return WGPUTextureFormat_BC7RGBAUnorm;
     case TextureFormat::ETC2RGBA8Unorm: return WGPUTextureFormat_ETC2RGBA8Unorm;
     case TextureFormat::ASTC4x4Unorm: return WGPUTextureFormat_ASTC4x4Unorm;
@@ -106,6 +108,7 @@ struct RhiDevice::WebGpuBackend {
     bool adapter_done{false};
     bool device_done{false};
     bool device_lost_flag{false};
+    bool fallback_to_webgl2{false};
     platform::NativeSurfaceDesc last_surface_desc{};
     std::shared_ptr<bool> lifetime_token{std::make_shared<bool>(true)};
 
@@ -329,7 +332,7 @@ void query_adapter_caps(WGPUAdapter adapter, AdapterCapabilities& caps) noexcept
 } // namespace
 
 RhiDevice::RhiDevice(AdapterCapabilities caps) noexcept
-    : caps_(caps), gpu_(std::make_unique<WebGpuBackend>()) {}
+    : caps_(caps), gpu_(std::make_unique<WebGpuBackend>()), gl2_(std::make_unique<WebGl2Backend>()) {}
 
 RhiDevice::~RhiDevice() noexcept = default;
 
@@ -409,7 +412,10 @@ VoidResult RhiDevice::initialize_webgpu(const platform::NativeSurfaceDesc& surfa
         return make_error(ErrorCode::InternalError, "wgpuAdapterRequestDevice failed");
     }
 
+    caps_.backend = GraphicsBackend::WebGPU;
     stats_.webgpu_active = true;
+    stats_.webgl2_active = false;
+    stats_.active_backend = GraphicsBackend::WebGPU;
     log_message(LogLevel::Info, "WebGPU", caps_.adapter_name);
 
     // Upload any resources created prior to device init
@@ -423,20 +429,51 @@ VoidResult RhiDevice::initialize_webgpu(const platform::NativeSurfaceDesc& surfa
     return {};
 }
 
-void RhiDevice::register_async_init(TaskGraph& tg, const platform::NativeSurfaceDesc& surface) noexcept {
+void RhiDevice::register_async_init(TaskGraph& tg, const platform::NativeSurfaceDesc& surface,
+                                    BackendPreference preference) noexcept {
     gpu_->last_surface_desc = surface;
-    const TaskId t_inst = tg.add_task("WebGPU.CreateInstance", [this, surface]() -> Result<TaskState> {
+    gpu_->fallback_to_webgl2 = false;
+
+    if (preference == BackendPreference::WebGL2Only) {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+        tg.add_task("WebGL2.Init", [this, surface]() -> Result<TaskState> {
+            if (auto r = initialize_webgl2(surface); !r) return std::unexpected(r.error());
+            return TaskState::Completed;
+        });
+#else
+        tg.add_task("WebGL2.Init", []() -> Result<TaskState> {
+            return make_error(ErrorCode::UnsupportedVersion, "WebGL2 backend not enabled");
+        });
+#endif
+        return;
+    }
+
+    const TaskId t_inst = tg.add_task("WebGPU.CreateInstance", [this, surface, preference]() -> Result<TaskState> {
+#if defined(__EMSCRIPTEN__)
+        const int has_nav_gpu = EM_ASM_INT({
+            return (typeof navigator !== 'undefined' && !!navigator.gpu) ? 1 : 0;
+        });
+        if (has_nav_gpu == 0) {
+#if MOONLITE_HAS_WEBGL2
+            if (preference == BackendPreference::Auto) {
+                gpu_->fallback_to_webgl2 = true;
+                return TaskState::Completed;
+            }
+#endif
+            return make_error(ErrorCode::NotFound, "navigator.gpu unavailable");
+        }
+#else
+        (void)preference;
+#endif
         if (!gpu_->instance) {
             WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
             gpu_->instance = wgpuCreateInstance(&idesc);
             if (!gpu_->instance) return make_error(ErrorCode::InternalError, "wgpuCreateInstance failed");
         }
-        if (!gpu_->surface && surface.kind != platform::NativeSurfaceDesc::Kind::None) {
-            gpu_->surface = create_surface_from_desc(gpu_->instance, surface);
-        }
         gpu_->adapter_done = false;
         WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-        aopts.compatibleSurface = gpu_->surface;
+        aopts.compatibleSurface = nullptr;
+        aopts.powerPreference = WGPUPowerPreference_HighPerformance;
         WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
         acb.mode = WGPUCallbackMode_AllowSpontaneous;
         acb.callback = &on_adapter_callback;
@@ -445,10 +482,26 @@ void RhiDevice::register_async_init(TaskGraph& tg, const platform::NativeSurface
         return TaskState::Completed;
     });
 
-    const TaskId t_adapter = tg.add_task("WebGPU.PollAdapter", [this]() -> Result<TaskState> {
+    const TaskId t_adapter = tg.add_task("WebGPU.PollAdapter", [this, surface, preference]() -> Result<TaskState> {
+        if (gpu_->fallback_to_webgl2) return TaskState::Completed;
         wgpuInstanceProcessEvents(gpu_->instance);
         if (!gpu_->adapter_done) return TaskState::Running;
-        if (!gpu_->adapter) return make_error(ErrorCode::NotFound, "WebGPU adapter unavailable");
+        if (!gpu_->adapter) {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+            if (preference == BackendPreference::Auto) {
+                log_message(LogLevel::Info, "RHI", "WebGPU adapter unavailable; falling back to WebGL2");
+                gpu_->fallback_to_webgl2 = true;
+                return TaskState::Completed;
+            }
+#else
+            (void)surface;
+            (void)preference;
+#endif
+            return make_error(ErrorCode::NotFound, "WebGPU adapter unavailable");
+        }
+        if (!gpu_->surface && surface.kind != platform::NativeSurfaceDesc::Kind::None) {
+            gpu_->surface = create_surface_from_desc(gpu_->instance, surface);
+        }
         query_adapter_caps(gpu_->adapter, caps_);
 
         std::vector<WGPUFeatureName> req_features;
@@ -475,11 +528,38 @@ void RhiDevice::register_async_init(TaskGraph& tg, const platform::NativeSurface
         return TaskState::Completed;
     }, {t_inst});
 
-    tg.add_task("WebGPU.PollDevice", [this]() -> Result<TaskState> {
+    tg.add_task("WebGPU.PollDevice", [this, surface, preference]() -> Result<TaskState> {
+        if (gpu_->fallback_to_webgl2) {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+            if (auto r = initialize_webgl2(surface); !r) {
+                log_message(LogLevel::Error, "WebGL2", r.error().message);
+                return std::unexpected(r.error());
+            }
+            return TaskState::Completed;
+#else
+            return make_error(ErrorCode::UnsupportedVersion, "WebGL2 fallback not enabled");
+#endif
+        }
         wgpuInstanceProcessEvents(gpu_->instance);
         if (!gpu_->device_done) return TaskState::Running;
-        if (!gpu_->device) return make_error(ErrorCode::InternalError, "WebGPU device request failed");
+        if (!gpu_->device) {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+            if (preference == BackendPreference::Auto) {
+                if (gpu_->adapter) { wgpuAdapterRelease(gpu_->adapter); gpu_->adapter = nullptr; }
+                if (gpu_->surface) { wgpuSurfaceRelease(gpu_->surface); gpu_->surface = nullptr; }
+                if (auto r = initialize_webgl2(surface); !r) return std::unexpected(r.error());
+                return TaskState::Completed;
+            }
+#else
+            (void)surface;
+            (void)preference;
+#endif
+            return make_error(ErrorCode::InternalError, "WebGPU device request failed");
+        }
+        caps_.backend = GraphicsBackend::WebGPU;
         stats_.webgpu_active = true;
+        stats_.webgl2_active = false;
+        stats_.active_backend = GraphicsBackend::WebGPU;
         for (uint32_t i = 1; i < buffers_.size(); ++i) if (buffers_[i].alive) create_backend_buffer(i);
         for (uint32_t i = 1; i < textures_.size(); ++i) if (textures_[i].alive) create_backend_texture(i);
         for (uint32_t i = 1; i < samplers_.size(); ++i) if (samplers_[i].alive) create_backend_sampler(i);
@@ -491,6 +571,11 @@ void RhiDevice::register_async_init(TaskGraph& tg, const platform::NativeSurface
 }
 
 VoidResult RhiDevice::configure_surface(uint32_t width, uint32_t height) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        return gl2_->configure_surface(caps_, width, height);
+    }
+#endif
     if (!gpu_->device || !gpu_->surface || width == 0 || height == 0) {
         return make_error(ErrorCode::InvalidArgument, "surface or device missing");
     }
@@ -537,6 +622,7 @@ void RhiDevice::shutdown_webgpu() noexcept {
     if (gpu_->adapter) { wgpuAdapterRelease(gpu_->adapter); gpu_->adapter = nullptr; }
     if (gpu_->surface) { wgpuSurfaceRelease(gpu_->surface); gpu_->surface = nullptr; }
     stats_.webgpu_active = false;
+    if (!stats_.webgl2_active) stats_.active_backend = GraphicsBackend::None;
 }
 
 bool RhiDevice::has_webgpu_device() const noexcept {
@@ -544,6 +630,9 @@ bool RhiDevice::has_webgpu_device() const noexcept {
 }
 
 TextureFormat RhiDevice::surface_format() const noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active) return TextureFormat::RGBA8Unorm;
+#endif
 #if MOONLITE_HAS_WEBGPU
     return gpu_->app_surface_format;
 #else
@@ -552,6 +641,12 @@ TextureFormat RhiDevice::surface_format() const noexcept {
 }
 
 void RhiDevice::create_backend_buffer(uint32_t idx) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        gl2_->create_buffer(idx, buffers_[idx].desc);
+        return;
+    }
+#endif
     if (gpu_->buffers.size() <= idx) gpu_->buffers.resize(idx + 1, nullptr);
     if (!gpu_->device) return;
     if (gpu_->buffers[idx]) {
@@ -577,6 +672,12 @@ void RhiDevice::create_backend_buffer(uint32_t idx) noexcept {
 }
 
 void RhiDevice::create_backend_texture(uint32_t idx) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        gl2_->create_texture(idx, caps_, textures_[idx].desc, textures_[idx].pending_writes);
+        return;
+    }
+#endif
     if (gpu_->textures.size() <= idx) {
         gpu_->textures.resize(idx + 1, nullptr);
         gpu_->texture_views.resize(idx + 1, nullptr);
@@ -621,6 +722,12 @@ void RhiDevice::create_backend_texture(uint32_t idx) noexcept {
 }
 
 void RhiDevice::create_backend_sampler(uint32_t idx) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        gl2_->create_sampler(idx, samplers_[idx].desc);
+        return;
+    }
+#endif
     if (gpu_->samplers.size() <= idx) gpu_->samplers.resize(idx + 1, nullptr);
     if (!gpu_->device) return;
     if (gpu_->samplers[idx]) { wgpuSamplerRelease(gpu_->samplers[idx]); gpu_->samplers[idx] = nullptr; }
@@ -733,6 +840,14 @@ void RhiDevice::create_backend_bg(uint32_t idx) noexcept {
 }
 
 void RhiDevice::create_backend_pipeline(uint32_t idx, bool wait_ready) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        bool ready = false;
+        gl2_->create_pipeline(idx, pipelines_[idx].desc, ready, *this);
+        pipelines_[idx].ready = ready;
+        return;
+    }
+#endif
 #if defined(__EMSCRIPTEN__) && MOONLITE_WEBGPU_EMDAWN
     // Dawn's Emscripten callbacks are driven by JS promises. A blocking spin
     // would prevent the promise from resolving, so always stay asynchronous.
@@ -1001,20 +1116,74 @@ void RhiDevice::create_backend_pipeline(uint32_t idx, bool wait_ready) noexcept 
 
 #else
 struct RhiDevice::WebGpuBackend {};
-RhiDevice::RhiDevice(AdapterCapabilities caps) noexcept : caps_(caps) {}
+RhiDevice::RhiDevice(AdapterCapabilities caps) noexcept
+    : caps_(caps), gl2_(std::make_unique<WebGl2Backend>()) {}
 RhiDevice::~RhiDevice() noexcept = default;
 VoidResult RhiDevice::initialize_webgpu(const platform::NativeSurfaceDesc&) noexcept { return {}; }
-void RhiDevice::register_async_init(TaskGraph&, const platform::NativeSurfaceDesc&) noexcept {}
-VoidResult RhiDevice::configure_surface(uint32_t, uint32_t) noexcept { return {}; }
+void RhiDevice::register_async_init(TaskGraph& tg, const platform::NativeSurfaceDesc& surface,
+                                    BackendPreference preference) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (preference != BackendPreference::WebGPUOnly) {
+        tg.add_task("WebGL2.Init", [this, surface]() -> Result<TaskState> {
+            if (auto r = initialize_webgl2(surface); !r) return std::unexpected(r.error());
+            return TaskState::Completed;
+        });
+    }
+#else
+    (void)tg;
+    (void)surface;
+    (void)preference;
+#endif
+}
+VoidResult RhiDevice::configure_surface(uint32_t w, uint32_t h) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) return gl2_->configure_surface(caps_, w, h);
+#else
+    (void)w;
+    (void)h;
+#endif
+    return {};
+}
 void RhiDevice::shutdown_webgpu() noexcept {}
 bool RhiDevice::has_webgpu_device() const noexcept { return false; }
-TextureFormat RhiDevice::surface_format() const noexcept { return TextureFormat::BGRA8Unorm; }
-void RhiDevice::create_backend_buffer(uint32_t) noexcept {}
-void RhiDevice::create_backend_texture(uint32_t) noexcept {}
-void RhiDevice::create_backend_sampler(uint32_t) noexcept {}
+TextureFormat RhiDevice::surface_format() const noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active) return TextureFormat::RGBA8Unorm;
+#endif
+    return TextureFormat::BGRA8Unorm;
+}
+void RhiDevice::create_backend_buffer(uint32_t idx) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) gl2_->create_buffer(idx, buffers_[idx].desc);
+#else
+    (void)idx;
+#endif
+}
+void RhiDevice::create_backend_texture(uint32_t idx) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) gl2_->create_texture(idx, caps_, textures_[idx].desc, textures_[idx].pending_writes);
+#else
+    (void)idx;
+#endif
+}
+void RhiDevice::create_backend_sampler(uint32_t idx) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) gl2_->create_sampler(idx, samplers_[idx].desc);
+#else
+    (void)idx;
+#endif
+}
 void RhiDevice::create_backend_bgl(uint32_t) noexcept {}
 void RhiDevice::create_backend_bg(uint32_t) noexcept {}
 void RhiDevice::create_backend_pipeline(uint32_t idx, bool) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        bool ready = false;
+        gl2_->create_pipeline(idx, pipelines_[idx].desc, ready, *this);
+        pipelines_[idx].ready = ready;
+        return;
+    }
+#endif
     if (idx < pipelines_.size()) pipelines_[idx].ready = true;
 }
 #endif
@@ -1080,6 +1249,7 @@ RhiBindGroupHandle RhiDevice::create_bind_group(BindGroupDesc desc) noexcept {
 Result<RhiPipelineHandle> RhiDevice::create_pipeline_async(PipelineDesc desc, bool wait_ready) noexcept {
     if (desc.state_hash == 0) {
         desc.state_hash = fnv1a_64(desc.label) ^ fnv1a_64(desc.wgsl_source) ^
+                          fnv1a_64(desc.glsl_vs_source) ^ fnv1a_64(desc.glsl_fs_source) ^
                           (static_cast<uint64_t>(desc.color_format) << 8) ^
                           (desc.has_depth ? 0x10000ULL : 0ULL) ^
                           (desc.depth_only ? 0x20000ULL : 0ULL) ^
@@ -1121,6 +1291,9 @@ void RhiDevice::destroy_buffer(RhiBufferHandle h) noexcept {
             gpu_->buffers[h.id] = nullptr;
         }
 #endif
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+        if (stats_.webgl2_active && gl2_) gl2_->destroy_buffer(h.id);
+#endif
     }
 }
 
@@ -1140,6 +1313,9 @@ void RhiDevice::destroy_texture(RhiTextureHandle h) noexcept {
             wgpuTextureRelease(gpu_->textures[h.id]);
             gpu_->textures[h.id] = nullptr;
         }
+#endif
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+        if (stats_.webgl2_active && gl2_) gl2_->destroy_texture(h.id);
 #endif
     }
 }
@@ -1167,10 +1343,16 @@ VoidResult RhiDevice::write_buffer(RhiBufferHandle h, uint64_t offset, std::span
         return make_error(ErrorCode::OutOfBounds, "write_buffer out of bounds");
     }
 #if MOONLITE_HAS_WEBGPU
-    const bool backend_ready = gpu_->queue && h.id < gpu_->buffers.size() && gpu_->buffers[h.id];
+    const bool wgpu_ready = gpu_->queue && h.id < gpu_->buffers.size() && gpu_->buffers[h.id];
 #else
-    const bool backend_ready = false;
+    const bool wgpu_ready = false;
 #endif
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    const bool gl2_ready = stats_.webgl2_active && gl2_ && h.id < gl2_->buffers.size() && gl2_->buffers[h.id].id != 0;
+#else
+    const bool gl2_ready = false;
+#endif
+    const bool backend_ready = wgpu_ready || gl2_ready;
     if (slot.desc.retain_cpu_copy || !backend_ready) {
         if (slot.desc.initial_data.size() < slot.desc.size) {
             slot.desc.initial_data.resize(static_cast<size_t>(slot.desc.size));
@@ -1181,8 +1363,13 @@ VoidResult RhiDevice::write_buffer(RhiBufferHandle h, uint64_t offset, std::span
     }
     if (!data.empty()) {
 #if MOONLITE_HAS_WEBGPU
-        if (backend_ready) {
+        if (wgpu_ready) {
             wgpuQueueWriteBuffer(gpu_->queue, gpu_->buffers[h.id], offset, data.data(), data.size());
+        }
+#endif
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+        if (gl2_ready) {
+            gl2_->write_buffer(h.id, offset, data);
         }
 #endif
     }
@@ -1194,6 +1381,82 @@ VoidResult RhiDevice::write_texture_rgba8(RhiTextureHandle h, uint32_t width, ui
     return write_texture_mip_rgba8(h, 0, width, height, rgba);
 }
 
+VoidResult RhiDevice::write_texture_rgba32f(RhiTextureHandle h, uint32_t width, uint32_t height,
+                                            std::span<const float> rgba) noexcept {
+    if (!is_texture_alive(h)) return make_error(ErrorCode::ResourceDestroyed, "texture invalid");
+    if (rgba.size() < size_t(width) * height * 4) {
+        return make_error(ErrorCode::OutOfBounds, "rgba32f data smaller than texture");
+    }
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_ && h.id < gl2_->textures.size() && gl2_->textures[h.id].id != 0) {
+        gl2_->write_texture_float(h.id, width, height, true, rgba);
+        return {};
+    }
+#endif
+#if MOONLITE_HAS_WEBGPU
+    if (gpu_->queue && h.id < gpu_->textures.size() && gpu_->textures[h.id]) {
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = gpu_->textures[h.id];
+        WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        layout.bytesPerRow = width * 16u;
+        layout.rowsPerImage = height;
+        WGPUExtent3D extent{width, height, 1};
+        wgpuQueueWriteTexture(gpu_->queue, &dst, rgba.data(), rgba.size_bytes(), &layout, &extent);
+        return {};
+    }
+#endif
+    PendingTextureWrite w;
+    w.mip_level = 0;
+    w.width = width;
+    w.height = height;
+    w.bytes_per_row = width * 16u;
+    w.rows_per_image = height;
+    const auto* raw = reinterpret_cast<const uint8_t*>(rgba.data());
+    w.rgba.assign(raw, raw + rgba.size_bytes());
+    auto& pending = textures_[h.id].pending_writes;
+    pending.clear();
+    pending.push_back(std::move(w));
+    return {};
+}
+
+VoidResult RhiDevice::write_texture_r32f(RhiTextureHandle h, uint32_t width, uint32_t height,
+                                         std::span<const float> r) noexcept {
+    if (!is_texture_alive(h)) return make_error(ErrorCode::ResourceDestroyed, "texture invalid");
+    if (r.size() < size_t(width) * height) {
+        return make_error(ErrorCode::OutOfBounds, "r32f data smaller than texture");
+    }
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_ && h.id < gl2_->textures.size() && gl2_->textures[h.id].id != 0) {
+        gl2_->write_texture_float(h.id, width, height, false, r);
+        return {};
+    }
+#endif
+#if MOONLITE_HAS_WEBGPU
+    if (gpu_->queue && h.id < gpu_->textures.size() && gpu_->textures[h.id]) {
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = gpu_->textures[h.id];
+        WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        layout.bytesPerRow = width * 4u;
+        layout.rowsPerImage = height;
+        WGPUExtent3D extent{width, height, 1};
+        wgpuQueueWriteTexture(gpu_->queue, &dst, r.data(), r.size_bytes(), &layout, &extent);
+        return {};
+    }
+#endif
+    PendingTextureWrite w;
+    w.mip_level = 0;
+    w.width = width;
+    w.height = height;
+    w.bytes_per_row = width * 4u;
+    w.rows_per_image = height;
+    const auto* raw = reinterpret_cast<const uint8_t*>(r.data());
+    w.rgba.assign(raw, raw + r.size_bytes());
+    auto& pending = textures_[h.id].pending_writes;
+    pending.clear();
+    pending.push_back(std::move(w));
+    return {};
+}
+
 VoidResult RhiDevice::write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_level,
                                               uint32_t width, uint32_t height,
                                               std::span<const uint8_t> rgba) noexcept {
@@ -1201,6 +1464,12 @@ VoidResult RhiDevice::write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_l
     if (rgba.size() < size_t(width) * height * 4) {
         return make_error(ErrorCode::OutOfBounds, "rgba data smaller than texture mip");
     }
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_ && h.id < gl2_->textures.size() && gl2_->textures[h.id].id != 0) {
+        gl2_->write_texture_rgba8(h.id, mip_level, width, height, rgba);
+        return {};
+    }
+#endif
 #if MOONLITE_HAS_WEBGPU
     if (gpu_->queue && h.id < gpu_->textures.size() && gpu_->textures[h.id]) {
         WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -1211,7 +1480,9 @@ VoidResult RhiDevice::write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_l
         layout.rowsPerImage = height;
         WGPUExtent3D extent{width, height, 1};
         wgpuQueueWriteTexture(gpu_->queue, &dst, rgba.data(), rgba.size(), &layout, &extent);
-    } else {
+    } else
+#endif
+    {
         PendingTextureWrite w;
         w.mip_level = mip_level;
         w.width = width;
@@ -1219,8 +1490,6 @@ VoidResult RhiDevice::write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_l
         w.bytes_per_row = width * 4;
         w.rows_per_image = height;
         w.rgba.assign(rgba.begin(), rgba.end());
-        // Before the GPU device exists, keep only the newest write per mip level so repeated
-        // uploads (e.g. a dynamic font atlas) never accumulate unbounded host memory.
         auto& pending = textures_[h.id].pending_writes;
         bool replaced = false;
         for (auto& existing : pending) {
@@ -1232,7 +1501,6 @@ VoidResult RhiDevice::write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_l
         }
         if (!replaced) pending.push_back(std::move(w));
     }
-#endif
     return {};
 }
 
@@ -1251,6 +1519,12 @@ VoidResult RhiDevice::write_texture_mip_compressed(RhiTextureHandle h, uint32_t 
     if (blocks.size() < required) {
         return make_error(ErrorCode::OutOfBounds, "compressed block data smaller than texture mip");
     }
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_ && h.id < gl2_->textures.size() && gl2_->textures[h.id].id != 0) {
+        gl2_->write_texture_compressed(h.id, mip_level, width, height, format, blocks.subspan(0, required));
+        return {};
+    }
+#endif
 #if MOONLITE_HAS_WEBGPU
     if (gpu_->queue && h.id < gpu_->textures.size() && gpu_->textures[h.id]) {
         WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -1261,7 +1535,9 @@ VoidResult RhiDevice::write_texture_mip_compressed(RhiTextureHandle h, uint32_t 
         layout.rowsPerImage = blocks_y;
         WGPUExtent3D extent{width, height, 1};
         wgpuQueueWriteTexture(gpu_->queue, &dst, blocks.data(), required, &layout, &extent);
-    } else {
+    } else
+#endif
+    {
         PendingTextureWrite w;
         w.mip_level = mip_level;
         w.width = width;
@@ -1271,7 +1547,6 @@ VoidResult RhiDevice::write_texture_mip_compressed(RhiTextureHandle h, uint32_t 
         w.rgba.assign(blocks.begin(), blocks.begin() + static_cast<ptrdiff_t>(required));
         textures_[h.id].pending_writes.push_back(std::move(w));
     }
-#endif
     return {};
 }
 
@@ -1317,6 +1592,12 @@ VoidResult RhiDevice::copy_texture(RhiTextureHandle dst, RhiTextureHandle src) n
     if (!is_texture_alive(dst) || !is_texture_alive(src)) {
         return make_error(ErrorCode::ResourceDestroyed, "copy_texture handle invalid");
     }
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        gl2_->copy_texture(dst.id, src.id);
+        return {};
+    }
+#endif
 #if MOONLITE_HAS_WEBGPU
     if (!gpu_->device || !gpu_->queue || dst.id >= gpu_->textures.size() || src.id >= gpu_->textures.size()) {
         return {};
@@ -1350,6 +1631,14 @@ VoidResult RhiDevice::submit_render_pass(const RenderPassSubmitDesc& desc) noexc
     }
     const auto t0 = std::chrono::steady_clock::now();
     ++stats_.draw_calls_this_frame;
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        auto r = gl2_->submit_render_pass(desc, bgs_);
+        stats_.render_pass_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        return r;
+    }
+#endif
 #if MOONLITE_HAS_WEBGPU
     if (!gpu_->device || !gpu_->queue ||
         desc.pipeline.id >= gpu_->render_pipes.size() || !gpu_->render_pipes[desc.pipeline.id]) {
@@ -1522,6 +1811,12 @@ bool RhiDevice::command_batch_active() const noexcept {
 }
 
 VoidResult RhiDevice::present_surface() noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        gl2_->present_surface();
+        return {};
+    }
+#endif
 #if MOONLITE_HAS_WEBGPU
 #if !defined(__EMSCRIPTEN__)
     if (gpu_->surface && gpu_->surface_configured) {
@@ -1678,6 +1973,14 @@ Result<std::vector<uint8_t>> RhiDevice::readback_texture_bytes(RhiTextureHandle 
 Result<std::vector<uint8_t>> RhiDevice::readback_texture_region(RhiTextureHandle h, uint32_t x, uint32_t y,
                                                                  uint32_t width, uint32_t height,
                                                                  uint32_t bytes_per_pixel) noexcept {
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        if (!is_texture_alive(h)) {
+            return make_error(ErrorCode::InvalidArgument, "cannot readback texture: invalid handle");
+        }
+        return gl2_->readback_texture_region(h.id, x, y, width, height, bytes_per_pixel);
+    }
+#endif
 #if MOONLITE_HAS_WEBGPU && !defined(__EMSCRIPTEN__)
     if (!gpu_->device || !gpu_->queue || !is_texture_alive(h) ||
         h.id >= gpu_->textures.size() || !gpu_->textures[h.id]) {
@@ -1763,6 +2066,20 @@ VoidResult RhiDevice::handle_device_lost() noexcept {
     ++stats_.device_generation;
     ++stats_.rebuild_count;
 
+#if MOONLITE_HAS_WEBGL2 && defined(__EMSCRIPTEN__)
+    if (stats_.webgl2_active && gl2_) {
+        const auto saved_surface = gl2_->last_surface_desc;
+        gl2_->release_device_objects();
+        if (gl2_->ctx != 0) {
+            emscripten_webgl_destroy_context(gl2_->ctx);
+            gl2_->ctx = 0;
+        }
+        stats_.webgl2_active = false;
+        if (auto r = initialize_webgl2(saved_surface); !r) {
+            return r;
+        }
+    }
+#endif
 #if MOONLITE_HAS_WEBGPU
     if (stats_.webgpu_active && gpu_->instance) {
         const auto saved_surface = gpu_->last_surface_desc;

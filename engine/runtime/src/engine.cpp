@@ -504,7 +504,7 @@ VoidResult MoonLiteEngine::initialize() noexcept {
     if (auto r = renderer_.initialize(rhi_, config_.render_to_surface); !r) {
         return r;
     }
-    if (config_.render_to_surface || rhi_.has_webgpu_device()) {
+    if (config_.render_to_surface || rhi_.has_graphics_device()) {
         (void)renderer_.load_ui_font_system(rhi_, 14.0f);
     }
     (void)renderer_.register_pipeline_prewarm(task_graph_, rhi_);

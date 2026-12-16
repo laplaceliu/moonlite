@@ -180,7 +180,7 @@ void GpuParticleSystem::step_and_render(rhi::RhiDevice& device,
                                         const Vec3& cam_right,
                                         const Vec3& cam_up,
                                         float dt) noexcept {
-    if (!initialized_) return;
+    if (!initialized_ || !device.capabilities().supports_storage_buffers) return;
     sim_time_ += dt;
 
     // The device can become available after initialize() on async WebGPU hosts; apply the
@@ -531,7 +531,7 @@ void GpuSwarmSystem::step_and_render(rhi::RhiDevice& device,
                                      float move_speed,
                                      uint32_t debug_view,
                                      float dt) noexcept {
-    if (!initialized_ || agent_count_ == 0) {
+    if (!initialized_ || agent_count_ == 0 || !device.capabilities().supports_storage_buffers) {
         if (initialized_ && capacity_ == kMaxAgents && device.capabilities().is_software_adapter()) {
             capacity_ = 96u;
         }
@@ -727,7 +727,7 @@ uint32_t GpuBulletSystem::step_and_render(rhi::RhiDevice& device,
                                           float arena_half_d,
                                           float dt,
                                           bool readback_gpu_hits) noexcept {
-    if (!initialized_) return 0;
+    if (!initialized_ || !device.capabilities().supports_storage_buffers) return 0;
     if (capacity_ == kMaxBullets && device.capabilities().is_software_adapter()) {
         capacity_ = 128u;
         if (cpu_bullets_.size() > capacity_) cpu_bullets_.resize(capacity_);

@@ -382,6 +382,16 @@ private:
     rhi::RhiBindGroupLayoutHandle editor_gizmo_bgl_{};
     rhi::RhiBindGroupHandle editor_gizmo_bg_{};
 
+    // WebGL2 fallback data textures (replacing SSBOs on GLES 3.00)
+    rhi::RhiTextureHandle gl2_instance_tex_{};
+    rhi::RhiTextureHandle gl2_visible_tex_{};
+    rhi::RhiTextureHandle gl2_entity_id_tex_{};
+    rhi::RhiTextureHandle gl2_bone_tex_{};
+    rhi::RhiBindGroupLayoutHandle gl2_fwd_g2_bgl_{};
+    rhi::RhiBindGroupHandle gl2_fwd_g2_bg_{};
+    rhi::RhiBindGroupLayoutHandle gl2_pick_g1_bgl_{};
+    rhi::RhiBindGroupHandle gl2_pick_g1_bg_{};
+
     // Pipelines
     rhi::RhiPipelineHandle cull_pipe_{};
     rhi::RhiPipelineHandle cluster_light_pipe_{};
@@ -443,6 +453,8 @@ private:
     std::vector<uint32_t> scratch_mat_ids_;
     std::vector<OpaqueSortItem> scratch_opaque_sort_;
     std::vector<uint32_t> scratch_visible_order_;
+    std::vector<float> scratch_gl2_visible_floats_;
+    std::vector<float> scratch_gl2_entity_floats_;
     std::vector<GpuPointLight> scratch_lights_;
     std::vector<UiQuadCmd> queued_ui_quads_;
     std::vector<UiVertex> scratch_ui_verts_;
@@ -462,6 +474,7 @@ private:
 
     uint32_t last_primary_mesh_id_{0};
     uint32_t last_inst_count_{0};
+    uint32_t last_visible_opaque_count_{0};
     uint32_t last_device_gen_{0};
     Mat4 last_view_proj_{Mat4::identity()};
     std::vector<Mat4> pending_bones_;

@@ -13,6 +13,7 @@
 #include "moonlite/platform/host_protocol.hpp"
 #include "moonlite/render/font_atlas.hpp"
 #include "moonlite/render/generated_shaders.hpp"
+#include "moonlite/render/generated_webgl2_shaders.hpp"
 #include "moonlite/render/ktx2_asset.hpp"
 #include "moonlite/render/mesh_asset.hpp"
 #include "moonlite/render/outdoor_systems.hpp"
@@ -4482,6 +4483,71 @@ assert(moonlite.measure_text("中文", 1.0) > 0)
     }
 }
 
+void test_webgl2_capabilities_and_shaders() {
+    using namespace moonlite;
+
+    rhi::AdapterCapabilities gl2_caps;
+    gl2_caps.backend = rhi::GraphicsBackend::WebGL2;
+    gl2_caps.supports_compute = false;
+    gl2_caps.supports_storage_buffers = false;
+    gl2_caps.supports_indirect_draw = false;
+    gl2_caps.supports_indirect_first_instance = false;
+    gl2_caps.supports_r32uint_render_target = false;
+    gl2_caps.supports_color_buffer_float = true;
+    gl2_caps.software_adapter = false;
+    gl2_caps.recommended_tier = rhi::QualityTier::Medium;
+    gl2_caps.adapter_name = "SimulatedWebGL2";
+
+    ML_CHECK(gl2_caps.is_webgl2());
+    ML_CHECK(!gl2_caps.is_software_adapter());
+    ML_CHECK(gl2_caps.resolution_scale() > 0.5f);
+
+    const char* const glsl_sources[] = {
+        render::webgl2_shaders::kPbrForwardLiteGlslVs,
+        render::webgl2_shaders::kPbrForwardLiteGlslFs,
+        render::webgl2_shaders::kPostFxLiteGlslVs,
+        render::webgl2_shaders::kPostFxLiteGlslFs,
+        render::webgl2_shaders::kUiOverlayGlslVs,
+        render::webgl2_shaders::kUiOverlayGlslFs,
+        render::webgl2_shaders::kSkyboxGlslVs,
+        render::webgl2_shaders::kSkyboxGlslFs,
+        render::webgl2_shaders::kObjectIdPickGlslVs,
+        render::webgl2_shaders::kObjectIdPickGlslFs,
+        render::webgl2_shaders::kEditorGizmoGlslVs,
+        render::webgl2_shaders::kEditorGizmoGlslFs,
+    };
+    for (const char* src : glsl_sources) {
+        ML_CHECK(src != nullptr);
+        ML_CHECK(std::string_view(src).find("#version 300 es") != std::string_view::npos);
+    }
+
+    rhi::RhiDevice rhi(gl2_caps);
+    EcsWorld world;
+    const EntityId cube = world.spawn();
+    world.add_component(cube, Transform{{0.0f, 0.0f, 0.0f}, Quat::identity(), {1.0f, 1.0f, 1.0f}, 1});
+    world.add_component(cube, WorldTransform{});
+    world.add_component(cube, MeshRenderer{1, 1, 1});
+    TransformSystem transforms;
+    transforms.update(world);
+
+    render::ForwardPlusRenderer renderer;
+    ML_CHECK(renderer.initialize(rhi, false).has_value());
+    rhi::RenderGraph rg;
+    render::CameraState cam;
+    cam.position = {0.0f, 1.5f, 4.0f};
+    cam.target = {0.0f, 0.0f, 0.0f};
+    renderer.build_and_render(rhi, rg, world, transforms, cam, {}, 320, 240);
+
+    const auto& rstats = renderer.last_stats();
+    ML_CHECK(rstats.csm_cascades == 0);
+    ML_CHECK(!rstats.gtao_enabled);
+    ML_CHECK(!rstats.bloom_enabled);
+    ML_CHECK(!rstats.hiz_enabled);
+    ML_CHECK(rstats.visible_instances == 1);
+    ML_CHECK(rstats.executed_passes > 0);
+    ML_CHECK(rhi.stats().compute_dispatches_this_frame == 0);
+}
+
 } // namespace
 
 int main() {
@@ -4515,6 +4581,7 @@ int main() {
     test_m4_forge_editor();
 #endif
     test_m5_host_protocol_netcode_and_mods();
+    test_webgl2_capabilities_and_shaders();
     run_benchmarks();
 
     if (g_failures > 0) {

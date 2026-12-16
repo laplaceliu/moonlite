@@ -28,14 +28,34 @@ enum class CompressedFormat : uint8_t {
     BC7,
 };
 
+enum class GraphicsBackend : uint8_t {
+    None = 0,
+    WebGPU = 1,
+    WebGL2 = 2,
+};
+
+enum class BackendPreference : uint8_t {
+    Auto = 0,       // Prefer WebGPU, automatically fall back to WebGL2 if unavailable
+    WebGPUOnly = 1,
+    WebGL2Only = 2,
+};
+
 struct AdapterCapabilities {
+    GraphicsBackend backend{GraphicsBackend::None};
     uint32_t max_bind_groups{4}; // Aligned to maxBindGroups = 4 (engine_design.md §3.2)
     uint32_t max_texture_dimension_2d{8192};
     uint64_t max_storage_buffer_binding_size{128ULL * 1024ULL * 1024ULL};
+    uint32_t max_uniform_block_size{65536};
+    uint32_t max_texture_image_units{16};
     bool supports_bc7{true};
     bool supports_astc{false};
     bool supports_etc2{true};
     bool supports_indirect_first_instance{true};
+    bool supports_compute{true};
+    bool supports_storage_buffers{true};
+    bool supports_indirect_draw{true};
+    bool supports_color_buffer_float{true};
+    bool supports_r32uint_render_target{true};
     // True when the adapter is a CPU software rasterizer (SwiftShader, lavapipe/llvmpipe,
     // WARP, ...). Renderers use this to select a drastically lighter pipeline: software
     // rasterization is fill-rate bound and cannot sustain the full-quality post/shadow stack.
@@ -44,6 +64,7 @@ struct AdapterCapabilities {
     std::string adapter_name{"NullAdapter"};
 
     bool is_software_adapter() const noexcept { return software_adapter; }
+    bool is_webgl2() const noexcept { return backend == GraphicsBackend::WebGL2; }
 
     CompressedFormat preferred_compressed_format() const noexcept {
         if (supports_bc7) return CompressedFormat::BC7;
@@ -70,6 +91,7 @@ enum class TextureFormat : uint8_t {
     Depth32Float,
     R32Uint,
     R32Float,
+    RGBA32Float,
     BC7RGBAUnorm,
     ETC2RGBA8Unorm,
     ASTC4x4Unorm,
@@ -226,6 +248,9 @@ struct PipelineDesc {
     bool alpha_blend{false};
     bool cull_front{false};
     bool additive_blend{false};
+    // Optional GLSL ES 3.00 shader sources used when the active backend is WebGL2.
+    std::string glsl_vs_source{};
+    std::string glsl_fs_source{};
 };
 
 struct DrawIndexedIndirectCommand {
@@ -271,9 +296,12 @@ struct RhiStats {
     double compute_pass_ms{0.0};
     double render_pass_ms{0.0};
     bool webgpu_active{false};
+    bool webgl2_active{false};
+    GraphicsBackend active_backend{GraphicsBackend::None};
 };
 
 // WebGPU-aligned RHI Device backed by real webgpu.h (wgpu-native / emdawnwebgpu)
+// or WebGL2 fallback (GLES 3.00 on Emscripten)
 // with CPU-side descriptor retention & transparent device.lost recovery.
 class RhiDevice : public script::ResourceHandleTarget {
 public:
@@ -287,11 +315,19 @@ public:
 
     // Synchronous WebGPU initialization (wgpu-native headless or SDL3 surface)
     VoidResult initialize_webgpu(const platform::NativeSurfaceDesc& surface = {}) noexcept;
+    // Synchronous WebGL2 initialization (Emscripten canvas / OffscreenCanvas)
+    VoidResult initialize_webgl2(const platform::NativeSurfaceDesc& surface = {}) noexcept;
     // Non-Asyncify TaskGraph async initialization (for Emscripten rAF / Web)
-    void register_async_init(TaskGraph& tg, const platform::NativeSurfaceDesc& surface = {}) noexcept;
+    // Probes WebGPU first (unless preference == WebGL2Only) and falls back to WebGL2.
+    void register_async_init(TaskGraph& tg, const platform::NativeSurfaceDesc& surface = {},
+                             BackendPreference preference = BackendPreference::Auto) noexcept;
     VoidResult configure_surface(uint32_t width, uint32_t height) noexcept;
     void shutdown_webgpu() noexcept;
+    void shutdown_webgl2() noexcept;
     bool has_webgpu_device() const noexcept;
+    bool has_webgl2_device() const noexcept;
+    bool has_graphics_device() const noexcept { return has_webgpu_device() || has_webgl2_device(); }
+    GraphicsBackend active_backend() const noexcept { return stats_.active_backend; }
     TextureFormat surface_format() const noexcept;
 
     RhiBufferHandle create_buffer(BufferDesc desc) noexcept;
@@ -312,6 +348,10 @@ public:
     VoidResult write_buffer(RhiBufferHandle h, uint64_t offset, std::span<const std::byte> data) noexcept;
     VoidResult write_texture_rgba8(RhiTextureHandle h, uint32_t width, uint32_t height,
                                    std::span<const uint8_t> rgba) noexcept;
+    VoidResult write_texture_rgba32f(RhiTextureHandle h, uint32_t width, uint32_t height,
+                                     std::span<const float> rgba) noexcept;
+    VoidResult write_texture_r32f(RhiTextureHandle h, uint32_t width, uint32_t height,
+                                  std::span<const float> r) noexcept;
     VoidResult write_texture_mip_rgba8(RhiTextureHandle h, uint32_t mip_level,
                                        uint32_t width, uint32_t height,
                                        std::span<const uint8_t> rgba) noexcept;
@@ -374,6 +414,7 @@ public:
     bool is_alive(uint32_t resource_id) const noexcept override;
 
     struct WebGpuBackend;
+    struct WebGl2Backend;
 
 private:
     struct BufferSlot {
@@ -439,6 +480,7 @@ private:
     std::atomic<uint64_t> uncaptured_errors_{0};
     RhiStats stats_{};
     std::unique_ptr<WebGpuBackend> gpu_;
+    std::unique_ptr<WebGl2Backend> gl2_;
 };
 
 // Time-sliced GPU upload queue enforcing a per-frame upload time budget (engine_design.md §4.4)

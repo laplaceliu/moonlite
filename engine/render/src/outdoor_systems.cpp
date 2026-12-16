@@ -852,7 +852,7 @@ void OutdoorWorldRenderer::render_hdr(rhi::RhiDevice& device,
                                       const OutdoorEnvironment& env,
                                       const CameraState& render_cam,
                                       float time_sec) noexcept {
-    if (!initialized_) return;
+    if (!initialized_ || !device.capabilities().supports_storage_buffers) return;
     const bool software = software_mode_ || device.capabilities().is_software_adapter();
 
     const Mat4 view = Mat4::look_at(render_cam.position, render_cam.target, {0.0f, 1.0f, 0.0f});

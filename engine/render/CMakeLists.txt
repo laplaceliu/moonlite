@@ -43,7 +43,33 @@ add_custom_command(
     VERBATIM
 )
 
-add_custom_target(moonlite_shaders DEPENDS "${MOONLITE_GENERATED_SHADER_HEADER}")
+set(MOONLITE_GENERATED_WEBGL2_SHADER_HEADER "${MOONLITE_GENERATED_SHADER_DIR}/moonlite/render/generated_webgl2_shaders.hpp")
+
+add_custom_command(
+    OUTPUT "${MOONLITE_GENERATED_WEBGL2_SHADER_HEADER}"
+    COMMAND "${Python3_EXECUTABLE}"
+        "${MOONLITE_ENGINE_SOURCE_DIR}/cmake/glsl_to_header.py"
+        --shader-dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2"
+        --out-header "${MOONLITE_GENERATED_WEBGL2_SHADER_HEADER}"
+    DEPENDS
+        "${MOONLITE_ENGINE_SOURCE_DIR}/cmake/glsl_to_header.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/pbr_forward_lite.vert"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/pbr_forward_lite.frag"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/post_fx_lite.vert"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/post_fx_lite.frag"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/ui_overlay.vert"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/ui_overlay.frag"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/skybox.vert"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/skybox.frag"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/object_id_pick.vert"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/object_id_pick.frag"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/editor_gizmo.vert"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/editor_gizmo.frag"
+    COMMENT "Embedding MoonLite WebGL2 GLSL ES 3.00 shaders"
+    VERBATIM
+)
+
+add_custom_target(moonlite_shaders DEPENDS "${MOONLITE_GENERATED_SHADER_HEADER}" "${MOONLITE_GENERATED_WEBGL2_SHADER_HEADER}")
 
 add_library(moonlite_render STATIC
     src/mesh_asset.cpp
